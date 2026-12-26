@@ -12,7 +12,6 @@ import time
 from importlib.metadata import version
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 import dezorkify as dz
@@ -93,8 +92,8 @@ def test_the_search_finds_a_shortest_path(story, tmp_path, monkeypatch):
         turns = states.run([line])
         states = turns.states
     assert turns.stop[0] == dz.Stop.QUIT and "door is open" in turns.text(0)
-    # 25 places with and without the key, less those that are farther than the door.
-    assert 25 < len(names["seen"]) <= 50 and len(np.unique(names["seen"])) == len(names["seen"])
+    # 25 places with and without the key, less those farther than the door, and the last state.
+    assert 25 < len(names["seen"]) <= 51
 
 
 @pytest.mark.parametrize(
@@ -109,9 +108,9 @@ def test_the_search_finds_a_shortest_path(story, tmp_path, monkeypatch):
 def test_a_signal_ends_a_batch(story, endless, work):
     code = f"""
 import dezorkify as dz
-states = dz.Program.open({str(story("play", 5))!r}).start()
+states = dz.Program.open({str(story("play", 5))!r}).start().states
 endless = dz.Program.open({str(endless)!r})
-endless = endless if "start" in {work!r} else endless.start(budget=1)
+endless = endless if "start" in {work!r} else endless.start(budget=1).states
 print("ready", flush=True)
 try:
     {work}
@@ -132,7 +131,7 @@ except KeyboardInterrupt:
 
 
 def count_stops(path):
-    return dz.Program.open(path).start().run(["c", "q"]).stop.tolist()
+    return dz.Program.open(path).start().states.run(["c", "q"]).stop.tolist()
 
 
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
@@ -148,7 +147,7 @@ import os, sys
 from pathlib import Path
 import dezorkify as dz
 
-start = dz.Program.open(sys.argv[1]).start()
+start = dz.Program.open(sys.argv[1]).start().states
 lines = ["c", "r", "ball c", "n"] * 500
 
 def resident(rounds):

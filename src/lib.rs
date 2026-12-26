@@ -22,6 +22,7 @@ mod program;
 mod repeat;
 mod report;
 mod screen;
+mod seen;
 mod snapshot;
 mod states;
 mod text;
@@ -44,8 +45,9 @@ pub use opcode::Op;
 pub use program::Program;
 pub use repeat::{End, Repeated, Turn, repeat, repeat_until};
 pub use report::Info;
+pub use seen::{Seen, unique};
 pub use snapshot::{Mask, Snapshot};
-pub use states::{Prompt, unique};
+pub use states::Prompt;
 pub use turns::{Goal, Plan, Row, Turns, poke_all, run_turns};
 
 use layout::Memory;

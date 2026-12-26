@@ -45,8 +45,10 @@ impl Page {
             || match counts {
                 None => a.hash == b.hash && a.bytes == b.bytes,
                 Some(counts) => {
-                    let mut bytes = a.bytes.iter().zip(&b.bytes).zip(counts);
-                    bytes.all(|((a, b), &counts)| !counts || a == b)
+                    // Without an early end the loop runs on vectors. Most pages are the same.
+                    let bytes = a.bytes.iter().zip(&b.bytes).zip(counts);
+                    let differs = |((a, b), &counts): ((&u8, &u8), _)| (a ^ b) * u8::from(counts);
+                    bytes.map(differs).fold(0, |all, one| all | one) == 0
                 }
             }
     }

@@ -15,6 +15,7 @@ __all__ = [
     "Frame",
     "Turns",
     "Repeated",
+    "Seen",
     "command",
     "repeat",
 ]
@@ -44,8 +45,8 @@ class Program:
         rows: int = 24,
         interpreter: int = 6,
         budget: int = 10_000_000,
-    ) -> States:
-        """The states at the first prompt, one for each seed."""
+    ) -> Turns:
+        """The opening of the story up to the first prompt, for each seed."""
 
 @final
 class Mask:
@@ -59,7 +60,7 @@ class Goal:
 
     @staticmethod
     def word(address: int, value: int) -> Goal:
-        """An instruction wrote the word at an address, and it has the value."""
+        """The word at an address becomes the value, after it had another one."""
 
     @staticmethod
     def changed(ranges: ArrayLike) -> Goal:
@@ -68,6 +69,15 @@ class Goal:
     @staticmethod
     def at(pc: int) -> Goal:
         """The instruction at an address is next."""
+
+@final
+class Seen:
+    """The states that a search has met. Hashes find candidates and equality decides."""
+
+    def __new__(cls, mask: Mask | None = None) -> Seen: ...
+    def __len__(self) -> int: ...
+    def add(self, states: States) -> NDArray[np.bool_]:
+        """Add states, and tell whether each is new. Of equal ones the first is."""
 
 @final
 class Coverage:

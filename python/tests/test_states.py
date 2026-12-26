@@ -1,5 +1,7 @@
 """Sequences of states against plain NumPy on their memory."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pytest
 
@@ -10,7 +12,7 @@ LINES = ["c", "m", "r", "f", "ball c", "n"]
 
 @pytest.fixture(name="states", params=[3, 5, 8])
 def fixture_states(play, request):
-    states = play(request.param).start(seeds=[1, 2, 1])
+    states = play(request.param).start(seeds=[1, 2, 1]).states
     return states + states.run(LINES).states + states.run(LINES[::-1]).states
 
 
@@ -47,6 +49,43 @@ def test_unique_and_same_against_memory(states):
     assert np.array_equal(states.unique(), first_rows(states.hash()[:, None]))
 
 
+def test_seen_against_memory(states):
+    memory = memories(states)
+    for ranges in ([], [(0, memory.shape[1])]):
+        counted = np.hstack([memory, stacks(states)[:, None]])
+        for start, end in ranges:
+            counted[:, start:end] = 0
+        mask = dz.Mask(ranges, random=True)
+        expected = np.isin(np.arange(len(states)), first_rows(counted))
+        for size in (4, len(states)):
+            seen = dz.Seen(mask)
+            parts = [seen.add(states[n : n + size]) for n in range(0, len(states), size)]
+            assert np.array_equal(np.concatenate(parts), expected)
+            assert len(seen) == expected.sum() and f"{len(seen)} states" in repr(seen)
+            assert not seen.add(states[::-1]).any()
+    exact = dz.Seen()
+    assert np.array_equal(np.flatnonzero(exact.add(states)), states.unique())
+    assert exact.add(states[:0]).shape == (0,)
+
+
+def test_seen_takes_one_program_and_screen(play):
+    seen = dz.Seen()
+    assert seen.add(play(5).start().states).tolist() == [True]
+    for other in (play(8).start().states, play(5).start(columns=40).states):
+        with pytest.raises(ValueError):
+            seen.add(other)
+    assert len(seen) == 1
+
+
+def test_threads_share_a_set(states):
+    seen = dz.Seen()
+    with ThreadPoolExecutor(4) as pool:
+        added = list(pool.map(lambda _: seen.add(states), range(20)))
+    assert np.array_equal(np.flatnonzero(np.any(added, axis=0)), states.unique())
+    assert np.sum(added, axis=0).max() == 1
+    assert len(seen) == len(states.unique())
+
+
 def test_changes_against_memory(states):
     turns = states.run(LINES)
     row, first, last = turns.changes()
@@ -78,20 +117,20 @@ def test_values_against_memory(states):
 
 def test_static_memory_can_be_read(story, play):
     data = np.frombuffer(story("play", 5).read_bytes(), dtype=np.uint8)
-    states = play(5).start()
+    states = play(5).start().states
     static = np.arange(len(states.memory(0)), len(data) - 512)
     assert np.array_equal(states.bytes(static)[0], data[static])
 
 
 def test_scores(story, play):
     program = dz.Program.open(story("search", 3))
-    states = program.start()
+    states = program.start().states
     path = ["e"] * 4 + ["take key"] + ["w"] * 4 + ["s"] * 4 + ["open door"]
     for line in path:
         assert states.score().tolist() == [0]
         states = states.run([line]).states
     assert states.score().tolist() == [10] and states.score().dtype == np.int16
-    assert play(5).start().score() is None and play(3).start()[:0].score().size == 0
+    assert play(5).start().states.score() is None and play(3).start().states[:0].score().size == 0
 
 
 def test_indexing(states):
@@ -147,8 +186,8 @@ def test_poke(states):
 
 
 def test_states_of_another_program_or_screen(play):
-    a = play(5).start()
-    for b in (play(8).start(), play(5).start(columns=40)):
+    a = play(5).start().states
+    for b in (play(8).start().states, play(5).start(columns=40).states):
         for mix in (lambda b=b: a + b, lambda b=b: a.same(b)):
             with pytest.raises(ValueError):
                 mix()
@@ -157,7 +196,7 @@ def test_states_of_another_program_or_screen(play):
 
 
 def test_frames_show_where_a_run_stopped(play):
-    start = play(5).start()
+    start = play(5).start().states
     half = int(start.run(["f"]).steps[0]) // 2
     states = start.run(["f"], budget=half).states
     frames = states.frames(0)

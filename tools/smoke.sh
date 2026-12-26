@@ -14,7 +14,9 @@ echo e | venv/bin/dezorkify run story.z3 | grep -q "^Done.$"
 venv/bin/python - <<'PYTHON'
 import dezorkify as dz
 
-turns = dz.Program.open("story.z3").start().run(["e", "w", "jump"])
+start = dz.Program.open("story.z3").start()
+assert start.text(0) == "A garden.\n>"
+turns = start.states.run(["e", "w", "jump"])
 assert turns.texts() == ["Done.\n>", "Nothing happens.\n>", "Nothing happens.\n>"]
 assert (turns.stop == dz.Stop.LINE).all()
 PYTHON

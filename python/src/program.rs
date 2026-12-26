@@ -2,6 +2,7 @@
 use crate::{
     arrays::{ranges, row, wrong},
     states::States,
+    turns::Turns,
     work::cancellable,
 };
 use dezorkify::{Config, Info, Job, Machine, Pcs, Plan, Story, audit, disassemble_with, run_turns};
@@ -89,16 +90,16 @@ impl Program {
         rows: u8,
         interpreter: u8,
         budget: u64,
-    ) -> PyResult<States> {
+    ) -> PyResult<Turns> {
         let seeds: Vec<u32> = seeds.map_or(Ok(vec![1]), |s| row(s, "seeds"))?;
         let config = Config {
             columns,
             rows,
             interpreter,
-            text: false,
             ..Config::default()
         };
         let first = Machine::new(self.0.clone(), config.clone()).snapshot();
+        let count = seeds.len();
         let turns = cancellable(py, 0, |cancel| {
             let plan = Plan {
                 config: &config,
@@ -107,17 +108,19 @@ impl Program {
                 known: None,
                 cancel,
             };
-            run_turns(&self.0, &plan, seeds.len(), |n| Job {
+            run_turns(&self.0, &plan, count, |n| Job {
                 seed: Some(seeds[n]),
                 ..Job::new(&first)
             })
         })?;
-        let rows = turns.into_iter().flat_map(|t| t.rows);
-        Ok(States {
+        let turns = turns.ok_or_else(|| PyValueError::new_err("the batch was cancelled"))?;
+        let states = States {
             program: self.0.clone(),
             config,
-            all: rows.map(|row| row.snapshot).collect(),
-        })
+            all: [first].into(),
+        };
+        let none = vec![-1; count];
+        Turns::new(py, &states, turns.rows, none.clone(), none, true, false)
     }
 }
 

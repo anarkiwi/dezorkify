@@ -17,7 +17,7 @@ import dezorkify as dz
 
 def session(program, inputs):
     """The states before each line of a session, and the lines."""
-    states, before = program.start(), None
+    states, before = program.start().states, None
     for line in inputs:
         before = states if before is None else before + states
         states = states.run([line], text=False).states

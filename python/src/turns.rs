@@ -77,7 +77,8 @@ pub struct Turns {
     timer: Column<u16>,
     #[pyo3(get)]
     fresh: Option<Column<u32>>,
-    /// The states that the jobs began with.
+    /// The states that the jobs began with. The only one is that before the first instruction if
+    /// the jobs have no parents.
     from: Arc<[Snapshot]>,
     /// None if the text was dropped.
     outputs: Option<Vec<Output>>,
@@ -206,7 +207,7 @@ impl Turns {
         let parent = parent.as_slice()?;
         let all: Vec<_> = work(py, || {
             let pairs = states.par_iter().zip(parent);
-            let pairs = pairs.map(|(s, &n)| s.changes(&self.from[n as usize]));
+            let pairs = pairs.map(|(s, &n)| s.changes(&self.from[n.max(0) as usize]));
             pairs.collect()
         })?;
         Ok(changes(py, &all))

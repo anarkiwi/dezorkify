@@ -284,33 +284,6 @@ fn snapshots_read_as_machines_do() {
 }
 
 #[test]
-fn unique_keeps_the_first_of_each() {
-    let p = &STORIES[0];
-    let from = first(p);
-    let mut all = vec![from.clone()];
-    for _ in 0..3 {
-        let next = |s| ["c", "r", "m"].map(|text| line(s, text));
-        let jobs: Vec<Job> = all.iter().flat_map(next).collect();
-        let rows = turns(p, &jobs, None, None, BUDGET).rows;
-        all.extend(rows.into_iter().map(|r| r.snapshot));
-        for mask in [
-            Mask::new(&[], false),
-            Mask::new(&[], true),
-            Mask::new(std::slice::from_ref(&(0..u32::MAX)), true),
-        ] {
-            let mut kept: Vec<usize> = Vec::new();
-            for (n, s) in all.iter().enumerate() {
-                if !kept.iter().any(|&k| all[k].same_without(s, &mask)) {
-                    kept.push(n);
-                }
-            }
-            assert_eq!(unique(&all, &mask), kept);
-        }
-    }
-    assert!(unique(&all, &Mask::new(&[], false)).len() < all.len());
-}
-
-#[test]
 fn pokes_change_each_snapshot() {
     let p = &STORIES[2];
     let all = [
@@ -346,4 +319,69 @@ fn repeats_can_be_cancelled() {
     let (all, none) = (repeat(false), repeat(true));
     assert_eq!((all.end, all.turns.len()), (End::Turns, 5));
     assert_eq!((none.end, none.turns.len()), (End::Cancelled, 0));
+}
+
+fn key<'a>(from: &'a Snapshot, key: u8) -> Job<'a> {
+    Job {
+        input: Some(Input::Key(key)),
+        ..Job::new(from)
+    }
+}
+
+#[test]
+fn a_word_becomes_its_value() {
+    let p = program(compile("keys", 5));
+    let start = first(&p);
+    let after = |keys: &[u8]| {
+        let step = |s: Snapshot, &k: &u8| one(&p, key(&s, k), None, BUDGET).snapshot;
+        keys.iter().fold(start.clone(), step)
+    };
+    // The low byte of the counter is all that a key that counts changes in the globals.
+    let globals = p.story().layout().globals;
+    let changes = after(b"i").changes(&start);
+    let of_counter = |r: &&std::ops::Range<u32>| (globals..globals + 480).contains(&r.start);
+    let cell = changes.iter().find(of_counter).unwrap().end - 2;
+    let stops = |keys: &[u8], k: u8, address: u32, value: u16| {
+        let (from, goal) = (after(keys), Goal::Word { address, value });
+        let row = one(&p, key(&from, k), Some(&goal), BUDGET);
+        let (stop, pc, steps, state) = by_steps(&p, &key(&from, k), BUDGET, &goal);
+        assert_eq!((row.stop, row.pc, row.steps), (Ok(stop), pc, steps));
+        assert!(row.snapshot == state);
+        stop == Stop::Observer
+    };
+    assert!(stops(b"", b'i', cell, 1));
+    assert!(!stops(b"i", b'i', cell, 1));
+    // The levels of undo hold the counter at 0, 1 and 2.
+    assert!(stops(b"sii", b'b', cell, 0));
+    assert!(!stops(b"sii", b'b', cell, 2));
+    assert!(!stops(b"s", b'b', cell, 0));
+    assert!(stops(b"iis", b'R', cell, 0));
+    assert!(!stops(b"iis", b'R', cell, 2));
+    assert!(!stops(b"", b'R', cell, 0));
+    // The key stores the same letters each time.
+    let changed = after(b"t").changes(&start);
+    let letters = after(b"t").memory();
+    let mut words = 0;
+    for address in changed.into_iter().flatten().step_by(2) {
+        let at = address as usize;
+        let value = u16::from_be_bytes([letters[at], letters[at + 1]]);
+        words += usize::from(stops(b"", b't', address, value));
+        stops(b"t", b't', address, value);
+    }
+    assert!(words > 5);
+    // A loop that counts up passes the value that the word starts with.
+    let p = &STORIES[2];
+    let spun = one(p, line(&first(p), "s"), None, BUDGET).snapshot;
+    let memory = spun.memory();
+    let last = 19_999u16.to_be_bytes();
+    let address = memory.windows(2).position(|w| w == last).unwrap() as u32;
+    let goal = Goal::Word {
+        address,
+        value: 19_999,
+    };
+    let row = one(p, line(&spun, "s"), Some(&goal), BUDGET);
+    assert_eq!(row.stop, Ok(Stop::Observer));
+    assert!(row.steps > 19_999);
+    let again = one(p, Job::new(&row.snapshot), Some(&goal), BUDGET);
+    assert!(matches!(again.stop, Ok(Stop::Line { .. })));
 }

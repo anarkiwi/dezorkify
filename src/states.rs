@@ -1,12 +1,10 @@
 //! What can be read of snapshots without a machine.
 use crate::{
-    Layout, Mask, Program, Snapshot,
+    Layout, Program, Snapshot,
     machine::Status,
     program::{WINDOW, global},
     snapshot::PAGE,
 };
-use rayon::prelude::*;
-use std::collections::HashMap;
 
 /// What a snapshot waits for, or why it waits for nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,27 +78,4 @@ impl Snapshot {
         let time = self.byte(program, 1)? & 2 != 0;
         (layout.version == 3 && !time).then(|| self.global(program, 17) as i16)
     }
-}
-
-/// The first place of each snapshot that differs from all before it apart from what a mask leaves
-/// out, in order. Hashes find candidates and equality decides.
-pub fn unique(snapshots: &[Snapshot], mask: &Mask) -> Vec<usize> {
-    let hashes: Vec<u64> = snapshots.par_iter().map(|s| s.hash_without(mask)).collect();
-    let mut last: HashMap<u64, usize> = HashMap::with_capacity(snapshots.len());
-    // The kept place before each with the same hash.
-    let mut earlier: HashMap<usize, usize> = HashMap::new();
-    let mut found = Vec::new();
-    for (place, (snapshot, hash)) in snapshots.iter().zip(hashes).enumerate() {
-        let same = |&at: &usize| snapshots[at].same_without(snapshot, mask);
-        let first = last.get(&hash).copied();
-        let mut kept = std::iter::successors(first, |at| earlier.get(at).copied());
-        if kept.any(|at| same(&at)) {
-            continue;
-        }
-        if let Some(before) = last.insert(hash, place) {
-            earlier.insert(place, before);
-        }
-        found.push(place);
-    }
-    found
 }
