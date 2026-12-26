@@ -14,6 +14,7 @@ mod input;
 mod layout;
 mod machine;
 mod map;
+mod native;
 mod object;
 mod observer;
 mod opcode;
@@ -26,6 +27,7 @@ mod seen;
 mod snapshot;
 mod states;
 mod text;
+mod translate;
 mod turns;
 
 pub use audit::{Audit, Clash, Conflict, Finding, Names, audit, audit_with};

@@ -202,8 +202,8 @@ impl Machine {
         let version = self.layout.version;
         let mut set = |at: usize, value: u8| {
             if at < self.dynamic {
-                self.memory[at] = value;
-                self.changed[at / crate::snapshot::PAGE] = true;
+                self.core.memory[at] = value;
+                self.core.changed[at / crate::snapshot::PAGE] = true;
             }
         };
         set(0x32, 1);
@@ -297,7 +297,7 @@ impl Machine {
             6 => screen.windows[screen.window][ATTRIBUTES] & TRANSCRIPT != 0,
             _ => screen.window == 0,
         };
-        window && self.memory[0x11] & 1 != 0
+        window && self.core.memory[0x11] & 1 != 0
     }
 
     pub(crate) fn print(&mut self, o: &mut Events, mut text: &str) -> Step<()> {
@@ -491,7 +491,7 @@ impl Machine {
         };
         // Formatted text (see print_form) has the size of each line before it and 0 at the end.
         let start = usize::from(table.address) + 2;
-        let text = &self.memory[..self.limit];
+        let text = &self.core.memory[..self.limit];
         let text = text.get(start..start + usize::from(table.count));
         let text = text.map(<[u8]>::to_vec);
         let text = self.check(text, FaultKind::Read)?;

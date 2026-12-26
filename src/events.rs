@@ -86,7 +86,7 @@ impl Machine {
     /// Tell of bytes of dynamic memory that a result depends on and that were read together.
     pub(crate) fn reads(&self, o: &mut Events, at: u32, size: u32) {
         if o.memory {
-            let bytes = self.memory[..self.dynamic].iter().enumerate();
+            let bytes = self.core.memory[..self.dynamic].iter().enumerate();
             for (at, &byte) in bytes.skip(at as usize).take(size as usize) {
                 o.read(self.pc, at as u32, 1, byte.into());
             }
@@ -112,8 +112,8 @@ impl Machine {
                 if let Event::Write(_, address, size, old, _) = event {
                     let at = address as usize;
                     match size {
-                        1 => self.memory[at] = old as u8,
-                        _ => [self.memory[at], self.memory[at + 1]] = old.to_be_bytes(),
+                        1 => self.core.memory[at] = old as u8,
+                        _ => [self.core.memory[at], self.core.memory[at + 1]] = old.to_be_bytes(),
                     }
                 }
             }

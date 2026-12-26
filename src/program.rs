@@ -2,6 +2,7 @@
 use crate::{
     Insn, Op, Operand, Story, Target,
     layout::{Error, Layout, Memory},
+    native::Native,
     opcode::number,
     snapshot::{Page, pages},
 };
@@ -78,7 +79,7 @@ impl Header {
 
     /// The address in the low bits, which reach beyond the largest story, and above them the rest
     /// and a bit that tells this from 0.
-    fn pack(self) -> u32 {
+    pub fn pack(self) -> u32 {
         1 << 31 | u32::from(self.zero) << 30 | u32::from(self.locals) << 24 | self.entry
     }
 
@@ -93,6 +94,15 @@ impl Header {
 }
 
 impl Code {
+    /// The routine that the instruction calls, if it is a call and that is known.
+    pub fn callee(&self) -> Option<Header> {
+        self.header().filter(|_| self.calls())
+    }
+
+    pub fn calls(&self) -> bool {
+        usize::from(self.handler) / SHAPES == number::Call as usize
+    }
+
     /// The header of the routine that a call names, if it is a constant and cannot change.
     #[inline(always)]
     pub fn header(&self) -> Option<Header> {
@@ -218,6 +228,7 @@ pub(crate) struct Cache {
 pub struct Program {
     story: Story,
     pub(crate) cache: Option<Cache>,
+    pub(crate) native: Option<Native>,
     /// The hash of the story, which tells whether a snapshot is of the same one.
     pub(crate) hash: u128,
     /// Dynamic memory before the start.
@@ -228,6 +239,15 @@ pub struct Program {
 
 impl Program {
     pub fn new(story: Story) -> Arc<Program> {
+        Program::cached(story, true)
+    }
+
+    /// A program that never becomes machine code.
+    pub fn interpreted(story: Story) -> Arc<Program> {
+        Program::cached(story, false)
+    }
+
+    fn cached(story: Story, native: bool) -> Arc<Program> {
         let layout = *story.layout();
         let range = layout.static_base.min(layout.length)..layout.length;
         let text = story.texts();
@@ -243,15 +263,30 @@ impl Program {
                 .filter(|at| range.contains(at))
                 .and_then(|at| Entries::new(story.memory(), &layout, at).ok()?.index()),
         };
-        Program::with(story, Some(cache))
+        let native = native.then(|| Native::new(&story)).flatten();
+        Program::with(story, Some(cache), native)
     }
 
     /// A program that decodes every instruction and text each time it runs.
     pub fn uncached(story: Story) -> Arc<Program> {
-        Program::with(story, None)
+        Program::with(story, None, None)
     }
 
-    fn with(story: Story, cache: Option<Cache>) -> Arc<Program> {
+    /// The instruction at an address that cannot change.
+    pub(crate) fn code(&self, pc: u32) -> Option<Code> {
+        let code = &self.cache.as_ref()?.code;
+        if !code.covers(pc) {
+            return None;
+        }
+        let make = || {
+            let (memory, layout) = (self.story.memory(), self.story.layout());
+            let insn = crate::decode::decode_in(memory, layout, pc).ok()?;
+            Some(Code::new(&insn, memory, layout))
+        };
+        code.get(pc).copied().or_else(make)
+    }
+
+    fn with(story: Story, cache: Option<Cache>, native: Option<Native>) -> Arc<Program> {
         let checksum = story.checksum();
         let layout = story.layout();
         let length = layout.length as usize;
@@ -261,6 +296,7 @@ impl Program {
             genuine: checksum.header == checksum.computed,
             hash: xxh3_128(story.bytes()),
             cache,
+            native,
             story,
         })
     }

@@ -2,7 +2,8 @@
 use crate::{
     FaultKind, Machine, Observer,
     events::Events,
-    machine::{Answer, Halt, Interrupted, Pending, Reply, Status, Step},
+    machine::{Answer, Halt, Interrupted, Pending, Status, Step},
+    native::Reply,
     program::Entries,
 };
 use std::mem::take;
@@ -10,8 +11,8 @@ use std::mem::take;
 impl Machine {
     /// Whether a key ends a line (S 10.5.2.1).
     pub(crate) fn ends_line(&self, key: u8) -> bool {
-        let table = u16::from_be_bytes([self.memory[0x2e], self.memory[0x2f]]);
-        let mut keys = self.memory[usize::from(table)..].iter();
+        let table = u16::from_be_bytes([self.core.memory[0x2e], self.core.memory[0x2f]]);
+        let mut keys = self.core.memory[usize::from(table)..].iter();
         key == 13
             || self.layout.version >= 5
                 && table != 0
@@ -78,7 +79,8 @@ impl Machine {
     #[inline(never)]
     pub(crate) fn resume_interrupted<O: Observer>(&mut self, o: &mut O, value: u16) -> Step<u32> {
         self.atomically(o, |m, o| {
-            let (Some(call), Some(interrupted)) = (m.calls.pop(), m.state.interrupted.pop()) else {
+            let (Some(call), Some(interrupted)) = (m.core.calls.pop(), m.state.interrupted.pop())
+            else {
                 return Err(m.fault(FaultKind::Return));
             };
             m.top = call.locals;
@@ -148,7 +150,7 @@ impl Machine {
             false => self.set_byte(o, start.wrapping_add(end), 0)?,
         }
         // S 7.1.1.1
-        if self.layout.version != 6 && self.memory[0x11] & 1 != 0 && line.is_some() {
+        if self.layout.version != 6 && self.core.memory[0x11] & 1 != 0 && line.is_some() {
             let texts = self.texts();
             let shown = new.iter().filter_map(|&c| texts.char(c.into()).ok()?);
             let shown: String = shown.chain(['\n']).collect();

@@ -1,7 +1,8 @@
 //! States of a machine that share what is the same.
 use crate::{
     InputError, Machine,
-    machine::{Call, Random, State},
+    machine::{Random, State},
+    native::Call,
     program::WINDOW,
 };
 use std::{
@@ -351,10 +352,10 @@ impl Machine {
 
     /// The state of play with another program counter.
     pub(crate) fn play(&mut self, pc: u32) -> Play {
-        if self.changed.contains(&true) {
-            let (current, _) = self.memory.as_chunks::<PAGE>();
+        if self.core.changed.contains(&true) {
+            let (current, _) = self.core.memory.as_chunks::<PAGE>();
             let now = self.program.pages.iter().zip(&*self.pages);
-            let now = now.zip(current).zip(&self.changed);
+            let now = now.zip(current).zip(&self.core.changed);
             let now = now.map(|(((first, old), bytes), &changed)| {
                 match changed && page(first, old).bytes != *bytes {
                     true => Some(Arc::new(Page::new(bytes))),
@@ -362,20 +363,20 @@ impl Machine {
                 }
             });
             self.pages = now.collect();
-            self.changed.fill(false);
+            self.core.changed.fill(false);
         }
         Play {
             pages: self.pages.clone(),
             size: self.dynamic,
-            calls: self.calls.as_slice().into(),
-            stack: self.stack[..usize::from(self.top)].into(),
+            calls: (*self.core.calls).into(),
+            stack: self.core.stack[..usize::from(self.top)].into(),
             pc,
         }
     }
 
     pub(crate) fn set_play(&mut self, play: &Play) {
-        let (memory, _) = self.memory.as_chunks_mut::<PAGE>();
-        let pages = memory.iter_mut().zip(&mut self.changed);
+        let (memory, _) = self.core.memory.as_chunks_mut::<PAGE>();
+        let pages = memory.iter_mut().zip(&mut self.core.changed);
         let old = self.pages.iter().zip(&*play.pages);
         for ((bytes, changed), (first, (old, new))) in pages.zip(self.program.pages.iter().zip(old))
         {
@@ -385,9 +386,8 @@ impl Machine {
             }
         }
         self.pages.clone_from(&play.pages);
-        self.calls.clear();
-        self.calls.extend_from_slice(&play.calls);
-        self.stack[..play.stack.len()].copy_from_slice(&play.stack);
+        self.core.calls.replace(&play.calls);
+        self.core.stack[..play.stack.len()].copy_from_slice(&play.stack);
         self.top = play.stack.len() as u16;
         self.enter_frame();
         self.pc = play.pc;

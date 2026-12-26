@@ -2,7 +2,8 @@
 use crate::{
     FaultKind, Machine, Observer, Op, Program,
     events::Events,
-    machine::{Halt, Interrupted, Pending, Reply, Status, Step},
+    machine::{Halt, Interrupted, Pending, Status, Step},
+    native::Reply,
     object::Relative,
     program::{Cache, Code, RETURN, SHAPES},
     screen::{keep_cursor, property::*},
@@ -35,7 +36,7 @@ impl Machine {
         // Text means what it means in the story while the tables that it uses are the same.
         let same = |cache: &&Cache| {
             let mut tables = cache.tables.iter().cloned();
-            tables.all(|t| self.memory[t.clone()] == story.bytes()[t])
+            tables.all(|t| self.core.memory[t.clone()] == story.bytes()[t])
         };
         let cache = program.cache.as_ref();
         let cache = cache.filter(|c| c.texts.covers(address)).filter(same);
@@ -146,11 +147,14 @@ impl Machine {
     /// Return from the routine of a frame (S 6.5).
     fn throw(&mut self, o: &mut Events, value: u16, frame: u16) -> Step<u32> {
         let frame = usize::from(frame);
-        if !(1..=self.calls.len()).contains(&frame) {
+        if !(1..=self.core.calls.len()).contains(&frame) {
             return Err(self.fault(FaultKind::Frame));
         }
-        for call in self.calls.drain(frame..).rev() {
-            if call.reply == Reply::Interrupt {
+        while self.core.calls.len() > frame {
+            let Some(call) = self.core.calls.pop() else {
+                break;
+            };
+            if Reply::unpack(call.reply) == Reply::Interrupt {
                 self.state.interrupted.pop();
             }
             o.leave(self.pc, call.resume, None);
@@ -177,7 +181,7 @@ impl Machine {
     /// Start again. The low bits of Flags 2 survive (S 6.1.3), as they do an undo.
     fn restart(&mut self, o: &mut Events) -> u32 {
         self.counts.restarts = self.counts.restarts.wrapping_add(1);
-        let (pc, flags) = (self.pc, self.memory[0x11]);
+        let (pc, flags) = (self.pc, self.core.memory[0x11]);
         let mut play = self.play(0);
         play.pages = play.pages.iter().map(|_| None).collect();
         self.set_play(&play);
@@ -193,8 +197,8 @@ impl Machine {
 
     fn keep_flags(&mut self, flags: u8) {
         if self.dynamic > 0x11 {
-            self.memory[0x11] = self.memory[0x11] & !3 | flags & 3;
-            self.changed[0] = true;
+            self.core.memory[0x11] = self.core.memory[0x11] & !3 | flags & 3;
+            self.core.changed[0] = true;
         }
     }
 
@@ -218,7 +222,7 @@ impl Machine {
         let Some(undo) = levels.and_then(|levels| Arc::make_mut(levels).pop_back()) else {
             return self.result(o, code, 0);
         };
-        let (pc, flags) = (self.pc, self.memory[0x11]);
+        let (pc, flags) = (self.pc, self.core.memory[0x11]);
         self.set_play(&undo.0);
         self.pc = pc;
         self.state.interrupted.clear();
@@ -395,7 +399,7 @@ impl Machine {
                 let free = self.word(o, b)?.wrapping_add(a);
                 self.set_word(o, b, free)?;
             }
-            Op::Catch => return self.result(o, code, self.calls.len() as u16),
+            Op::Catch => return self.result(o, code, self.core.calls.len() as u16),
             Op::Throw => return self.throw(o, a, b),
             Op::Quit => {
                 self.state.status = Status::Quit;
