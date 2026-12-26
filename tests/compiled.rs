@@ -216,6 +216,49 @@ fn a_stack_that_becomes_full() {
     }
 }
 
+/// The record of a call tells whether the stack was full, which shows in a fault within the call.
+#[test]
+fn a_call_with_a_full_stack() {
+    let [high, low] = PACKED;
+    // push 7; call_1n
+    let start = forever(vec![0xe8, 0x7f, 7, 0x8f, high, low]);
+    // inc g02; jz g02 ?~rtrue; pull g03
+    let routine = [0, 0x95, 18, 0xa0, 18, 0x41, 0xe9, 0x7f, 19];
+    let mut bytes = small(0, &start, &routine);
+    // The global is 0 in the call that comes when there are as many words as there can be.
+    bytes[0x44..0x46].copy_from_slice(&1u16.to_be_bytes());
+    let stop = to_the_end(&bytes);
+    assert!(matches!(stop, Stop::Fault(f) if f.kind == FaultKind::StackEmpty));
+}
+
+/// Attributes that no object has, in what is known when the code is made and in what is not.
+#[test]
+fn attributes_out_of_range() {
+    // set_attr 1 50; inc g02; set_attr 1 g02; test_attr 1 50 ?~next; inc g01; jump back
+    let start = forever(vec![
+        0x0b, 1, 50, 0x95, 18, 0x2b, 1, 18, 0x0a, 1, 50, 0x44, 0x95, 17,
+    ]);
+    in_steps(&small(0, &start, &[]), 500);
+    let start = forever(vec![0x95, 18, 0x2b, 1, 18]);
+    in_steps(&small(0, &start, &[]), 500);
+}
+
+/// Nobody hears the text, but a table of characters that goes on after the end of the story is a fault.
+#[test]
+fn characters_without_a_table() {
+    // inc g02; print_char g02; jump back
+    let start = forever(vec![0x95, 18, 0xe5, 0xbf, 18]);
+    let mut bytes = small(0, &start, &[]);
+    // The table is the last byte.
+    let last = bytes.len() - 1;
+    bytes[last] = 97;
+    bytes[0x36..0x38].copy_from_slice(&0x300u16.to_be_bytes());
+    bytes[0x300..0x302].copy_from_slice(&3u16.to_be_bytes());
+    bytes[0x306..0x308].copy_from_slice(&(last as u16).to_be_bytes());
+    let (stop, _) = in_steps(&bytes, 50);
+    assert!(matches!(stop, Stop::Fault(_)), "{stop:?}");
+}
+
 /// Globals can be written by address, lie across pages, or be in the header.
 #[test]
 fn globals_in_odd_places() {
@@ -244,8 +287,11 @@ fn calls_as_deep_as_they_go() {
     let [high, low] = PACKED;
     // call_1n
     let call = [0x8f, high, low];
+    // call_1n of a routine that only returns, which is after this one.
+    let short = [0x8f, high, low + 2];
     for routine in [
         [&[0][..], &call].concat(),
+        [&[0][..], &short, &call, &[0, 0, 0xb0]].concat(),
         [&[1, 0x95, 16], &call[..]].concat(),
         // With a value on the stack of each.
         [&[0, 0xe8, 0x7f, 7], &call[..]].concat(),

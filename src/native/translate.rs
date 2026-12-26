@@ -1069,7 +1069,7 @@ impl Build<'_, '_> {
                 self.b
                     .ins()
                     .store(TRUSTED, big, self.core, i32::from(address));
-                state.globals.retain(|(at, _)| at.abs_diff(address) > 1);
+                state.globals.retain(|(at, _)| *at != address);
                 state.globals.push((address, value));
             }
         }
@@ -1710,9 +1710,8 @@ impl Build<'_, '_> {
                 let ascii = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThan, value, 126);
                 self.fail(ascii);
             }
+            // For object 0 this reads what is before the first, and nothing comes of it.
             Op::PrintObj => {
-                let none = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
-                self.fail(none);
                 let place = if self.region.layout.version == 3 {
                     7
                 } else {
