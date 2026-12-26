@@ -1,0 +1,88 @@
+//! Helpers for tests that run stories.
+#![allow(dead_code)]
+use dezorkify::{Config, Input, Machine, Observer, Program, Stop, Story};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+pub const BUDGET: u64 = 20_000_000;
+
+/// The path that pyfixturecache gives for a story of the manifest.
+pub fn cached(id: &str) -> PathBuf {
+    let run = Command::new("fixturecache")
+        .args(["path", "tests/stories.toml", id])
+        .output()
+        .expect("fixturecache is required");
+    assert!(run.status.success(), "run fixturecache fetch");
+    String::from_utf8(run.stdout).unwrap().trim().into()
+}
+
+/// Compile a program of `tests/fixtures`.
+pub fn compile(name: &str, version: u8) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("story");
+    let run = Command::new("inform6")
+        .args(["-w", "-~S", &format!("-v{version}")])
+        .arg(format!("tests/fixtures/{name}.inf"))
+        .arg(&path)
+        .output()
+        .expect("inform6 is required");
+    let log = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{log}");
+    std::fs::read(path).unwrap()
+}
+
+pub fn program(bytes: Vec<u8>) -> Arc<Program> {
+    Program::new(Story::new(bytes).unwrap())
+}
+
+pub fn seeded(seed: u32) -> Config {
+    Config {
+        seed,
+        ..Config::default()
+    }
+}
+
+/// Give a line and run to the next stop. Returns the stop and the text.
+pub fn turn(m: &mut Machine, line: &str) -> (Stop, String) {
+    turn_with(m, line, &mut ())
+}
+
+pub fn turn_with<O: Observer>(m: &mut Machine, line: &str, o: &mut O) -> (Stop, String) {
+    m.give(&Input::Line(line.into())).unwrap();
+    let stop = m.run(o, BUDGET);
+    (stop, m.take_output().text)
+}
+
+/// What `dfrotz` prints for the inputs, one for each prompt.
+pub fn dfrotz(story: &Path, inputs: &[String], seed: u32) -> String {
+    let program = ["/usr/games/dfrotz", "dfrotz"]
+        .into_iter()
+        .find(|p| Command::new(p).arg("-v").output().is_ok())
+        .expect("dfrotz is required");
+    let mut child = Command::new(program)
+        .args(["-q", "-m", "-p", "-Z0", "-w", "80", "-h", "24"])
+        .args(["-s", &seed.to_string()])
+        .arg(story)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let text: String = inputs.iter().map(|line| format!("{line}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(text.as_bytes());
+    });
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    output.stdout.iter().map(|&b| char::from(b)).collect()
+}
+
+/// Text without white space, which depends on the width of the screen.
+pub fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect()
+}

@@ -28,7 +28,27 @@ filename = "arthur-r74-s890714.z6"
 sha256 = "57bc01b8f80ec79e583b5f8c5b9fc5227af8baa770906e372d5cc538ffff511a"
 sources = ["https://eblong.com/infocom/gamefiles/arthur-r74-s890714.z6"]
 
-[fixtures.czech]
+[fixtures.czech3]
+filename = "czech.z3"
+sha256 = "e882c831ac9e4171c01fdf2bacb190711060b435dba62d8ba32bed8330a325a1"
+sources = ["https://raw.githubusercontent.com/bkirwi/folly/97f5813086a9adabb70114b12aa5a2073458bc91/encrusted-heart/tests/czech.z3"]
+
+[fixtures.czech4]
+filename = "czech.z4"
+sha256 = "30cf6d349f630b47ca246254825305f99f8e7232f3036ac3e297179496e73aa2"
+sources = ["https://raw.githubusercontent.com/bkirwi/folly/97f5813086a9adabb70114b12aa5a2073458bc91/encrusted-heart/tests/czech.z4"]
+
+[fixtures.czech5]
+filename = "czech.z5"
+sha256 = "aae09abcbfdae5ccf7f1b679265f9742a71f28f669d273a9a52a638dc55ace6a"
+sources = ["https://raw.githubusercontent.com/bkirwi/folly/97f5813086a9adabb70114b12aa5a2073458bc91/encrusted-heart/tests/czech.z5"]
+
+[fixtures.czech8]
 filename = "czech.z8"
 sha256 = "051bf8a08249483773a0428b389f50f1cfd24596022fd76d68577b137364abe4"
 sources = ["https://raw.githubusercontent.com/bkirwi/folly/97f5813086a9adabb70114b12aa5a2073458bc91/encrusted-heart/tests/czech.z8"]
+
+[fixtures.praxix]
+filename = "praxix.z5"
+sha256 = "a208d95d4144bc7ea1eb3dee7f9c8b17c5ab82c7eca19773cc61b9a97a7ba11c"
+sources = ["https://raw.githubusercontent.com/bkirwi/folly/97f5813086a9adabb70114b12aa5a2073458bc91/encrusted-heart/tests/praxix.z5"]

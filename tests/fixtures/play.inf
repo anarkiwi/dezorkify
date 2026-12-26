@@ -1,0 +1,43 @@
+! Small behaviours that the tests drive, for every version, with no library.
+Constant Story "PLAY"; Constant Headline "^^";
+Attribute a0;
+Property p0;
+Global seen; Global ticks;
+Array text -> 80; Array parse -> 80;
+Array cells --> 0 0 0 0;
+Object room "room";
+Object ball "ball" room with p0 1, name 'ball';
+[ words i n;
+  n = parse->1; print n, ":";
+  for (i = 0 : i < n : i++) print " ", (parse->(4 * i + 5));
+  new_line;
+];
+[ tick; ticks++; if (ticks == 3) rtrue; rfalse; ];
+[ ask; text->0 = 60; parse->0 = 10;
+  #Iftrue #version_number <= 4; @sread text parse; #Endif;
+  #Iftrue #version_number >= 5; text->1 = 0; @aread text parse 10 tick -> seen; #Endif;
+];
+[ deep n; if (n == 0) return 1; return deep(n - 1) + 1; ];
+[ div a b; @div a b -> a; return a; ];
+[ spin i; for (i = 0 : i < 20000 : i++) cells-->1 = i; ];
+[ Main c x;
+  print "ready^";
+  while (1) {
+    print ">"; ask(); words();
+    c = text->(1 + (#version_number >= 5));
+    switch (c) {
+      'd': x = div(1, 0); print x;
+      's': spin(); print cells-->1, "^";
+      'c': cells-->0 = cells-->0 + 1; print cells-->0, "^";
+      'r': @random 1000 -> x; print x, "^";
+      'n': @random (-5) -> x; for (c = 0 : c < 6 : c++) { @random 100 -> x; print x, " "; } new_line;
+      'm': move ball to room; print (name) child(room), "^";
+      'f': print deep(100), "^";
+      'w': @storew 0 $7fff 1; print "no^";
+      'z': @call 0 -> x; print x, "^";
+      't': print ticks, "^";
+      'q': print "bye^"; @quit;
+      default: print "what^";
+    }
+  }
+];
