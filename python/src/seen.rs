@@ -46,7 +46,7 @@ impl Seen {
     /// Whether each state is new.
     fn add<'py>(&self, py: Python<'py>, states: &States) -> PyResult<Bound<'py, PyArray1<bool>>> {
         let new = work_with(py, &self.0, |Inner { kind, seen }| {
-            kind.get_or_insert_with(|| states.with([].into()))
+            kind.get_or_insert_with(|| states.with(vec![]))
                 .fits(states)?;
             Ok::<_, PyErr>(seen.add(&states.all))
         })??;

@@ -2,9 +2,9 @@
 use crate::{
     arrays::{column, place},
     states::States,
-    work::work,
+    work::{Many, work},
 };
-use dezorkify::{End, InputError, Output, Row, Snapshot, Stop, Timer};
+use dezorkify::{End, InputError, Output, Row, Snapshot, Stop};
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::{
     exceptions::{PyIndexError, PyValueError},
@@ -79,11 +79,16 @@ pub struct Turns {
     fresh: Option<Column<u32>>,
     /// The states that the jobs began with. The only one is that before the first instruction if
     /// the jobs have no parents.
-    from: Arc<[Snapshot]>,
+    from: Arc<Many<Snapshot>>,
     /// None if the text was dropped.
-    outputs: Option<Vec<Output>>,
-    stops: Vec<Result<Stop, InputError>>,
+    outputs: Option<Many<Output>>,
+    stops: Many<Result<Stop, InputError>>,
     text_hash: PyOnceLock<Column<u64>>,
+}
+
+/// A value of each row.
+fn each<T: Send>(rows: &[Row], value: impl Fn(&Row) -> T + Send + Sync) -> Vec<T> {
+    rows.par_iter().map(value).collect()
 }
 
 impl Turns {
@@ -96,33 +101,30 @@ impl Turns {
         text: bool,
         covered: bool,
     ) -> PyResult<Self> {
-        let count = rows.len();
-        let (mut states, mut stops) = (Vec::with_capacity(count), Vec::with_capacity(count));
-        let mut outputs = Vec::with_capacity(count);
-        let (mut stop, mut room, mut typed) = (vec![0; count], vec![0; count], vec![0; count]);
-        let (mut pc, mut steps) = (vec![0; count], vec![0; count]);
-        let (mut timer, mut fresh) = (vec![0; count], vec![0; count]);
-        for (n, row) in rows.into_iter().enumerate() {
-            stop[n] = number(&row.stop);
-            (pc[n], steps[n], fresh[n]) = (row.pc, row.steps, row.fresh);
-            let tenths = |timer: Option<Timer>| timer.map_or(0, |t| t.tenths);
-            match row.stop {
-                Ok(Stop::Line {
-                    timer: t,
-                    room: r,
-                    typed: c,
-                }) => (timer[n], room[n], typed[n]) = (tenths(t), r, c),
-                Ok(Stop::Key { timer: t }) => timer[n] = tenths(t),
-                _ => {}
-            }
-            states.push(row.snapshot);
-            stops.push(row.stop);
-            if text {
-                outputs.push(row.output);
-            }
-        }
+        let columns = work(py, || {
+            let waits = |row: &Row| match row.stop {
+                Ok(Stop::Line { timer, room, typed }) => (timer, room, typed),
+                Ok(Stop::Key { timer }) => (timer, 0, 0),
+                _ => (None, 0, 0),
+            };
+            let tenths = |row: &Row| waits(row).0.map_or(0, |timer| timer.tenths);
+            let columns = (
+                each(&rows, |row| number(&row.stop)),
+                each(&rows, |row| row.pc),
+                each(&rows, |row| row.steps),
+                each(&rows, |row| waits(row).1),
+                each(&rows, |row| waits(row).2),
+                each(&rows, tenths),
+                each(&rows, |row| row.fresh),
+            );
+            let parts = |row: Row| (row.snapshot, (row.stop, row.output));
+            let (states, rest): (Vec<_>, (Vec<_>, Vec<_>)) =
+                rows.into_par_iter().map(parts).unzip();
+            (columns, states, rest)
+        })?;
+        let ((stop, pc, steps, room, typed, timer, fresh), states, (stops, outputs)) = columns;
         Ok(Turns {
-            states: Py::new(py, from.with(states.into()))?,
+            states: Py::new(py, from.with(states))?,
             parent: column(py, parent),
             line: column(py, line),
             stop: column(py, stop),
@@ -133,8 +135,8 @@ impl Turns {
             timer: column(py, timer),
             fresh: covered.then(|| column(py, fresh)),
             from: from.all.clone(),
-            stops,
-            outputs: text.then_some(outputs),
+            stops: stops.into(),
+            outputs: text.then(|| outputs.into()),
             text_hash: PyOnceLock::new(),
         })
     }
@@ -262,7 +264,7 @@ impl Repeated {
             tail,
             period,
             error,
-            last: Py::new(py, from.with([last].into()))?,
+            last: Py::new(py, from.with(vec![last]))?,
             stop: column(py, turns.iter().map(|t| number(&Ok(t.stop))).collect()),
             steps: column(py, turns.iter().map(|t| t.steps).collect()),
             draws: column(py, turns.iter().map(|t| t.draws).collect()),

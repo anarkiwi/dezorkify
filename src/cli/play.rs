@@ -1,7 +1,7 @@
 //! The commands that run a story.
 use crate::{
-    Config, Coverage, End, Input, Job, Machine, Observer, Program, Repeated, Snapshot, Stop, Story,
-    run_batch,
+    Config, Coverage, End, Input, InputError, Job, Machine, Mask, Observer, Program, Repeated,
+    Seen, Snapshot, Stop, Story, batch::each, run_batch,
 };
 use clap::Args;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -333,14 +333,16 @@ struct Rates {
     rates: Vec<Rate>,
 }
 
-/// The jobs that a progress step has. One batch keeps all threads busy.
+/// The jobs that a batch has for each thread.
 const BATCH: usize = 4096;
 
-/// Repeat the jobs `turns` times in all. The function runs a batch and returns its instructions.
+/// Repeat the jobs, `turns` in all and `size` at a time. The function runs a batch and returns its
+/// instructions.
 fn measure(
     name: &'static str,
     jobs: &[Job],
     turns: usize,
+    size: usize,
     run: impl Fn(&[Job]) -> u64,
 ) -> Result<Rate, Box<dyn Error>> {
     let style = "{msg:9} {bar:40} {pos}/{len} turns {per_sec} {eta}";
@@ -351,7 +353,7 @@ fn measure(
     let mut left = turns;
     let (mut steps, mut seconds) = (0, 0.0);
     while left > 0 {
-        let batch: Vec<Job> = all.by_ref().take(left.min(BATCH)).collect();
+        let batch: Vec<Job> = all.by_ref().take(left.min(size)).collect();
         let start = Instant::now();
         steps += run(&batch);
         seconds += start.elapsed().as_secs_f64();
@@ -369,54 +371,109 @@ fn measure(
     })
 }
 
+/// The most instructions of a turn that `bench` tries, as the lines can be wrong for the state.
+const BUDGET: u64 = 10_000_000;
+
+/// Every line for every state, next to each other for a state.
+fn children<'a>(
+    program: &Program,
+    states: &'a [(Snapshot, Stop)],
+    lines: &[String],
+) -> Vec<Job<'a>> {
+    let each = |(from, stop): &'a (Snapshot, Stop)| {
+        let inputs = lines.iter().filter_map(|line| answer(program, *stop, line));
+        inputs.map(|input| Job {
+            input: Some(input),
+            ..Job::new(from)
+        })
+    };
+    states.iter().flat_map(each).collect()
+}
+
+/// Search from some states, breadth first, until there are enough for `count` turns or no more.
+fn widen(
+    program: &Arc<Program>,
+    config: &Config,
+    mut states: Vec<(Snapshot, Stop)>,
+    lines: &[String],
+    count: usize,
+) -> Vec<(Snapshot, Stop)> {
+    let mut seen = Seen::new(Mask::new(&[], true));
+    let snapshots = |of: &[(Snapshot, Stop)]| of.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
+    seen.add(&snapshots(&states));
+    let mut first = 0;
+    while first < states.len() && states.len() * lines.len() < count {
+        let jobs = children(program, &states[first..], lines);
+        first = states.len();
+        let found = run_batch::<()>(program, config, &jobs, BUDGET)
+            .into_iter()
+            .flatten();
+        let waits = |stop| matches!(stop, Stop::Line { .. } | Stop::Key { .. });
+        let found = found
+            .map(|o| (o.snapshot, o.stop))
+            .filter(|&(_, stop)| waits(stop));
+        let found: Vec<_> = found.collect();
+        let new = seen.add(&snapshots(&found));
+        states.extend(
+            found
+                .into_iter()
+                .zip(new)
+                .filter_map(|(state, new)| new.then_some(state)),
+        );
+    }
+    states
+}
+
 pub fn bench(options: &Bench, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let program = Program::new(story);
     let config = Config {
         text: !options.no_text,
         ..Config::default()
     };
-    let mut machine = Machine::new(program.clone(), config.clone());
-    let start = machine.snapshot();
-    let mut stop = machine.run(&mut (), u64::MAX);
-    let mut turns: Vec<(Snapshot, Option<Input>)> = Vec::new();
-    if let Some(path) = &options.inputs {
-        for line in open(path)?.lines() {
-            let Some(input) = answer(&program, stop, &line?) else {
-                break;
-            };
-            let from = machine.snapshot();
-            machine.give(&input)?;
-            turns.push((from, Some(input)));
-            stop = machine.run(&mut (), u64::MAX);
-        }
-    }
-    if turns.is_empty() {
-        turns.push((start, None));
-    }
-    let jobs: Vec<Job> = turns
-        .iter()
-        .map(|(from, input)| Job {
-            input: input.clone(),
-            ..Job::new(from)
-        })
-        .collect();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(options.threads)
         .build()?;
+    let threads = pool.current_num_threads();
+    let mut machine = Machine::new(program.clone(), config.clone());
+    let start = machine.snapshot();
+    let mut stop = machine.run(&mut (), u64::MAX);
+    let mut parents = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(path) = &options.inputs {
+        for line in open(path)?.lines() {
+            let line = line?;
+            let Some(input) = answer(&program, stop, &line) else {
+                break;
+            };
+            parents.push((machine.snapshot(), stop));
+            machine.give(&input)?;
+            stop = machine.run(&mut (), u64::MAX);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    let most = options.turns.min(BATCH * threads);
+    let parents = pool.install(|| widen(&program, &config, parents, &lines, most));
+    let mut jobs = children(&program, &parents, &lines);
+    jobs.truncate(most);
+    if jobs.is_empty() {
+        jobs.push(Job::new(&start));
+    }
     let restore = |jobs: &[Job]| {
         let machine = || Machine::new(program.clone(), config.clone());
-        let restore = |m: &mut Machine, job: &Job| m.restore(job.from).is_ok();
-        let restored = jobs.par_iter().map_init(machine, restore);
-        assert!(restored.all(|ok| ok));
+        let restore = |m: &mut Machine, place: usize| m.restore(jobs[place].from);
+        let restored: Result<(), InputError> = each(jobs.len(), machine, restore);
+        restored.expect("a state of the same program");
         0
     };
     let measure = |name, run: &(dyn Fn(&[Job]) -> u64 + Sync)| {
-        measure(name, &jobs, options.turns, |jobs| {
+        measure(name, &jobs, options.turns, BATCH * threads, |jobs| {
             pool.install(|| run(jobs))
         })
     };
     let rates = Rates {
-        threads: pool.current_num_threads(),
+        threads,
         different_turns: jobs.len(),
         rates: vec![
             measure("plain", &|jobs| batch::<()>(&program, &config, jobs))?,
@@ -449,6 +506,8 @@ fn batch<O: Observer + Default + Send>(
     config: &Config,
     jobs: &[Job],
 ) -> u64 {
-    let outcomes = run_batch::<O>(program, config, jobs, u64::MAX);
-    outcomes.iter().flatten().map(|o| o.steps).sum()
+    let outcomes = run_batch::<O>(program, config, jobs, BUDGET);
+    // The threads drop the outcomes too.
+    let steps = outcomes.into_par_iter().flatten().map(|o| o.steps);
+    steps.sum()
 }

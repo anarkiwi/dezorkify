@@ -204,7 +204,7 @@ impl Machine {
             return self.result(o, code, 0);
         }
         let play = self.play(code.next);
-        let undo = Arc::make_mut(&mut self.undo);
+        let undo = Arc::make_mut(self.undo.get_or_insert_default());
         if undo.len() == LEVELS {
             undo.pop_front();
         }
@@ -214,7 +214,8 @@ impl Machine {
 
     fn restore_undo(&mut self, o: &mut Events, code: &Code) -> Step<u32> {
         self.counts.undone = self.counts.undone.wrapping_add(1);
-        let Some(undo) = Arc::make_mut(&mut self.undo).pop_back() else {
+        let levels = self.undo.as_mut();
+        let Some(undo) = levels.and_then(|levels| Arc::make_mut(levels).pop_back()) else {
             return self.result(o, code, 0);
         };
         let (pc, flags) = (self.pc, self.memory[0x11]);

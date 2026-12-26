@@ -99,26 +99,40 @@ impl Play {
 /// A saved state of play and where the instruction that saved it stores its result.
 pub(crate) type Undo = Arc<(Play, Option<u8>)>;
 
+/// The levels of undo, oldest first. None if there are none, so that nothing is counted.
+pub(crate) type Levels = Option<Arc<VecDeque<Undo>>>;
+
 /// The upper window. Rows follow each other.
 #[derive(Clone)]
 pub(crate) struct Upper {
-    pub cells: Arc<[u16]>,
+    /// None if there are none, so that nothing is counted.
+    pub cells: Option<Arc<[u16]>>,
     pub columns: usize,
+}
+
+impl Upper {
+    pub fn cells(&self) -> &[u16] {
+        self.cells.as_deref().unwrap_or(&[])
+    }
 }
 
 pub(crate) struct Whole {
     /// `Program::hash`
     pub story: u128,
     /// The pages of the story.
-    pub first: Arc<[Page]>,
+    pub first: Arc<Arc<[Page]>>,
     pub play: Play,
     pub random: Random,
     pub state: State,
-    pub undo: Arc<VecDeque<Undo>>,
+    pub undo: Levels,
     pub upper: Upper,
 }
 
 impl Whole {
+    fn levels(&self) -> impl Iterator<Item = &Undo> {
+        self.undo.iter().flat_map(|levels| &**levels)
+    }
+
     fn pages(&self) -> impl Iterator<Item = &Page> {
         self.play.pages(&self.first)
     }
@@ -221,7 +235,7 @@ impl Snapshot {
     /// The hash of the levels of undo.
     pub(crate) fn undo_hash(&self) -> u64 {
         let mut hasher = Xxh3::new();
-        for level in &*self.0.undo {
+        for level in self.0.levels() {
             let (play, store) = &**level;
             (&play.calls, &play.stack, play.pc, store).hash(&mut hasher);
             for page in play.pages(&self.0.first) {
@@ -238,8 +252,8 @@ impl Snapshot {
         let same = |(x, y): (&Undo, &Undo)| {
             Arc::ptr_eq(x, y) || x.1 == y.1 && a.same_play(b, (&x.0, &y.0), &all)
         };
-        Arc::ptr_eq(&a.undo, &b.undo)
-            || a.undo.len() == b.undo.len() && a.undo.iter().zip(&*b.undo).all(same)
+        let mut pairs = a.levels().zip(b.levels());
+        a.levels().count() == b.levels().count() && pairs.all(same)
     }
 
     /// The addresses in dynamic memory where two snapshots of a story differ. Ranges are in order
@@ -306,7 +320,7 @@ impl Machine {
     pub fn snapshot(&mut self) -> Snapshot {
         Snapshot(Arc::new(Whole {
             story: self.program.hash,
-            first: self.program.pages.clone(),
+            first: self.first.clone(),
             play: self.play(self.pc),
             random: self.random.clone(),
             state: self.state.clone(),

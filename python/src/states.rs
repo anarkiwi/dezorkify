@@ -3,7 +3,7 @@ use crate::{
     arrays::{Numbers, column, numbers, place, row, table, wrong},
     program::{Coverage, Goal, Mask},
     turns::{Repeated, Turns, code},
-    work::{cancellable, work},
+    work::{Many, cancellable, work},
 };
 use dezorkify::{Config, Input, Job, Plan, Program, Prompt, Snapshot, poke_all, run_turns, unique};
 use numpy::{PyArray1, PyArray2};
@@ -26,7 +26,7 @@ pub static EVERYTHING: LazyLock<dezorkify::Mask> =
 pub struct States {
     pub program: Arc<Program>,
     pub config: Config,
-    pub all: Arc<[Snapshot]>,
+    pub all: Arc<Many<Snapshot>>,
 }
 
 /// A routine that runs.
@@ -60,11 +60,11 @@ impl Frame {
 }
 
 impl States {
-    pub fn with(&self, all: Arc<[Snapshot]>) -> Self {
+    pub fn with(&self, all: Vec<Snapshot>) -> Self {
         States {
             program: self.program.clone(),
             config: self.config.clone(),
-            all,
+            all: Arc::new(all.into()),
         }
     }
 
@@ -181,7 +181,7 @@ impl States {
             return Ok(self.with(places.map(|n| all[n as usize].clone()).collect()));
         }
         if let Ok(index) = index.extract::<i64>() {
-            return Ok(self.with([self.at(index)?.clone()].into()));
+            return Ok(self.with(vec![self.at(index)?.clone()]));
         }
         let numpy = index.py().import("numpy")?;
         let array = numpy.call_method1("asarray", (index,))?;
@@ -204,7 +204,7 @@ impl States {
 
     fn __add__(&self, other: &Self) -> PyResult<Self> {
         self.fits(other)?;
-        Ok(self.with(self.all.iter().chain(&*other.all).cloned().collect()))
+        Ok(self.with(self.all.iter().chain(&**other.all).cloned().collect()))
     }
 
     /// What each state waits for, or why it waits for nothing.
@@ -251,7 +251,7 @@ impl States {
         }
         let mask = mask.map_or(&*EVERYTHING, |mask| &mask.0);
         let same = work(py, || {
-            let pairs = self.all.par_iter().zip(&*other.all);
+            let pairs = self.all.par_iter().zip(&**other.all);
             pairs.map(|(a, b)| a.same_without(b, mask)).collect()
         })?;
         Ok(PyArray1::from_vec(py, same))
@@ -339,7 +339,7 @@ impl States {
             poke_all(&self.program, &self.config, &self.all, &addresses, values)
         })?;
         let states = states.map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(self.with(states.into()))
+        Ok(self.with(states))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -446,7 +446,7 @@ pub fn repeat(
     turns: usize,
     budget: u64,
 ) -> PyResult<Repeated> {
-    let [from] = &*state.all else {
+    let [from] = &**state.all else {
         return Err(wrong("state", format!("{} for one", state.all.len())));
     };
     let config = Config {

@@ -1,9 +1,8 @@
 //! Batches of turns that can stop at a goal, find new instructions and be cancelled.
 use crate::{
     Config, InputError, Job, Machine, Observer, Output, Pcs, Program, Snapshot, Stop,
-    batch::prepare,
+    batch::{each, prepare},
 };
-use rayon::prelude::*;
 use std::{
     ops::Range,
     sync::{
@@ -212,15 +211,14 @@ pub fn poke_all<'a>(
     values: impl Fn(usize) -> &'a [u8] + Sync,
 ) -> Result<Vec<Snapshot>, InputError> {
     let machine = || Machine::new(program.clone(), config.clone());
-    let poke = |machine: &mut Machine, (place, from): (usize, &Snapshot)| {
-        machine.restore(from)?;
+    let poke = |machine: &mut Machine, place: usize| {
+        machine.restore(&snapshots[place])?;
         for (&address, value) in addresses.iter().zip(values(place)) {
             machine.poke(address, std::slice::from_ref(value))?;
         }
         Ok(machine.snapshot())
     };
-    let snapshots = snapshots.par_iter().enumerate();
-    snapshots.map_init(machine, poke).collect()
+    each(snapshots.len(), machine, poke)
 }
 
 /// The instructions between two looks at `Plan::cancel`.
@@ -256,7 +254,7 @@ fn watch<const GOAL: bool, const PCS: bool>(goal: &Goal) -> Watch<'_, GOAL, PCS>
     }
 }
 
-fn run_with<'a, E: Eye>(
+fn run_with<'a, E: Eye + Send>(
     program: &Arc<Program>,
     plan: &Plan,
     count: usize,
@@ -311,9 +309,8 @@ fn run_with<'a, E: Eye>(
             fresh: eye.end(known, &fresh),
         }
     };
-    let rows = (0..count).into_par_iter().map_init(worker, run);
     // The length is known, so each row is written to its place.
-    let rows: Vec<Row> = rows.collect();
+    let rows: Vec<Row> = each(count, worker, run);
     if plan.cancel.load(Relaxed) {
         return None;
     }

@@ -400,6 +400,36 @@ fn a_decoded_program_agrees_with_an_uncached_one() {
     }
 }
 
+/// Waits for other work of the pool at each step, and meanwhile the thread can begin another job.
+#[derive(Default)]
+struct Waits;
+
+impl Observer for Waits {
+    const STEPS: bool = true;
+    fn step(&mut self, _: &Machine, _: u32) -> bool {
+        rayon::join(rayon::yield_now, rayon::yield_now);
+        true
+    }
+}
+
+#[test]
+fn an_observer_can_wait_for_other_work() {
+    let p = &STORIES[0];
+    let first = start(p, 6).snapshot();
+    let job = || Job {
+        input: Some(Input::Line("c".into())),
+        ..Job::new(&first)
+    };
+    let jobs: Vec<Job> = (0..64).map(|_| job()).collect();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4);
+    let run = || run_batch::<Waits>(p, &Config::default(), &jobs, BUDGET);
+    let all = pool.build().unwrap().install(run);
+    let hash = |o: &Result<dezorkify::Outcome<Waits>, _>| o.as_ref().unwrap().snapshot.hash();
+    let alone = run_batch::<()>(p, &Config::default(), &jobs[..1], BUDGET);
+    let expected = alone[0].as_ref().unwrap().snapshot.hash();
+    assert!(all.iter().all(|o| hash(o) == expected));
+}
+
 #[test]
 fn batches_are_the_same_on_any_number_of_threads() {
     let lines = ["c", "r", "m", "f", "n", "d", "q", "ball foo"];
