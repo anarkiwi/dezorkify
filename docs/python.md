@@ -14,7 +14,7 @@ print(turns.text(0))
 
 ## Program
 
-`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1. Its `changes()` are those since the machine was made.
+`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. With `compiled=False`, `Program` and `Program.open` never translate the story to machine code. Results are the same, and it can be better for short runs. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1. Its `changes()` are those since the machine was made.
 
 ## States
 
@@ -36,6 +36,27 @@ print(turns.text(0))
 | `score()` | `int16[n]`, or `None` where the Standard defines none |
 
 `Mask(ranges=(), random=False)` is what a comparison leaves out. `ranges` is an array with a start and an end in each row. States of another program or screen cannot be added or compared.
+
+## Explore
+
+`program.explore(inputs=None, *, seed=1, players=100, turns=60, rounds=4, budget=1_000_000, threads=0) -> Explored` changes memory to take the sides of branches that random play does not. [vm.md](vm.md#exploration) says how.
+
+| Member | Result |
+| --- | --- |
+| `states` | `States` after the turn that took each side, to go on from |
+| `sides` | a list of `{"pc", "taken", "way"}` in the same order |
+| `left` | a list of `{"pc", "taken"}` that nothing took |
+| `faults` | a list of `{"pc", "error", "way"}` |
+
+A `way` is `{"seed", "inputs", "changes"}` from the start of the story. An input is `{"line": text}` or `{"key": code}`. A change has `turn`, the inputs before it, `step`, the instructions of that turn before it, `address`, `old` and `new`. A way with changes can lead to a state that no player can come to, so take what it shows as a lead.
+
+```python
+import dezorkify as dz
+
+found = dz.Program.open("story.z3").explore()
+leads = [side for side in found.sides if side["way"]["changes"]]
+real = [fault for fault in found.faults if not fault["way"]["changes"]]
+```
 
 ## Seen
 

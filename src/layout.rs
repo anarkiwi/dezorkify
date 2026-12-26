@@ -177,6 +177,11 @@ impl Layout {
         self.scale * u32::from(packed) + self.routines
     }
 
+    /// The unit of packed addresses and the address of the routine 0.
+    pub(crate) fn routine_terms(&self) -> (u32, u32) {
+        (self.scale, self.routines)
+    }
+
     /// The address of a string (S 1.2.3).
     pub fn string(&self, packed: u16) -> u32 {
         self.scale * u32::from(packed) + self.strings

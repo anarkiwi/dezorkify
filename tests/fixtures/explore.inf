@@ -1,0 +1,30 @@
+! Branches that play does not take: a magic word that no dictionary has, a count, a flag that nothing
+! sets, an attribute, and a fault behind a door.
+Constant Story "EXPLORE"; Constant Headline "^^";
+Attribute a0; Attribute a1;
+Property p0;
+Global location; Global score; Global turns;
+Global never; Global count; Global total; Global secret; Global last;
+Array text -> 40; Array parse -> 20;
+Array table --> 3 5 7;
+Object garden "garden";
+[ check value; if (value == 12345) rtrue; rfalse; ];
+[ test k;
+  if (check(secret)) { print "Secret.^"; if (table-->1 > 900) print "Deep.^"; }
+  if (total > 500) print "Many.^";
+  if (never == 77) print "Never.^";
+  if (garden has a1) { print "Open.^"; k = 0; print 1 / k; }
+];
+[ Main;
+  location = garden;
+  for (::) {
+    print ">";
+    text->0 = 30; parse->0 = 4;
+    #Iftrue #version_number < 5; @sread text parse; #Ifnot; @aread text parse -> count; #Endif;
+    total++;
+    last = parse-->1;
+    if (last == 'quit') quit;
+    if (last == 'reset') { secret = 0; table-->1 = 5; give garden ~a1; }
+    test();
+  }
+];

@@ -178,7 +178,7 @@ impl Machine {
             }
             number::CheckArgCount => {
                 let number = operand!(0);
-                let count = self.calls.last().map_or(0, |c| c.arguments);
+                let count = self.core.calls.last().map_or(0, |c| c.arguments);
                 self.branch(o, code, number <= count.into())
             }
             _ => self.operate_atomically(o, program, code),

@@ -2,15 +2,22 @@
 use crate::{
     Insn, Op, Operand, Story, Target,
     layout::{Error, Layout, Memory},
+    native::{HOT, Native},
     opcode::number,
     snapshot::{Page, pages},
 };
 use std::{
     collections::HashMap,
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use xxhash_rust::xxh3::xxh3_128;
+
+/// The most Z-characters of a word in a dictionary (S 13.3), of which each letter needs at least one.
+pub(crate) const LETTERS: usize = 9;
 
 /// The addresses that 16 bits reach.
 pub(crate) const WINDOW: usize = 1 << 16;
@@ -49,6 +56,26 @@ pub(crate) struct Code {
     pub store: Option<u8>,
 }
 
+/// An instruction and whether machine code can start there, which changes at most once: all threads
+/// read this all the time.
+pub(crate) struct Known {
+    pub code: Code,
+    pub ready: AtomicBool,
+}
+
+impl Known {
+    pub fn new(code: Code) -> Known {
+        let ready = AtomicBool::new(false);
+        Known { code, ready }
+    }
+
+    /// Whether machine code can start here.
+    #[inline(always)]
+    pub fn has_code(&self) -> bool {
+        self.ready.load(Relaxed)
+    }
+}
+
 /// The address of a global variable. One beyond the window becomes its last byte, where no word is.
 pub(crate) fn global(layout: &Layout, variable: u8) -> u16 {
     let address = layout.globals + 2 * (u32::from(variable) - 16);
@@ -78,7 +105,7 @@ impl Header {
 
     /// The address in the low bits, which reach beyond the largest story, and above them the rest
     /// and a bit that tells this from 0.
-    fn pack(self) -> u32 {
+    pub fn pack(self) -> u32 {
         1 << 31 | u32::from(self.zero) << 30 | u32::from(self.locals) << 24 | self.entry
     }
 
@@ -93,6 +120,15 @@ impl Header {
 }
 
 impl Code {
+    /// The routine that the instruction calls, if it is a call and that is known.
+    pub fn callee(&self) -> Option<Header> {
+        self.header().filter(|_| self.calls())
+    }
+
+    pub fn calls(&self) -> bool {
+        usize::from(self.handler) / SHAPES == number::Call as usize
+    }
+
     /// The header of the routine that a call names, if it is a constant and cannot change.
     #[inline(always)]
     pub fn header(&self) -> Option<Header> {
@@ -168,7 +204,7 @@ pub(crate) struct Lazy<T> {
 }
 
 /// The instructions that are known of a program without a cache.
-pub(crate) static NONE: Lazy<Code> = Lazy {
+pub(crate) static NONE: Lazy<Known> = Lazy {
     base: 0,
     items: Vec::new(),
 };
@@ -204,20 +240,68 @@ impl<T> Lazy<T> {
 
 /// What is decoded once. All addresses are those of static and high memory.
 pub(crate) struct Cache {
-    pub code: Lazy<Code>,
+    pub code: Arc<Lazy<Known>>,
     /// Texts, valid while `tables` are as in the story.
     pub texts: Lazy<Box<str>>,
     /// The parts of dynamic memory that give text its meaning.
     pub tables: Vec<Range<usize>>,
-    /// The words of the dictionary of the header by their encoded text, if it is not in dynamic
-    /// memory.
-    pub words: Option<HashMap<u64, u16>>,
+    /// The dictionary of the header, if it is not in dynamic memory.
+    pub words: Option<Words>,
+}
+
+/// A dictionary that cannot change.
+pub(crate) struct Words {
+    /// The entries by their encoded text.
+    pub index: HashMap<u64, u16>,
+    /// Whether each ZSCII code separates words.
+    pub separators: [bool; 256],
+    /// Whether the letters that text is encoded with cannot change either.
+    pub fixed: bool,
+}
+
+impl Words {
+    fn new(memory: Memory, layout: &Layout) -> Option<Words> {
+        let entries = Entries::new(memory, layout, layout.dictionary).ok()?;
+        let mut separators = [false; 256];
+        for at in layout.dictionary + 1..entries.first - 3 {
+            separators[usize::from(memory.byte(at).ok()?)] = true;
+        }
+        Some(Words {
+            index: entries.index()?,
+            separators,
+            fixed: layout.alphabet == 0 || layout.alphabet >= layout.static_base,
+        })
+    }
+}
+
+/// The dictionary entries of the words that a machine has looked up last. A word is as many letters
+/// as a dictionary can tell apart.
+pub(crate) struct Recent([(u128, u16); 256]);
+
+impl Recent {
+    pub fn new() -> Box<Recent> {
+        Box::new(Recent([(0, 0); 256]))
+    }
+
+    /// The entry of a word that is not empty, found by a function if it is not here.
+    #[inline(always)]
+    pub fn find(&mut self, word: &[u8], find: impl FnOnce() -> u16) -> u16 {
+        let word = &word[..word.len().min(LETTERS)];
+        let key = word.iter().fold(1, |key, &c| key << 8 | u128::from(c));
+        let mixed = (key as u64 ^ (key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let place = &mut self.0[(mixed >> 56) as usize];
+        if place.0 != key {
+            *place = (key, find());
+        }
+        place.1
+    }
 }
 
 /// A story in the form in which machines run it.
 pub struct Program {
-    story: Story,
+    story: Arc<Story>,
     pub(crate) cache: Option<Cache>,
+    pub(crate) native: Option<Native>,
     /// The hash of the story, which tells whether a snapshot is of the same one.
     pub(crate) hash: u128,
     /// Dynamic memory before the start.
@@ -228,6 +312,22 @@ pub struct Program {
 
 impl Program {
     pub fn new(story: Story) -> Arc<Program> {
+        Program::compiled(story, HOT)
+    }
+
+    /// A program whose code becomes machine code after an instruction has run this many times. Less
+    /// is better for many turns and more for few.
+    pub fn compiled(story: Story, after: u16) -> Arc<Program> {
+        Program::cached(story, Some(after))
+    }
+
+    /// A program that never becomes machine code.
+    pub fn interpreted(story: Story) -> Arc<Program> {
+        Program::cached(story, None)
+    }
+
+    fn cached(story: Story, after: Option<u16>) -> Arc<Program> {
+        let story = Arc::new(story);
         let layout = *story.layout();
         let range = layout.static_base.min(layout.length)..layout.length;
         let text = story.texts();
@@ -235,23 +335,25 @@ impl Program {
             let end = (at + size).min(range.start);
             (at < end).then_some(at as usize..end as usize)
         };
+        let code = Arc::new(Lazy::new(range.clone()));
+        let native = after.map(|after| Native::new(&story, &code, after));
         let cache = Cache {
-            code: Lazy::new(range.clone()),
+            code,
             texts: Lazy::new(range.clone()),
             tables: merge(text.tables().filter_map(changing).collect()),
             words: Some(layout.dictionary)
                 .filter(|at| range.contains(at))
-                .and_then(|at| Entries::new(story.memory(), &layout, at).ok()?.index()),
+                .and_then(|_| Words::new(story.memory(), &layout)),
         };
-        Program::with(story, Some(cache))
+        Program::with(story, Some(cache), native)
     }
 
     /// A program that decodes every instruction and text each time it runs.
     pub fn uncached(story: Story) -> Arc<Program> {
-        Program::with(story, None)
+        Program::with(Arc::new(story), None, None)
     }
 
-    fn with(story: Story, cache: Option<Cache>) -> Arc<Program> {
+    fn with(story: Arc<Story>, cache: Option<Cache>, native: Option<Native>) -> Arc<Program> {
         let checksum = story.checksum();
         let layout = story.layout();
         let length = layout.length as usize;
@@ -261,8 +363,20 @@ impl Program {
             genuine: checksum.header == checksum.computed,
             hash: xxh3_128(story.bytes()),
             cache,
+            native,
             story,
         })
+    }
+
+    /// The bytes of machine code that have been made for the story.
+    pub fn machine_code(&self) -> usize {
+        self.native.as_ref().map_or(0, |native| native.size())
+    }
+
+    /// Wait until all code that is hot now has become machine code.
+    #[doc(hidden)]
+    pub fn settle(&self) {
+        self.native.iter().for_each(Native::settle);
     }
 
     pub fn story(&self) -> &Story {

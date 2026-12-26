@@ -2,16 +2,18 @@
 use crate::{
     FaultKind, Machine, Observer,
     events::Events,
-    machine::{Answer, Halt, Interrupted, Pending, Reply, Status, Step},
-    program::Entries,
+    machine::{Answer, Halt, Interrupted, Pending, Status, Step},
+    native::Reply,
+    program::{Entries, Words},
+    text::Text,
 };
 use std::mem::take;
 
 impl Machine {
     /// Whether a key ends a line (S 10.5.2.1).
     pub(crate) fn ends_line(&self, key: u8) -> bool {
-        let table = u16::from_be_bytes([self.memory[0x2e], self.memory[0x2f]]);
-        let mut keys = self.memory[usize::from(table)..].iter();
+        let table = u16::from_be_bytes([self.core.memory[0x2e], self.core.memory[0x2f]]);
+        let mut keys = self.core.memory[usize::from(table)..].iter();
         key == 13
             || self.layout.version >= 5
                 && table != 0
@@ -42,6 +44,9 @@ impl Machine {
         line.clear();
         let texts = self.texts();
         line.extend(text.chars().map(|c| {
+            if let ' '..='~' = c {
+                return c.to_ascii_lowercase() as u8;
+            }
             let mut lower = c.to_lowercase();
             let single = lower.next().filter(|_| lower.next().is_none());
             let code = texts.zscii(single.unwrap_or(c));
@@ -78,7 +83,8 @@ impl Machine {
     #[inline(never)]
     pub(crate) fn resume_interrupted<O: Observer>(&mut self, o: &mut O, value: u16) -> Step<u32> {
         self.atomically(o, |m, o| {
-            let (Some(call), Some(interrupted)) = (m.calls.pop(), m.state.interrupted.pop()) else {
+            let (Some(call), Some(interrupted)) = (m.core.calls.pop(), m.state.interrupted.pop())
+            else {
                 return Err(m.fault(FaultKind::Return));
             };
             m.top = call.locals;
@@ -148,7 +154,7 @@ impl Machine {
             false => self.set_byte(o, start.wrapping_add(end), 0)?,
         }
         // S 7.1.1.1
-        if self.layout.version != 6 && self.memory[0x11] & 1 != 0 && line.is_some() {
+        if self.layout.version != 6 && self.core.memory[0x11] & 1 != 0 && line.is_some() {
             let texts = self.texts();
             let shown = new.iter().filter_map(|&c| texts.char(c.into()).ok()?);
             let shown: String = shown.chain(['\n']).collect();
@@ -209,6 +215,11 @@ impl Machine {
 
     /// Whether a character is a word separator of a dictionary.
     fn separates(&mut self, o: &mut Events, dictionary: u32, c: u8) -> Step<bool> {
+        if o.blind()
+            && let Some(words) = self.words(dictionary)
+        {
+            return Ok(words.separators[usize::from(c)]);
+        }
         let memory = self.view();
         let count = memory.byte(dictionary).map(u32::from);
         let separators = count.and_then(|n| memory.slice(dictionary + 1, n));
@@ -223,20 +234,45 @@ impl Machine {
         Ok(found)
     }
 
+    /// The dictionary at an address, if it is that of the header and cannot change.
+    #[inline(always)]
+    fn words(&self, dictionary: u32) -> Option<&Words> {
+        let words = self.program.cache.as_ref()?.words.as_ref();
+        words.filter(|_| dictionary == self.layout.dictionary)
+    }
+
     /// The address of the entry for a word in the window, or 0.
     fn find_word(&mut self, o: &mut Events, dictionary: u32, at: u16, size: u16) -> Step<u16> {
-        let word = self
-            .memory()
-            .get(at.into()..usize::from(at) + usize::from(size));
-        let encoded = word.map(|word| self.texts().encode(word));
-        let encoded = self.check(encoded, FaultKind::Read)?;
         let encoded_size = if self.layout.version == 3 { 4 } else { 6 };
-        let encoded = encoded[..encoded_size as usize]
-            .iter()
-            .fold(0, |n, &b| n << 8 | u64::from(b));
-        let index = self.program.cache.as_ref().and_then(|c| c.words.as_ref());
-        if let Some(index) = index.filter(|_| dictionary == self.layout.dictionary) {
-            return Ok(index.get(&encoded).copied().unwrap_or(0));
+        let encode = |texts: Text, word: &[u8]| {
+            let encoded = texts.encode(word);
+            let encoded = encoded[..encoded_size as usize].iter();
+            encoded.fold(0, |n, &b| n << 8 | u64::from(b))
+        };
+        let place = usize::from(at)..usize::from(at) + usize::from(size);
+        if place.end > self.limit {
+            return Err(self.fault(FaultKind::Read));
+        }
+        let encoded = match self.words(dictionary).map(|words| words.fixed) {
+            Some(true) => {
+                let Machine {
+                    program,
+                    core,
+                    recent,
+                    ..
+                } = self;
+                let words = program.cache.as_ref().and_then(|c| c.words.as_ref());
+                let word = &core.memory[place];
+                return Ok(recent.find(word, || {
+                    let encoded = encode(program.story().texts(), word);
+                    let found = words.and_then(|words| words.index.get(&encoded));
+                    found.copied().unwrap_or(0)
+                }));
+            }
+            _ => encode(self.texts(), &self.core.memory[place]),
+        };
+        if let Some(words) = self.words(dictionary) {
+            return Ok(words.index.get(&encoded).copied().unwrap_or(0));
         }
         let entries = Entries::new(self.view(), &self.layout, dictionary);
         let found = entries.and_then(|e| Ok((e.find(encoded)?, e.parts())));

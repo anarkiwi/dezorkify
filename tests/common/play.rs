@@ -98,3 +98,16 @@ pub fn dfrotz(story: &Path, inputs: &[String], seed: u32) -> String {
 pub fn squeeze(text: &str) -> String {
     text.split_whitespace().collect()
 }
+
+/// Code that loads values to the stack before it adds them all, again and again.
+pub fn many_values(count: usize) -> Vec<u8> {
+    // loadw 0x100 gN -> sp; add sp sp -> sp; pull gea; jump back
+    let load = |n| [0xcf, 0x2f, 1, 0, 0x10 + (n % 200) as u8, 0];
+    let mut code: Vec<u8> = (0..count).flat_map(load).collect();
+    code.extend([0x74, 0, 0, 0].repeat(count - 1));
+    code.extend([0xe9, 0x7f, 0xfa]);
+    let back = -(code.len() as i16) - 1;
+    code.push(0x8c);
+    code.extend(back.to_be_bytes());
+    code
+}

@@ -11,6 +11,21 @@ const ABBREVIATIONS: u32 = 96;
 const ALPHABETS: &[u8; 78] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ  0123456789.,!?_#'\"/\\-:()";
 
+const NOWHERE: u8 = u8::MAX;
+
+/// The place of each ZSCII code in `ALPHABETS`, apart from the escape and the newline.
+const PLACES: [u8; 256] = {
+    let mut places = [NOWHERE; 256];
+    let mut n = ALPHABETS.len();
+    while n > 0 {
+        n -= 1;
+        if n != 52 && n != 53 {
+            places[ALPHABETS[n] as usize] = n as u8;
+        }
+    }
+    places
+};
+
 /// The characters of ZSCII from 155 when the story has no table of its own (S 3.8.5.3).
 const EXTRA: &str = "äöüÄÖÜß»«ëïÿËÏáéíóúýÁÉÍÓÚÝàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛåÅøØãñõÃÑÕæÆçÇþðÞÐ£œŒ¡¿";
 
@@ -208,12 +223,13 @@ impl Text<'_> {
     /// The Z-character of a ZSCII code and its alphabet, unless it needs an escape. The first two
     /// of the last alphabet are the escape and the newline.
     fn place(&self, zscii: u8) -> Option<(u8, u8)> {
-        let own = self.layout.alphabet;
-        let entry = |n: &u8| match own {
-            0 => ALPHABETS[usize::from(*n)] == zscii,
-            table => self.memory.byte(table + u32::from(*n)) == Ok(zscii),
-        };
-        let index = (0..52).chain(54..78).find(entry)?;
+        let index = match self.layout.alphabet {
+            0 => Some(PLACES[usize::from(zscii)]).filter(|&n| n != NOWHERE),
+            table => {
+                let entry = |n: &u8| self.memory.byte(table + u32::from(*n)) == Ok(zscii);
+                (0..52).chain(54..78).find(entry)
+            }
+        }?;
         Some((index / 26, index % 26 + 6))
     }
 

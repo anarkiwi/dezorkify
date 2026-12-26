@@ -4,10 +4,12 @@ use crate::{
     events::Event,
     handlers::{HANDLERS, Handlers},
     layout::Memory,
-    program::{Code, Header, NONE, RETURN, SHAPES, WINDOW, global, kind},
+    native::{Call, Core, FULL, LOCALS, Reply},
+    program::{Code, Header, Known, NONE, RETURN, Recent, SHAPES, WINDOW, global, kind},
     screen::{Cells, Screen},
     snapshot::{Levels, PAGE, Page, Pages},
 };
+use serde::Serialize;
 use std::{borrow::Cow, mem::take, sync::Arc};
 use thiserror::Error as ThisError;
 
@@ -38,7 +40,8 @@ impl Default for Config {
 }
 
 /// What the player does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Input {
     /// A line that the return key ends.
     Line(String),
@@ -137,7 +140,7 @@ pub enum FaultKind {
 }
 
 /// What a story printed.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     /// The text of the lower window.
     pub text: String,
@@ -168,32 +171,6 @@ pub struct Frame {
 pub(crate) struct Halt;
 
 pub(crate) type Step<T> = Result<T, Halt>;
-
-/// What becomes of the value of a routine.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Reply {
-    Store(u8),
-    Drop,
-    /// It goes to what the interpreter was doing, the last of `State::interrupted`.
-    Interrupt,
-}
-
-impl From<Option<u8>> for Reply {
-    fn from(store: Option<u8>) -> Reply {
-        store.map_or(Reply::Drop, Reply::Store)
-    }
-}
-
-/// A routine that runs. Its locals start at `locals` in the stack and its own values at `base`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Call {
-    pub routine: u32,
-    pub resume: u32,
-    pub locals: u16,
-    pub base: u16,
-    pub reply: Reply,
-    pub arguments: u8,
-}
 
 /// Random numbers as Frotz makes them.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -318,13 +295,6 @@ pub(crate) struct Counts {
     pub undone: u32,
 }
 
-/// The words of the stack. As many as 16 bits count can be used, and a call can write the most
-/// locals beyond them.
-const STACK: usize = WINDOW + LOCALS;
-
-/// More than a routine can have.
-const LOCALS: usize = 16;
-
 /// Runs a program.
 pub struct Machine {
     /// Counted by this machine alone, as all threads read the program all the time.
@@ -334,23 +304,17 @@ pub struct Machine {
     pub(crate) first: Arc<Arc<[Page]>>,
     pub(crate) config: Config,
     pub(crate) layout: Layout,
-    /// The window and a byte that makes a word at any address fit.
-    pub(crate) memory: Box<[u8; WINDOW + 1]>,
+    pub(crate) core: Box<Core>,
     /// The end of the story in the window.
     pub(crate) limit: usize,
     /// The end of dynamic memory.
     pub(crate) dynamic: usize,
-    /// The pages that differ from `pages`.
-    pub(crate) changed: [bool; WINDOW / PAGE],
     /// Dynamic memory at the last snapshot or restore.
     pub(crate) pages: Pages,
-    /// Locals and values of all routines that run.
-    pub(crate) stack: Box<[u16; STACK]>,
     pub(crate) top: u16,
     /// Of the innermost call.
     locals: u16,
     base: u16,
-    pub(crate) calls: Vec<Call>,
     pub(crate) pc: u32,
     pub(crate) random: Random,
     pub(crate) state: State,
@@ -358,6 +322,8 @@ pub struct Machine {
     pub(crate) upper: Cells,
     pub(crate) output: Output,
     steps: u64,
+    /// The instructions that the interpreter is to run until the next sample for `Native`.
+    unsampled: u64,
     pub(crate) counts: Counts,
     /// Whether the observer has been asked about the next instruction.
     pub(crate) asked: bool,
@@ -367,11 +333,7 @@ pub struct Machine {
     /// Room for `Events`.
     pub(crate) events: Vec<Event>,
     pub(crate) scratch: String,
-}
-
-fn zeroed<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
-    let zeros = vec![T::default(); N].into_boxed_slice();
-    zeros.try_into().unwrap_or_else(|_| unreachable!())
+    pub(crate) recent: Box<Recent>,
 }
 
 impl Machine {
@@ -379,19 +341,16 @@ impl Machine {
         let story = program.story();
         let layout = *story.layout();
         let limit = WINDOW.min(layout.length as usize);
-        let mut memory = zeroed();
-        memory[..limit].copy_from_slice(&story.bytes()[..limit]);
+        let mut core = Core::new();
+        core.memory[..limit].copy_from_slice(&story.bytes()[..limit]);
         let mut machine = Machine {
             limit,
             dynamic: limit.min(layout.static_base as usize),
-            memory,
-            changed: [false; WINDOW / PAGE],
+            core,
             pages: program.pages.iter().map(|_| None).collect(),
-            stack: zeroed(),
             top: 0,
             locals: 0,
             base: 0,
-            calls: Vec::new(),
             pc: 0,
             random: Random::new(config.seed),
             state: State {
@@ -406,11 +365,13 @@ impl Machine {
             upper: Cells::new(&config),
             output: Output::default(),
             steps: 0,
+            unsampled: 0,
             counts: Counts::default(),
             asked: false,
             held: None,
             events: Vec::new(),
             scratch: String::new(),
+            recent: Recent::new(),
             layout,
             first: Arc::new(program.pages.clone()),
             program: Arc::new(program),
@@ -424,7 +385,7 @@ impl Machine {
     pub(crate) fn start(&mut self) {
         self.set_header();
         self.top = 0;
-        self.calls.clear();
+        self.core.calls.truncate(0);
         self.pc = self.layout.initial_pc;
         let main = match self.layout.version {
             6 => self.pc - 1,
@@ -434,15 +395,16 @@ impl Machine {
             6 => self.view().byte(main).unwrap_or(0),
             _ => 0,
         };
-        self.stack[..usize::from(locals)].fill(0);
+        self.core.stack[..usize::from(locals)].fill(0);
         self.top = locals.into();
-        self.calls.push(Call {
+        self.core.calls.push(Call {
             routine: main,
             resume: 0,
             locals: 0,
             base: self.top,
-            reply: Reply::Drop,
+            reply: Reply::Drop.pack(),
             arguments: 0,
+            caller: 0,
         });
         self.enter_frame();
         self.state.status = match locals {
@@ -466,11 +428,44 @@ impl Machine {
         let mut asked = take(&mut self.asked);
         let handlers = &Handlers::<O>::TABLE;
         let known = program.cache.as_ref().map_or(&NONE, |c| &c.code);
+        let native = program.native.as_ref();
+        let native = native.filter(|_| !(O::STEPS || O::MEMORY || O::FLOW));
         let mut steps = self.steps;
+        // Where the next sample of what runs is due.
+        let mut sample = native.map_or(u64::MAX, |_| steps + self.unsampled);
+        let mut pause = end.min(sample);
         let stop = loop {
-            if steps >= end {
-                self.asked = asked;
-                break Stop::Budget;
+            if steps >= pause {
+                if steps >= end {
+                    self.asked = asked;
+                    break Stop::Budget;
+                }
+                if let Some(native) = native {
+                    let known = known.get(self.pc).is_some();
+                    sample = steps + native.sample(known, &self.core, self.pc);
+                }
+                pause = end.min(sample);
+            }
+            let mut place = known.get(self.pc);
+            if let Some(native) = native
+                && place.is_some_and(Known::has_code)
+            {
+                let most = (end - steps).min(i64::MAX as u64);
+                self.core.heard = self.listens().into();
+                if native.run(&mut self.core, self.pc, self.top, most) {
+                    let ran = most - self.core.steps;
+                    steps += ran;
+                    sample += ran;
+                    pause = end.min(sample);
+                    self.pc = self.core.pc as u32;
+                    self.top = (self.core.top / 2) as u16;
+                    self.enter_frame();
+                    if steps >= end {
+                        continue;
+                    }
+                    // The interpreter runs what machine code leaves.
+                    place = known.get(self.pc);
+                }
             }
             let pc = self.pc;
             if O::STEPS {
@@ -481,10 +476,9 @@ impl Machine {
                 }
                 asked = false;
             }
-            steps += 1;
             let decoded;
-            let code = match known.get(pc) {
-                Some(code) => code,
+            let code = match place {
+                Some(known) => &known.code,
                 None => match self.decode(&program, pc) {
                     Ok(code) => {
                         decoded = code;
@@ -493,12 +487,14 @@ impl Machine {
                     Err(Halt) => break self.stop(),
                 },
             };
+            steps += 1;
             match handlers[usize::from(code.handler) % HANDLERS](self, observer, &program, code) {
                 Ok(next) => self.pc = next,
                 Err(Halt) => break self.stop(),
             }
         };
         self.steps = steps;
+        self.unsampled = native.map_or(self.unsampled, |_| sample - steps);
         stop
     }
 
@@ -512,8 +508,8 @@ impl Machine {
         };
         let code = Code::new(&insn, self.view(), &self.layout);
         let cache = program.cache.as_ref();
-        let kept = cache.and_then(|c| c.code.or_make(pc, || code));
-        Ok(kept.map_or(Cow::Owned(code), Cow::Borrowed))
+        let kept = cache.and_then(|c| c.code.or_make(pc, || Known::new(code)));
+        Ok(kept.map_or(Cow::Owned(code), |known| Cow::Borrowed(&known.code)))
     }
 
     /// End the run because the instruction breaks a rule.
@@ -599,10 +595,10 @@ impl Machine {
     /// Change dynamic memory. Nothing changes if any of it is outside.
     pub fn poke(&mut self, address: u32, bytes: &[u8]) -> Result<(), InputError> {
         let at = address as usize;
-        let place = self.memory[..self.dynamic].get_mut(at..at.saturating_add(bytes.len()));
+        let place = self.core.memory[..self.dynamic].get_mut(at..at.saturating_add(bytes.len()));
         place.ok_or(InputError::Address)?.copy_from_slice(bytes);
         if !bytes.is_empty() {
-            self.changed[at / PAGE..=(at + bytes.len() - 1) / PAGE].fill(true);
+            self.core.changed[at / PAGE..=(at + bytes.len() - 1) / PAGE].fill(true);
         }
         Ok(())
     }
@@ -636,7 +632,7 @@ impl Machine {
 
     /// Dynamic and static memory, as far as 16-bit addresses reach.
     pub fn memory(&self) -> &[u8] {
-        &self.memory[..self.limit]
+        &self.core.memory[..self.limit]
     }
 
     /// The value of a global variable, 16 to 255. It is 0 outside the story.
@@ -657,13 +653,13 @@ impl Machine {
 
     /// The routines that run, outermost first.
     pub fn frames(&self) -> Vec<Frame> {
-        let ends = self.calls.iter().skip(1).map(|c| c.locals);
+        let ends = self.core.calls.iter().skip(1).map(|c| c.locals);
         let ends = ends.chain([self.top]);
-        let words = |from: u16, to: u16| self.stack[from.into()..to.into()].to_vec();
+        let words = |from: u16, to: u16| self.core.stack[from.into()..to.into()].to_vec();
         let frame = |(call, end): (&Call, u16)| Frame {
             routine: call.routine,
             resume: call.resume,
-            store: match call.reply {
+            store: match Reply::unpack(call.reply) {
                 Reply::Store(variable) => Some(variable),
                 Reply::Drop | Reply::Interrupt => None,
             },
@@ -671,7 +667,7 @@ impl Machine {
             locals: words(call.locals, call.base),
             stack: words(call.base, end),
         };
-        self.calls.iter().zip(ends).map(frame).collect()
+        self.core.calls.iter().zip(ends).map(frame).collect()
     }
 
     /// The whole story as it is now.
@@ -682,7 +678,7 @@ impl Machine {
     /// Take the places of locals and values from the innermost call.
     #[inline(always)]
     pub(crate) fn enter_frame(&mut self) {
-        if let Some(call) = self.calls.last() {
+        if let Some(call) = self.core.calls.last() {
             (self.locals, self.base) = (call.locals, call.base);
         }
     }
@@ -690,7 +686,7 @@ impl Machine {
     #[inline(always)]
     fn word_at(&self, address: u16) -> Option<u16> {
         let at = usize::from(address);
-        let word = u16::from_be_bytes([self.memory[at], self.memory[at + 1]]);
+        let word = u16::from_be_bytes([self.core.memory[at], self.core.memory[at + 1]]);
         (at + 1 < self.limit).then_some(word)
     }
 
@@ -709,7 +705,7 @@ impl Machine {
         if at >= self.limit {
             return Err(self.fault(FaultKind::Read));
         }
-        let value = self.memory[at];
+        let value = self.core.memory[at];
         if O::MEMORY {
             o.read(self.pc, address.into(), 1, value.into());
         }
@@ -723,12 +719,12 @@ impl Machine {
             return Err(self.fault(FaultKind::Write));
         }
         if O::MEMORY {
-            let old = u16::from_be_bytes([self.memory[at], self.memory[at + 1]]);
+            let old = u16::from_be_bytes([self.core.memory[at], self.core.memory[at + 1]]);
             o.write(self.pc, address.into(), 2, old, new);
         }
-        self.changed[at / PAGE] = true;
-        self.changed[(at + 1) / PAGE % (WINDOW / PAGE)] = true;
-        [self.memory[at], self.memory[at + 1]] = new.to_be_bytes();
+        self.core.changed[at / PAGE] = true;
+        self.core.changed[(at + 1) / PAGE % (WINDOW / PAGE)] = true;
+        [self.core.memory[at], self.core.memory[at + 1]] = new.to_be_bytes();
         Ok(())
     }
 
@@ -739,11 +735,11 @@ impl Machine {
             return Err(self.fault(FaultKind::Write));
         }
         if O::MEMORY {
-            let old = self.memory[at];
+            let old = self.core.memory[at];
             o.write(self.pc, address.into(), 1, old.into(), new.into());
         }
-        self.changed[at / PAGE] = true;
-        self.memory[at] = new;
+        self.core.changed[at / PAGE] = true;
+        self.core.memory[at] = new;
         Ok(())
     }
 
@@ -752,7 +748,7 @@ impl Machine {
         if self.top == u16::MAX {
             return Err(self.fault(FaultKind::StackFull));
         }
-        self.stack[usize::from(self.top)] = value;
+        self.core.stack[usize::from(self.top)] = value;
         self.top += 1;
         Ok(())
     }
@@ -763,7 +759,7 @@ impl Machine {
             return Err(self.fault(FaultKind::StackEmpty));
         }
         self.top -= 1;
-        Ok(self.stack[usize::from(self.top)])
+        Ok(self.core.stack[usize::from(self.top)])
     }
 
     /// The place of a local variable, counted from 0.
@@ -773,7 +769,7 @@ impl Machine {
         if at >= self.base {
             return Err(self.fault(FaultKind::Local));
         }
-        Ok(&mut self.stack[usize::from(at)])
+        Ok(&mut self.core.stack[usize::from(at)])
     }
 
     #[inline(always)]
@@ -795,7 +791,7 @@ impl Machine {
             if kind & u16::from(at >= self.base) != 0 {
                 return Err(self.fault(FaultKind::Local));
             }
-            return Ok(value ^ (value ^ self.stack[usize::from(at)]) & mask);
+            return Ok(value ^ (value ^ self.core.stack[usize::from(at)]) & mask);
         }
         match kind {
             kind::GLOBAL => self.word(o, value),
@@ -820,7 +816,7 @@ impl Machine {
     fn place(&mut self, variable: u16) -> Step<&mut u16> {
         match variable {
             0 if self.top == self.base => Err(self.fault(FaultKind::StackEmpty)),
-            0 => Ok(&mut self.stack[usize::from(self.top - 1)]),
+            0 => Ok(&mut self.core.stack[usize::from(self.top - 1)]),
             _ => self.local(variable - 1),
         }
     }
@@ -919,9 +915,15 @@ impl Machine {
         reply: Reply,
         resume: u32,
     ) -> Step<u32> {
+        let packed = routine;
         let routine = self.layout.routine(routine);
         let header = Header::new(self.view(), &self.layout, routine);
         let header = self.check(header, FaultKind::NoRoutine)?;
+        if let Some(native) = &self.program.native
+            && routine >= self.layout.static_base
+        {
+            native.know(packed, header);
+        }
         self.open(o, routine, header, arguments, reply, resume)
     }
 
@@ -937,7 +939,7 @@ impl Machine {
         resume: u32,
     ) -> Step<u32> {
         let base = self.top.checked_add(header.locals.into());
-        let base = base.filter(|_| self.calls.len() < WINDOW);
+        let base = base.filter(|_| self.core.calls.len() < WINDOW);
         let base = self.check(base, FaultKind::StackFull)?;
         // Writing all places is faster than counting. Those that are no locals are free.
         let top = usize::from(self.top);
@@ -946,14 +948,16 @@ impl Machine {
         if !header.zero {
             self.initial_values(header, count, &mut locals);
         }
-        self.stack[top..top + LOCALS].copy_from_slice(&locals);
-        self.calls.push(Call {
+        self.core.stack[top..top + LOCALS].copy_from_slice(&locals);
+        let full = if self.top == u16::MAX { FULL } else { 0 };
+        self.core.calls.push(Call {
             routine,
             resume,
             locals: self.top,
             base,
-            reply,
             arguments: count,
+            caller: (self.base - self.locals + 1) as u8 | full,
+            reply: reply.pack(),
         });
         (self.locals, self.base, self.top) = (self.top, base, base);
         if O::FLOW {
@@ -976,17 +980,18 @@ impl Machine {
     /// Return from the innermost routine.
     #[inline(always)]
     pub(crate) fn leave<O: Observer>(&mut self, o: &mut O, value: u16) -> Step<u32> {
-        let [.., caller, call] = self.calls[..] else {
+        let [.., caller, call] = self.core.calls[..] else {
             return Err(self.fault(FaultKind::Return));
         };
-        if call.reply == Reply::Interrupt {
+        let reply = Reply::unpack(call.reply);
+        if reply == Reply::Interrupt {
             return self.resume_interrupted(o, value);
         }
-        self.calls.pop();
+        self.core.calls.truncate(self.core.calls.len() - 1);
         self.top = call.locals;
         (self.locals, self.base) = (caller.locals, caller.base);
         // The store can break a rule, and then the observer hears of no return.
-        if let Reply::Store(variable) = call.reply {
+        if let Reply::Store(variable) = reply {
             self.store(o, variable, value)?;
         }
         if O::FLOW {

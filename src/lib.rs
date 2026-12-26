@@ -1,6 +1,8 @@
 //! Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8.
 //!
 //! `S` in comments cites the Z-Machine Standards Document 1.1.
+#![deny(unsafe_code)]
+
 mod audit;
 mod batch;
 mod claims;
@@ -9,11 +11,14 @@ mod decode;
 mod descend;
 mod dictionary;
 mod events;
+mod explore;
 mod handlers;
 mod input;
 mod layout;
 mod machine;
 mod map;
+#[allow(unsafe_code)]
+mod native;
 mod object;
 mod observer;
 mod opcode;
@@ -34,6 +39,7 @@ pub use claims::Ground;
 pub use decode::{Branch, Insn, Operand, Operands, Target, decode};
 pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disassemble_with};
 pub use dictionary::Word;
+pub use explore::{Broken, Change, Exploration, Explored, Reached, Side, Way, explore};
 pub use layout::{Error, ErrorKind, Layout};
 pub use machine::{
     Config, Fault, FaultKind, Frame, Input, InputError, Machine, Output, Stop, Timer,

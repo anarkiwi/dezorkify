@@ -164,6 +164,9 @@ fn bench_reports_rates() {
         let steps = rate["instructions_per_second"].as_f64().unwrap();
         assert_eq!(steps > 0.0, rate["name"] != "restore");
     }
+    let interpreted = ["--turns=10", "--threads=2", "--json", "--interpreted"];
+    let run = Files::new("c\nr\nq\nc\n").run("bench", "play", &interpreted);
+    assert_eq!(lines(&run)[0]["rates"].as_array().unwrap().len(), 3);
     // Without inputs the turn before the first is repeated.
     let run = Files::new("").run("bench", "play", &["--turns=3", "--threads=1", "--no-text"]);
     let text = String::from_utf8(run.stdout).unwrap();
@@ -287,4 +290,27 @@ fn repeat_goes_on_from_the_inputs() {
             (&"quit".into(), &turns.into())
         );
     }
+}
+
+#[test]
+fn explore_prints_sides_and_faults() {
+    let files = Files::new("look\n");
+    let story = play::compile("explore", 5);
+    std::fs::write(files.path("explore"), story).unwrap();
+    let options = ["--players=4", "--turns=12"];
+    let run = files.run("explore", "explore", &options);
+    assert!(run.status.success() && run.stderr.is_empty());
+    let text = String::from_utf8(run.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains(" by play, ") && lines[0].ends_with(" left"));
+    assert!(lines[1].starts_with("left  "));
+    let fault = lines.last().unwrap();
+    assert!(fault.ends_with("division by zero, with 1 change of memory"));
+    let run = files.run("explore", "explore", &[&options[..], &["--json"]].concat());
+    let [found] = &self::lines(&run)[..] else {
+        panic!("one line")
+    };
+    let first = &found["sides"][0]["way"];
+    assert_eq!(first["seed"], 1);
+    assert!(found["faults"][0]["way"]["changes"][0]["step"].is_u64());
 }

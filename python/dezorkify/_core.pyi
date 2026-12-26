@@ -11,6 +11,7 @@ __all__ = [
     "Mask",
     "Goal",
     "Coverage",
+    "Explored",
     "States",
     "Frame",
     "Turns",
@@ -24,11 +25,14 @@ __version__: str
 
 @final
 class Program:
-    """A story, checked and decoded. All threads can share it."""
+    """A story, checked and decoded. All threads can share it.
 
-    def __new__(cls, data: bytes) -> Program: ...
+    Hot code becomes machine code, unless `compiled` is false.
+    """
+
+    def __new__(cls, data: bytes, compiled: bool = True) -> Program: ...
     @staticmethod
-    def open(path: str | PathLike[str]) -> Program: ...
+    def open(path: str | PathLike[str], compiled: bool = True) -> Program: ...
     @property
     def version(self) -> int: ...
     @property
@@ -47,6 +51,34 @@ class Program:
         budget: int = 10_000_000,
     ) -> Turns:
         """The opening of the story up to the first prompt, for each seed."""
+
+    def explore(
+        self,
+        inputs: Sequence[str] | None = None,
+        *,
+        seed: int = 1,
+        players: int = 100,
+        turns: int = 60,
+        rounds: int = 4,
+        budget: int = 1_000_000,
+        threads: int = 0,
+    ) -> Explored:
+        """Change memory to take the sides of branches that random play does not."""
+
+@final
+class Explored:
+    """What an exploration found. A way with changes can lead to a state that no player can reach."""
+
+    @property
+    def states(self) -> States:
+        """The state after the turn that took each of `sides`."""
+
+    @property
+    def sides(self) -> list[dict[str, Any]]: ...
+    @property
+    def left(self) -> list[dict[str, Any]]: ...
+    @property
+    def faults(self) -> list[dict[str, Any]]: ...
 
 @final
 class Mask:

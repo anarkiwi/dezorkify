@@ -211,7 +211,7 @@ fn go<'a>(
             text: machine.take_output().text,
             draws: machine.counts.draws.wrapping_sub(counts.draws),
             restarts: machine.counts.restarts.wrapping_sub(counts.restarts),
-            frames: machine.calls.len() as u32,
+            frames: machine.core.calls.len() as u32,
             steps: machine.steps() - steps,
             stop: player.stop,
         });

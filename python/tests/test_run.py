@@ -14,9 +14,15 @@ COLUMNS = ["parent", "line", "stop", "pc", "steps", "room", "typed", "timer", "t
 
 
 def same(a, b):
-    """Whether two batches agree in all columns, texts and states."""
+    """Whether two batches of a program agree in all columns, texts and states."""
+    return same_results(a, b) and a.states.same(b.states).all()
+
+
+def same_results(a, b):
+    """Whether two batches agree in all columns, texts and hashes of states."""
     columns = all(np.array_equal(getattr(a, name), getattr(b, name)) for name in COLUMNS)
-    return columns and a.texts() == b.texts() and a.states.same(b.states).all()
+    states = np.array_equal(a.states.hash(), b.states.hash())
+    return columns and states and a.texts() == b.texts()
 
 
 @pytest.mark.parametrize("version", range(3, 9))
@@ -299,3 +305,21 @@ def test_repeat_agrees_with_runs(play):
     assert dz.repeat(start, []).end == "refused"
     with pytest.raises(ValueError):
         dz.repeat(start + start, ["c"])
+
+
+def test_results_are_the_same_without_machine_code(story):
+    path = story("play", 5)
+    data = path.read_bytes()
+    batches = []
+    for program in (
+        dz.Program.open(path),
+        dz.Program(data, compiled=True),
+        dz.Program.open(path, compiled=False),
+        dz.Program(data, compiled=False),
+    ):
+        states = program.start(seeds=[1, 2, 3]).states
+        # Enough for code to get hot, and then some that runs it.
+        states.run(LINES * 500)
+        batches.append(states.run(LINES * 50))
+    for batch in batches[1:]:
+        assert same_results(batches[0], batch)
