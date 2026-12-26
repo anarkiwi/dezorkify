@@ -1,0 +1,135 @@
+# Virtual machine
+
+Specification of the Z-machine that solvers and analyzers run in parallel. It covers versions 3 to 8 and builds on the [decoder](decoder.md). S cites the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html). The [provenance rules](decoder.md#provenance) of the decoder hold here too: no other interpreter is read.
+
+## Shape
+
+```text
+Story -> Program (immutable, Arc, one for all threads)
+           |-- Machine (one for each worker, reused)  <-- restore -- Snapshot (shared pages, Send + Sync)
+           `-- decoded code, strings, dictionary index
+```
+
+* **Program** holds what no run changes. Code in static and high memory cannot change, so each instruction there is decoded once, at first use, into a form that names its handler and has its operand kinds resolved. Threads share it without locks on the path of a decoded instruction. Code that starts in or reaches into dynamic memory is decoded each time it runs. Strings outside dynamic memory are decoded once if nothing in dynamic memory changes their meaning, which the abbreviation table can. The dictionary of the header has an index when it is in static memory.
+* **Machine** has the 64 KB that 16-bit addresses reach as one flat array, so that a data access by a 16-bit address needs no check but the one for writes at or above static memory and the one for the end of a short story. Locals and evaluation stacks of all frames share one array. A machine allocates nothing while it runs, apart from growth of its output, undo states and stacks.
+* **Snapshot** has dynamic memory as pages of 256 bytes behind `Arc`. Pages that did not change are shared with the snapshot that the machine last took or restored. A machine marks the pages that it writes. `restore` copies only pages that are marked or that differ in identity, and `snapshot` allocates only marked pages.
+
+## Library
+
+```rust
+impl Program {
+    pub fn new(story: Story) -> Arc<Program>;
+    pub fn uncached(story: Story) -> Arc<Program>;   // decodes every instruction each time it runs
+    pub fn story(&self) -> &Story;
+}
+#[derive(Clone, Debug)] pub struct Config {
+    pub seed: u32, pub columns: u8, pub rows: u8,
+    pub interpreter: u8, pub interpreter_version: u8,
+    pub text: bool,         // false drops printed text of the screen without decoding strings for it
+}                           // Default: 1, 80, 24, 1, b'F', true
+impl Machine {              // Send
+    pub fn new(program: Arc<Program>, config: Config) -> Machine;
+    pub fn run<O: Observer>(&mut self, observer: &mut O, budget: u64) -> Stop;
+    pub fn give(&mut self, input: &Input) -> Result<(), InputError>;
+    pub fn take_output(&mut self) -> Output;
+    pub fn snapshot(&mut self) -> Snapshot;
+    pub fn restore(&mut self, from: &Snapshot) -> Result<(), InputError>;
+    pub fn reseed(&mut self, seed: u32);     // as if this seed had been given at the start, before any draw
+    pub fn pc(&self) -> u32;                 // of the next instruction, or of the pending input instruction
+    pub fn steps(&self) -> u64;              // instructions run since `new`; `restore` leaves it alone
+    pub fn memory(&self) -> &[u8];           // dynamic and static memory, at most 64 KB
+    pub fn global(&self, variable: u8) -> u16;   // 16 to 255
+    pub fn frames(&self) -> Vec<Frame>;      // outermost first
+}
+pub struct Frame { pub routine: u32, pub resume: u32, pub store: Option<u8>, pub arguments: u8,
+                   pub locals: Vec<u16>, pub stack: Vec<u16> }   // routine: header address, 0 for the outermost before version 6
+#[derive(Clone, Debug, PartialEq, Eq)] pub enum Input { Line(String), Ended(String, u8), Key(u8), Timeout }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Stop {
+    Line { timer: Option<Timer> }, Key { timer: Option<Timer> }, Quit, Budget, Observer, Fault(Fault),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Timer { pub tenths: u16, pub routine: u32 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Fault { pub pc: u32, pub kind: FaultKind }
+#[derive(Clone, Debug, Default)] pub struct Output { pub text: String, pub upper: Vec<String>, pub transcript: String }
+impl Snapshot {             // Clone, Send, Sync, Eq, Hash
+    pub fn hash(&self) -> u64;               // of all that Eq compares
+    pub fn memory_hash(&self) -> u64;        // of dynamic memory alone
+    pub fn memory(&self) -> Vec<u8>;         // dynamic memory
+    pub fn shared_pages(&self, other: &Snapshot) -> usize;   // pages that are the same allocation
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum InputError { Unexpected, Story }   // Story: the snapshot is of another story
+pub struct Job<'a> { pub from: &'a Snapshot, pub input: Option<Input>, pub seed: Option<u32> }   // seed: reseed before the run
+pub struct Outcome<O> { pub stop: Stop, pub snapshot: Snapshot, pub output: Output, pub steps: u64, pub observer: O }
+pub fn run_batch<O: Observer + Default + Send>(program: &Arc<Program>, config: &Config, jobs: &[Job], budget: u64)
+    -> Vec<Result<Outcome<O>, InputError>>;  // in the order of the jobs
+```
+
+`Fault` implements `std::error::Error` and shows the address in hexadecimal. `Input::Line` ends with the return key. `Input::Ended` names the ZSCII code of the key that ended the line.
+
+### Observers
+
+```rust
+pub trait Observer {
+    const STEPS: bool = false;    // call `step`
+    const MEMORY: bool = false;   // call `read` and `write`
+    const FLOW: bool = false;     // call `call`, `leave`, `branch` and `random`
+    fn step(&mut self, _machine: &Machine, _pc: u32) -> bool { true }   // before each instruction; false stops before it
+    fn read(&mut self, _pc: u32, _address: u32, _size: u8, _value: u16) {}
+    fn write(&mut self, _pc: u32, _address: u32, _size: u8, _old: u16, _new: u16) {}
+    fn reset(&mut self, _pc: u32) {}      // with MEMORY: `restart` or `restore_undo` replaced dynamic memory
+    fn call(&mut self, _pc: u32, _routine: u32, _arguments: &[u16]) {}
+    fn leave(&mut self, _pc: u32, _resume: u32, _value: Option<u16>) {}
+    fn branch(&mut self, _pc: u32, _taken: bool) {}
+    fn random(&mut self, _pc: u32, _range: i16, _value: u16) {}
+}
+```
+
+`()` observes nothing and a pair of observers is an observer. The constants select code when it is compiled, so a hook that is off costs nothing. A run that an observer stopped goes on with the next `run`, which does not ask about the same instruction again. Reads and writes are those of data by instructions, including globals, objects, properties and the tables of input, and not fetches, stack, locals or text. A `read` is made for all bytes of dynamic memory that the result of an instruction depends on, including those that it passes on its way along a list of properties or siblings. A store counts as a write also when it leaves the value as it was. `call` is made for a routine that is entered, not for a call of address 0.
+
+These rules let an observer keep the last writer of each address and the stack of calls:
+
+* Every change to dynamic memory is a `write` or part of a `reset`. That includes output stream 3 with its length word, `copy_table`, `encode_text`, `tokenise`, and the text and parse buffers of an input instruction. Input changes memory within the next `run`, at the address of the input instruction, and not in `give`. Fields that the interpreter sets in the header are a `write` when an instruction causes them.
+* An instruction that faults makes no `write`, `reset`, `call` or `leave`. What it read before the fault may have been reported.
+* `call` and `leave` are balanced. `leave` has the value that the routine returns, also when the call discards it. `throw` makes a `leave` for each frame that it ends, innermost first, with the value on the last and `None` on the others. The `call` of a timer routine has the address of the pending input instruction, and its `leave` resumes there. `restart` and `restore_undo` replace the frames without a `leave`.
+
+`Coverage` implements `Observer` and `Default`: `executed(&self) -> impl Iterator<Item = u32>` in order of address, `calls(&self) -> &BTreeSet<(u32, u32)>` of call site and routine, and `merge(&mut self, &Self)`. It marks an instruction in constant time.
+
+## Behaviour
+
+1. `run` goes on until the story waits for input, stops, breaks a rule, or has run `budget` more instructions. It never blocks and never panics on any story. `Stop::Budget` is resumable, and splitting a run into pieces changes nothing.
+2. `give` is an error when the story waits for another kind of input or for none, and changes nothing then. `Timeout` runs the timer's routine to its end and goes back to waiting, or ends the input when the routine returns true. The timer routine runs within the next `run`, under its budget and observer.
+3. Everything a run does follows from the snapshot, the input and the configuration. `restore` and `run_batch` refuse a snapshot of a story with other bytes, and `restore` changes nothing then. A snapshot of an uncached program of the same story is accepted.
+4. Random numbers follow Frotz, so that runs can be compared. The state is a `u32`, at first the seed. A draw sets it to `state * 22695477 + 1` and takes bits 16 to 30 as `r`. `random n` for positive `n` stores `r mod n + 1`. `random 0` sets the state to the seed. `random -n` with `n` from 1000 sets the state to `n`. Below 1000 it starts the sequence 1, 2, ... n, 1, ..., taken mod the range and plus 1 as in `(counter mod range) + 1` with the counter from 0. A seed of 0 is taken as 1.
+5. `save` and `restore` to files report failure. `save_undo` and `restore_undo` work, with at least 8 levels. `restart` works and does not reset the random numbers. `verify` tells the truth. `piracy` branches.
+6. Output stream 3 nests to 16 levels. Stream 2 goes to `transcript`. Stream 4 is dropped.
+7. `text` is what goes to the lower window, unwrapped, with `\n` for ZSCII 13. `upper` is the upper window as rows without trailing spaces, as it is when the output is taken. In version 3 the status line is not in `upper`. In version 6 text of window 0 is `text`, text of other windows is dropped, and picture, mouse and menu operations have no effect: `picture_data` does not branch, `make_menu` does not branch.
+8. The header is set as S 11 asks: columns, rows, interpreter number and version, standard revision 1.1, and flags of what is there: styles, fixed font, timed input, undo, split windows and status line. Colours, pictures, sound, mouse and menus are not. Requests that are not granted are cleared in Flags 2. The transcript and fixed-pitch bits of Flags 2 survive `restart` and `restore_undo`.
+9. Division by zero, a stack that is empty, a call to no routine, a write outside dynamic memory, a read outside the story, or an illegal opcode is a fault at the address of the instruction. A fault leaves dynamic memory as it was before the instruction. Object 0 is no fault: tests on it are false, its relatives are 0, and changes to it do nothing. The same holds for an attribute out of range, which a published story sets (S 12).
+10. Equality and hash of snapshots cover all that a later run depends on, apart from undo states and what is shown in the upper window. The step count does not count.
+11. Routines that the interpreter calls are the one of timed input (rule 2) and the newline interrupt of version 6 (S 8.8.3.2.2). As text is not wrapped, only a printed ZSCII 13 counts as a new line for it. Its `call` has the address of the instruction that prints. No sound plays, so none ends and the routine of `sound_effect` is not called.
+12. Where the Standard leaves a choice, these hold, for this machine and for any other reading of the code:
+
+| Case | Result |
+| --- | --- |
+| The address of `loadw`, `loadb`, `storew` and `storeb` | `base + 2 * index` or `base + index`, modulo 65536 |
+| `log_shift` by more than 15 places | 0 |
+| `art_shift` right by more than 15 places | 0 or -1, by the sign |
+| `-32768 / -1` and its remainder | -32768 and 0 |
+| `get_prop` of a property longer than 2 bytes | its first word |
+| An instruction that names variable 0 when the stack is empty | a fault, also when it only replaces the top |
+| `push_stack` | stores at the word whose number is the count of free places, then lowers the count |
+
+## Command
+
+`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. A fault gives exit status 1. The end of the inputs ends the run.
+
+`dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--json]` plays the inputs once, then repeats each turn from its snapshot by `run_batch` and reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
+
+## Checks
+
+| Check | Source of truth |
+| --- | --- |
+| `tests/conformance.rs` | The CZECH and Praxix test stories |
+| `tests/frotz.rs` | `dfrotz` on random commands made of words of each story |
+| `tests/machine.rs` | Fixtures for faults, inputs, snapshots, observers and batches |
+
+`Program::uncached` runs the same handlers on instructions that are decoded anew. Both programs must agree on every step.

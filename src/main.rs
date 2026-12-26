@@ -1,4 +1,6 @@
 //! The command line.
+mod play;
+
 use clap::{Args, Parser, Subcommand};
 use dezorkify::{Info, Story, disassemble_with};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -9,7 +11,7 @@ use std::{
     process::ExitCode,
 };
 
-/// Read Z-machine story files of versions 3 to 8.
+/// Read and run Z-machine story files of versions 3 to 8.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -28,6 +30,10 @@ enum Command {
     },
     /// Print the instructions.
     Disasm(Disasm),
+    /// Play a story with one input for each line.
+    Run(play::Run),
+    /// Measure how fast the turns of a session run.
+    Bench(play::Bench),
 }
 
 #[derive(Args)]
@@ -92,6 +98,8 @@ fn run(command: &Command) -> Result<(), Box<dyn Error>> {
                 _ => found.listing(&mut out)?,
             }
         }
+        Command::Run(options) => play::run(options, open(&options.story)?, &mut out)?,
+        Command::Bench(options) => play::bench(options, open(&options.story)?, &mut out)?,
     }
     Ok(out.flush()?)
 }

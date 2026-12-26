@@ -87,6 +87,18 @@ fn initial_values_of_locals() {
     assert_eq!(found.routines[1].basis, Basis::Decoded);
 }
 
+/// The initial values of the locals of a called routine lie beyond the end.
+#[test]
+fn a_story_that_ends_in_a_routine_header() {
+    let call = [0xe0, 0x3f, 0x02, 0x7f, 0, 0xba];
+    for size in 0x4ff..0x503 {
+        let s = story(3, size, &[(0x400, &call), (0x4fe, &[2])]);
+        let found = sweep(s);
+        let errors: Vec<_> = found.errors.iter().map(|e| (e.pc, e.error.kind)).collect();
+        assert_eq!(errors, [(0x4fe, ErrorKind::End)], "{size:x}");
+    }
+}
+
 #[test]
 fn paths_that_fail_are_listed() {
     // A call of a routine with 200 locals, a branch beyond the end, and an illegal opcode.

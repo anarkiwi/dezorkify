@@ -161,7 +161,10 @@ pub(crate) fn text_end(memory: Memory, mut at: u32) -> Result<u32, Error> {
 
 /// Decode the instruction at an address.
 pub fn decode(memory: &[u8], layout: &Layout, pc: u32) -> Result<Insn, Error> {
-    let memory = Memory::new(memory, layout);
+    decode_in(Memory::new(memory, layout), layout, pc)
+}
+
+pub(crate) fn decode_in(memory: Memory, layout: &Layout, pc: u32) -> Result<Insn, Error> {
     decode_with(memory, layout, pc, |at| text_end(memory, at))
 }
 

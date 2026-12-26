@@ -1,6 +1,6 @@
 # dezorkify
 
-Parser, decoder and disassembler for Z-machine story files of versions 3 to 8, as a Rust library and a command line.
+Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8, as a Rust library and a command line.
 
 ## Usage
 
@@ -8,9 +8,11 @@ Parser, decoder and disassembler for Z-machine story files of versions 3 to 8, a
 cargo install --path .
 dezorkify info STORY [--json]
 dezorkify disasm STORY [--json | --dot] [--routine=HEX ...] [--no-sweep]
+dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]
+dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--json]
 ```
 
-`info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks.
+`info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks. `run` plays a story with a line of the file or of standard input for each prompt. `bench` repeats the turns of a file of inputs on all threads and prints how many run in a second.
 
 ```rust
 let story = dezorkify::Story::new(std::fs::read("story.z5")?)?;
@@ -18,11 +20,26 @@ let insn = story.decode(story.layout().initial_pc)?;
 println!("{} {:?}", insn.op.name(), insn.operands());
 ```
 
-[docs/decoder.md](docs/decoder.md) specifies the library, the rules and the JSON.
+A `Machine` runs a `Program`, which all threads can share. A `Snapshot` keeps a state of it, and `run_batch` runs many turns in parallel. An `Observer` sees instructions, memory and calls.
+
+```rust
+use dezorkify::{Config, Coverage, Input, Machine, Program};
+
+let mut machine = Machine::new(Program::new(story), Config::default());
+machine.run(&mut (), u64::MAX);
+let start = machine.snapshot();
+let mut coverage = Coverage::default();
+machine.give(&Input::Line("open mailbox".into()))?;
+let stop = machine.run(&mut coverage, 1_000_000);
+println!("{stop:?} {}", machine.take_output().text);
+machine.restore(&start)?;
+```
+
+[docs/decoder.md](docs/decoder.md) specifies the decoder, the rules and the JSON, and [docs/vm.md](docs/vm.md) the machine.
 
 ## Tests
 
-The tests need `inform6`, `txd` and the stories that `tests/stories.toml` pins.
+The tests need `inform6`, `txd`, `dfrotz` and the stories that `tests/stories.toml` pins.
 
 ```
 pip install -r requirements-dev.txt

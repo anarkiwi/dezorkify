@@ -7,7 +7,7 @@ RUN curl -fsSL --retry 3 -o ztools.tar.gz https://ifarchive.org/if-archive/infoc
     && tar xzf ztools.tar.gz && make CC="gcc -std=gnu89 -w" txd
 
 FROM rust:slim-trixie AS tools
-RUN apt-get update && apt-get install -y --no-install-recommends inform6-compiler python3-venv && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends frotz inform6-compiler python3-venv && rm -rf /var/lib/apt/lists/*
 RUN rustup component add clippy llvm-tools-preview rustfmt && cargo install --locked cargo-llvm-cov
 COPY --from=txd /ztools/txd /usr/local/bin/
 ENV PATH=/venv/bin:$PATH
