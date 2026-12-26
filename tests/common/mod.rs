@@ -61,12 +61,13 @@ pub fn addresses(report: &Value, basis: Option<&str>) -> BTreeSet<u32> {
 /// An instruction that `txd` lists.
 #[derive(Debug)]
 pub struct Listed {
-    /// The length, unless it has inline text.
-    pub size: Option<u32>,
+    /// The bytes, unless it has inline text.
+    pub bytes: Option<Vec<u8>>,
     pub words: Vec<String>,
 }
 
-/// What `txd` lists, by address.
+/// What `txd` lists, by address. Every line with an address in a section of code has to be an
+/// instruction.
 pub fn txd(path: &Path) -> BTreeMap<u32, Listed> {
     let run = Command::new("txd")
         .args(["-a", "-d", "-g", "-n", "-w", "0"])
@@ -76,44 +77,80 @@ pub fn txd(path: &Path) -> BTreeMap<u32, Listed> {
     assert!(run.status.success());
     let text: String = run.stdout.iter().map(|&b| char::from(b)).collect();
     let mut found = BTreeMap::new();
-    let mut open: Option<(u32, Option<u32>)> = None;
+    let mut open: Option<(u32, Option<Vec<u8>>)> = None;
+    let mut code = false;
+    let strings: BTreeMap<String, &str> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, text) = line.split_once(": S")?.1.split_once(' ')?;
+            Some((format!("s{name}"), text))
+        })
+        .collect();
     for line in text.lines() {
+        if line.starts_with("[Start of") {
+            code = line.starts_with("[Start of code");
+        } else if line.starts_with("[End of") {
+            code = line.starts_with("[End of data");
+        }
+        if !code {
+            continue;
+        }
         let mut rest = line;
-        if let Some((head, tail)) = line.split_once(":  ")
-            && let Ok(pc) = u32::from_str_radix(head.trim(), 16)
-            && !tail.starts_with(' ')
-        {
-            let bytes = tail
+        let address = line.split_once(": ").and_then(|(head, tail)| {
+            let pc = u32::from_str_radix(head.trim(), 16).ok()?;
+            Some((pc, tail.trim_start()))
+        });
+        if let Some((pc, tail)) = address {
+            assert!(open.is_none(), "no instruction before {line:?}");
+            let bytes: Vec<u8> = tail
                 .split(' ')
-                .take_while(|w| w.len() == 2 && u8::from_str_radix(w, 16).is_ok())
-                .count();
-            rest = tail.get(3 * bytes..).unwrap_or("").trim_start();
+                .map_while(|w| (w.len() == 2).then(|| u8::from_str_radix(w, 16).ok())?)
+                .collect();
+            assert!(!bytes.is_empty(), "no bytes in {line:?}");
+            rest = tail.get(3 * bytes.len()..).unwrap_or("").trim_start();
             let inline = rest.starts_with("...");
             rest = rest.trim_start_matches("...");
-            open = Some((pc, (!inline).then_some(bytes as u32)));
+            open = Some((pc, (!inline).then_some(bytes)));
         }
         if rest.trim().is_empty() {
             continue;
         }
-        if let Some((pc, size)) = open.take() {
-            let words = words(rest);
-            found.insert(pc, Listed { size, words });
+        if let Some((pc, bytes)) = open.take() {
+            let mut words = words(rest);
+            if words[0] == "print_paddr"
+                && let Some(text) = strings.get(&words[1])
+            {
+                words[1] = (*text).to_owned();
+            }
+            found.insert(pc, Listed { bytes, words });
         }
     }
+    assert!(open.is_none(), "the last instruction has no name");
     found
 }
 
-/// Split at spaces outside quotes.
+/// Split at spaces outside quotes. A number that names a string or something else, `a or b`, is one
+/// operand.
 fn words(text: &str) -> Vec<String> {
+    let text = match text.contains('"') {
+        true => text.trim().to_owned(),
+        false => text.trim().replace("' '", "'\u{a0}'"),
+    };
     let mut quoted = false;
-    text.trim()
-        .split(|c: char| {
-            quoted ^= c == '"';
-            c == ' ' && !quoted
-        })
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let split = text.split(|c: char| {
+        quoted ^= c == '"';
+        c == ' ' && !quoted
+    });
+    let mut words: Vec<String> = Vec::new();
+    let mut joined = false;
+    for word in split.filter(|w| !w.is_empty()) {
+        match word {
+            "or" if !words.is_empty() => joined = true,
+            _ if std::mem::take(&mut joined) => words.last_mut().unwrap().push_str(word),
+            _ => words.push(word.to_owned()),
+        }
+    }
+    words
 }
 
 fn variable(n: u8) -> String {
@@ -124,31 +161,39 @@ fn variable(n: u8) -> String {
     }
 }
 
-/// How an instruction differs from what `txd` lists. A constant that `txd` replaces by a name, a
-/// character or a string is not compared. Its bytes are, through the length.
-pub fn difference(i: &Insn, listed: &Listed) -> Option<String> {
+/// How `txd` shows a text: with marks for new lines and quotes, and é as its ZSCII code.
+fn plain(text: &str) -> String {
+    text.replace('\n', "^")
+        .replace('"', "~")
+        .replace('é', "\u{aa}")
+}
+
+/// How an instruction differs from what `txd` lists. A constant that `txd` replaces by a character,
+/// a dictionary word or the name of an object is not compared, but its bytes are.
+pub fn difference(story: &Story, i: &Insn, listed: &Listed) -> Option<String> {
     let differ = |what: &str| Some(format!("{:x}: {what}: {i:?} is not {listed:?}", i.pc));
-    if listed.size.is_some_and(|n| n != i.next - i.pc) {
-        return differ("length");
-    }
-    let name = match i.op.name() {
-        "aread" | "sread" => "read",
-        name => name,
+    let layout = story.layout();
+    let text = i.text.or(i.string_address(layout));
+    let text = text.map(|at| plain(&story.text(at).unwrap().0));
+    let name = |name: &str| match name {
+        "aread" | "sread" => "read".to_owned(),
+        name => name.to_owned(),
     };
-    let theirs = match listed.words[0].as_str() {
-        "aread" | "sread" => "read",
-        name => name,
-    };
-    if name != theirs {
+    if name(i.op.name()) != name(&listed.words[0]) {
         return differ("name");
     }
-    if i.text.is_some() != listed.size.is_none() {
-        return differ("text");
-    }
-    if i.text.is_some() {
-        return None;
-    }
     let mut rest = &listed.words[1..];
+    let Some(bytes) = &listed.bytes else {
+        let shown = [format!("\"{}\"", text.unwrap_or_default())];
+        return if i.text.is_none() || rest != shown {
+            differ("text")
+        } else {
+            None
+        };
+    };
+    if i.text.is_some() || story.bytes()[i.pc as usize..i.next as usize] != **bytes {
+        return differ("bytes");
+    }
     if let Some(b) = i.branch {
         let to = match b.to {
             Target::Return(true) => "rtrue".into(),
@@ -168,12 +213,23 @@ pub fn difference(i: &Insn, listed: &Listed) -> Option<String> {
         (None, None) => {}
         _ => return differ("store"),
     }
-    for (operand, word) in i.operands().iter().zip(rest) {
+    if i.operands().len() != rest.len() {
+        return differ("operand count");
+    }
+    let jump = i.successors().next().filter(|_| i.op.name() == "jump");
+    let called =
+        i.op.name()
+            .starts_with("call")
+            .then(|| i.routine_address(layout));
+    let address = jump.or(called.flatten()).map(|a| format!("{a:x}"));
+    for (place, (operand, word)) in i.operands().iter().zip(rest).enumerate() {
         let word = word.trim_matches(['[', ']']);
-        let same = match operand {
-            Operand::Variable(v) => word == variable(*v),
-            Operand::Small(n) if word.starts_with('#') => word == format!("#{n:02x}"),
-            Operand::Large(n) if word.starts_with('#') => word == format!("#{n:04x}"),
+        let same = match (operand, &address, &text) {
+            (Operand::Variable(v), ..) => word == variable(*v),
+            (_, Some(address), _) if place == 0 => word == address,
+            (Operand::Small(n), ..) if word.starts_with('#') => word == format!("#{n:02x}"),
+            (Operand::Large(n), ..) if word.starts_with('#') => word == format!("#{n:04x}"),
+            (_, _, Some(text)) => word == format!("\"{text}\""),
             _ => true,
         };
         if !same {
@@ -227,7 +283,7 @@ pub fn compare(path: &Path) -> (usize, Vec<u32>) {
     let wrong: Vec<String> = theirs
         .iter()
         .filter_map(|(&pc, listed)| match story.decode(pc) {
-            Ok(i) => difference(&i, listed),
+            Ok(i) => difference(&story, &i, listed),
             Err(e) => Some(format!("{pc:x}: {e}")),
         })
         .collect();
