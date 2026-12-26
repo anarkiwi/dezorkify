@@ -81,6 +81,7 @@ pub fn txd(path: &Path) -> BTreeMap<u32, Listed> {
         let mut rest = line;
         if let Some((head, tail)) = line.split_once(":  ")
             && let Ok(pc) = u32::from_str_radix(head.trim(), 16)
+            && !tail.starts_with(' ')
         {
             let bytes = tail
                 .split(' ')
@@ -182,7 +183,41 @@ pub fn difference(i: &Insn, listed: &Listed) -> Option<String> {
     None
 }
 
-/// Compare every instruction that `txd` lists, and return those that the disassembler lacks.
+/// The instructions of `txd` that no path leads to: they follow the end of a path or other such
+/// instructions, or only such instructions lead to them.
+fn unreachable(
+    story: &Story,
+    listed: &BTreeMap<u32, Listed>,
+    ours: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    let insn = |&pc: &u32| story.decode(pc).unwrap();
+    let live: BTreeSet<u32> = ours
+        .iter()
+        .map(insn)
+        .flat_map(|i| {
+            i.successors()
+                .chain(i.routine_address(story.layout()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let ends = ours
+        .iter()
+        .map(insn)
+        .filter(|i| i.successors().all(|to| to != i.next));
+    let mut paths: Vec<u32> = ends.map(|i| i.next).collect();
+    let mut dead = BTreeSet::new();
+    while let Some(pc) = paths.pop() {
+        let absent = listed.contains_key(&pc) && !ours.contains(&pc) && !live.contains(&pc);
+        if absent && dead.insert(pc) {
+            let i = insn(&pc);
+            paths.extend(i.successors().chain([i.next]));
+        }
+    }
+    dead
+}
+
+/// Compare every instruction that `txd` lists, and return those that the disassembler lacks
+/// although a path can lead to them.
 pub fn compare(path: &Path) -> (usize, Vec<u32>) {
     let story = open(path);
     let report = json("disasm", path, &[]);
@@ -203,9 +238,10 @@ pub fn compare(path: &Path) -> (usize, Vec<u32>) {
         theirs.len(),
         wrong[..wrong.len().min(20)].join("\n")
     );
+    let dead = unreachable(&story, &theirs, &ours);
     let absent = theirs
         .keys()
-        .filter(|pc| !ours.contains(pc))
+        .filter(|pc| !ours.contains(pc) && !dead.contains(pc))
         .copied()
         .collect();
     (theirs.len(), absent)

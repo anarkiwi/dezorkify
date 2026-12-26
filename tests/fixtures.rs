@@ -21,7 +21,8 @@ fn instructions_agree_with_txd() {
     }
 }
 
-/// Both versions compile to the same instructions with other packed addresses.
+/// The source compiles to the same instructions with other packed addresses. The library routines
+/// that Inform adds after those of the source differ.
 #[test]
 fn version_7_decodes_like_version_8() {
     let shape = |version| {
@@ -40,7 +41,10 @@ fn version_7_decodes_like_version_8() {
             })
             .collect::<Vec<_>>()
         };
-        routines.iter().map(shape).collect::<Vec<_>>()
+        let source = include_str!("fixtures/all.inf");
+        let count = source.lines().filter(|l| l.starts_with('[')).count();
+        assert!(routines.len() > count);
+        routines[..=count].iter().map(shape).collect::<Vec<_>>()
     };
     assert_eq!(shape(7), shape(8));
 }

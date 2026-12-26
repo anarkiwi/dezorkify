@@ -153,4 +153,4 @@ A part that cannot be read is null and its error is in `errors`, and the other p
 | `tests/stories.rs` | Stories that `tests/stories.toml` pins and pyfixturecache keeps, against `txd`. Run `fixturecache fetch tests/stories.toml` first. No story file is committed |
 | `tests/damage.rs` | Property tests on damaged stories |
 
-`txd` calls `aread` and `sread` both `read`, and lists a routine as data when it has an opcode of Standard 1.0 or later.
+`txd` also lists code that no path leads to, such as what follows `quit`, which `disasm` leaves out. It calls `aread` and `sread` both `read`, and lists a routine as data when it has an opcode of Standard 1.0 or later.

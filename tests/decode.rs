@@ -168,7 +168,7 @@ fn packed_addresses() {
 fn text_constructions() {
     let text = |version, codes: &[u8]| {
         let mut codes = codes.to_vec();
-        while codes.len() % 3 != 0 {
+        while !codes.len().is_multiple_of(3) {
             codes.push(5);
         }
         let last = codes.len() / 3 - 1;
