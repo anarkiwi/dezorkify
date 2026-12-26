@@ -235,10 +235,12 @@ fn a_batch_can_be_cancelled() {
         cancel,
     };
     let cancel = AtomicBool::new(false);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2);
+    let pool = pool.build().unwrap();
     std::thread::scope(|s| {
         let batch = s.spawn(|| {
             let plan = plan(&cancel, u64::MAX);
-            run_turns(&p, &plan, 100, |_| Job::new(&from)).is_none()
+            pool.install(|| run_turns(&p, &plan, 100, |_| Job::new(&from)).is_none())
         });
         std::thread::sleep(Duration::from_millis(50));
         assert!(!batch.is_finished());

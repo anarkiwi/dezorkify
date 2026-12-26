@@ -4,7 +4,7 @@ use crate::{
     states::States,
     work::work,
 };
-use dezorkify::{End, InputError, Output, Row, Snapshot, Stop};
+use dezorkify::{End, InputError, Output, Row, Snapshot, Stop, Timer};
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::{
     exceptions::{PyIndexError, PyValueError},
@@ -95,28 +95,45 @@ impl Turns {
         text: bool,
         covered: bool,
     ) -> PyResult<Self> {
-        let prompt = |stop: &Result<Stop, InputError>| match *stop {
-            Ok(Stop::Line { timer, room, typed }) => (timer, room, typed),
-            Ok(Stop::Key { timer }) => (timer, 0, 0),
-            _ => (None, 0, 0),
-        };
-        let prompts = || rows.iter().map(|row| prompt(&row.stop));
-        let timers = prompts().map(|(timer, ..)| timer.map_or(0, |t| t.tenths));
-        let states = rows.iter().map(|row| row.snapshot.clone()).collect();
+        let count = rows.len();
+        let (mut states, mut stops) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        let mut outputs = Vec::with_capacity(count);
+        let (mut stop, mut room, mut typed) = (vec![0; count], vec![0; count], vec![0; count]);
+        let (mut pc, mut steps) = (vec![0; count], vec![0; count]);
+        let (mut timer, mut fresh) = (vec![0; count], vec![0; count]);
+        for (n, row) in rows.into_iter().enumerate() {
+            stop[n] = number(&row.stop);
+            (pc[n], steps[n], fresh[n]) = (row.pc, row.steps, row.fresh);
+            let tenths = |timer: Option<Timer>| timer.map_or(0, |t| t.tenths);
+            match row.stop {
+                Ok(Stop::Line {
+                    timer: t,
+                    room: r,
+                    typed: c,
+                }) => (timer[n], room[n], typed[n]) = (tenths(t), r, c),
+                Ok(Stop::Key { timer: t }) => timer[n] = tenths(t),
+                _ => {}
+            }
+            states.push(row.snapshot);
+            stops.push(row.stop);
+            if text {
+                outputs.push(row.output);
+            }
+        }
         Ok(Turns {
-            states: Py::new(py, from.with(states))?,
+            states: Py::new(py, from.with(states.into()))?,
             parent: column(py, parent),
             line: column(py, line),
-            stop: column(py, rows.iter().map(|row| number(&row.stop)).collect()),
-            pc: column(py, rows.iter().map(|row| row.pc).collect()),
-            steps: column(py, rows.iter().map(|row| row.steps).collect()),
-            room: column(py, prompts().map(|(_, room, _)| room).collect()),
-            typed: column(py, prompts().map(|(.., typed)| typed).collect()),
-            timer: column(py, timers.collect()),
-            fresh: covered.then(|| column(py, rows.iter().map(|row| row.fresh).collect())),
+            stop: column(py, stop),
+            pc: column(py, pc),
+            steps: column(py, steps),
+            room: column(py, room),
+            typed: column(py, typed),
+            timer: column(py, timer),
+            fresh: covered.then(|| column(py, fresh)),
             from: from.all.clone(),
-            stops: rows.iter().map(|row| row.stop).collect(),
-            outputs: text.then(|| rows.into_iter().map(|row| row.output).collect()),
+            stops,
+            outputs: text.then_some(outputs),
             text_hash: PyOnceLock::new(),
         })
     }

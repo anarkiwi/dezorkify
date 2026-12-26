@@ -265,23 +265,20 @@ fn run_with<'a, E: Eye>(
     let worker = || (Machine::new(program.clone(), plan.config.clone()), eye());
     let run = |(machine, eye): &mut (Machine, E), place| {
         let job = job(place);
-        if plan.cancel.load(Relaxed) {
-            return None;
-        }
-        let waits = job.input.is_none() && job.from.waits();
-        let ready = match waits {
+        let none = plan.cancel.load(Relaxed) || job.input.is_none() && job.from.waits();
+        let ready = match none {
             true => Err(InputError::Unexpected),
             false => prepare(machine, &job),
         };
         if let Err(error) = ready {
-            return Some(Row {
+            return Row {
                 stop: Err(error),
                 snapshot: job.from.clone(),
                 output: Output::default(),
                 pc: job.from.pc(),
                 steps: 0,
                 fresh: 0,
-            });
+            };
         }
         let before = machine.steps();
         eye.begin(machine, job.input.is_none());
@@ -290,27 +287,28 @@ fn run_with<'a, E: Eye>(
             let slice = left.min(SLICE);
             let stop = machine.run(eye, slice);
             left -= slice;
-            if stop != Stop::Budget || left == 0 {
+            if stop != Stop::Budget || left == 0 || plan.cancel.load(Relaxed) {
                 break stop;
-            }
-            if plan.cancel.load(Relaxed) {
-                return None;
             }
         };
         if stop == Stop::Budget && eye.met(machine) {
             stop = Stop::Observer;
         }
-        Some(Row {
+        Row {
             stop: Ok(stop),
             snapshot: machine.snapshot(),
             output: machine.take_output(),
             pc: machine.pc(),
             steps: machine.steps() - before,
             fresh: eye.end(known, &fresh),
-        })
+        }
     };
     let rows = (0..count).into_par_iter().map_init(worker, run);
-    let rows = rows.collect::<Option<Vec<Row>>>()?;
+    // The length is known, so each row is written to its place.
+    let rows: Vec<Row> = rows.collect();
+    if plan.cancel.load(Relaxed) {
+        return None;
+    }
     let fresh = fresh.into_iter().map(AtomicU64::into_inner).collect();
     Some(Turns { rows, fresh })
 }
