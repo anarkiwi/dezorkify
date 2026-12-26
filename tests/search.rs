@@ -68,8 +68,8 @@ fn a_mask_leaves_out_what_it_names() {
             assert!(!a.same_without(&b, &mask));
             assert!(a.hash_without(&mask) != b.hash_without(&mask));
         }
-        // Only the generator differs once memory is left out.
-        let c = after(p, &["r", "c"]);
+        // Only the generator differs once memory is left out. `z` clears the number that `r` kept.
+        let c = after(p, &["r", "z", "c"]);
         let memory = a.changes(&c);
         assert!(!a.same_without(&c, &Mask::new(&memory, false)));
         let mask = Mask::new(&memory, true);

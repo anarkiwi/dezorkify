@@ -479,7 +479,10 @@ proptest! {
             let mut m = Machine::new(Program::new(story), Config::default());
             for line in ["ball foo", "c", "f", "r", "m", "n"] {
                 match m.run(&mut (), 50_000) {
-                    Stop::Line { .. } => m.give(&Input::Line(line.into())).unwrap(),
+                    Stop::Line { room, .. } => {
+                        let fits = line.chars().take(room.into()).collect();
+                        m.give(&Input::Line(fits)).unwrap()
+                    }
                     Stop::Key { .. } => m.give(&Input::Key(13)).unwrap(),
                     _ => break,
                 }
