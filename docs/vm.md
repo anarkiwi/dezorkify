@@ -84,6 +84,21 @@ pub fn run_batch_with<O: Observer + Send>(program: &Arc<Program>, config: &Confi
 
 `Fault` implements `std::error::Error` and shows the address in hexadecimal. `Input::Line` ends with the return key. `Input::Ended` names the ZSCII code of the key that ended the line.
 
+### Repeated input
+
+```rust
+pub fn repeat(program: &Arc<Program>, config: &Config, from: &Snapshot, lines: &[&str], key: u8, turns: usize, budget: u64) -> Repeated;
+pub struct Repeated { pub turns: Vec<Turn>, pub end: End, pub last: Snapshot }
+pub struct Turn { pub changes: Vec<Range<u32>>, pub text: String, pub draws: u32, pub restarts: u32,
+                  pub frames: u32, pub steps: u64, pub stop: Stop }   // changes: against the state before the turn
+pub enum End { Repeats { tail: usize, period: usize }, Quit, Fault(Fault), Budget, Turns, Refused(InputError) }
+impl Machine { pub fn score(&self) -> Option<i16>; }   // version 3 score games, S 8.2.3.1
+```
+
+`repeat` gives a line prompt the next of `lines`, from the start again after the last, and a key prompt `key`. A turn is one input. A state is a snapshot together with the place in `lines`. The machine is deterministic, so the first state that comes again proves all later turns: `tail` turns come before it and `period` turns go round. Hashes only find candidates, and equality decides. Undo levels count too, unless no turn between the two states ran `restore_undo`. What the upper window shows is left out, as no later run depends on it. Timers do not fire. The result holds for this start, these inputs and these draws only. `Quit` and `restarts` are exact, and `last` has the frames at the end, which tell endings apart. What an ending means to a player is not known. `repeat` runs as the job of a batch would, so many can run in parallel.
+
+`dezorkify repeat STORY --line=TEXT ... [--key=N] [--inputs=FILE] [--turns=N] [--budget=N] [--json]` plays the inputs first and then repeats. It prints the turns that differ from the one before, and the end. JSON output has a line for each of these turns, `{"turn": 1, "stop": "line", "steps": 1, "draws": 0, "restarts": 0, "frames": 1, "changes": [[100, 102]], "text": ""}`, with the end of a change exclusive, and one for the end: `{"end": "repeats", "turns": 3, "tail": 1, "period": 2, "error": null}`. `end` is one of `repeats`, `quit`, `fault`, `budget`, `turns` and `refused`. A fault or a refused input gives exit status 1.
+
 ### Observers
 
 ```rust

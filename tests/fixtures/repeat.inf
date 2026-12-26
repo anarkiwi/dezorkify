@@ -1,0 +1,39 @@
+! What repeated input can lead to, for every version, with no library. Globals 0 to 2 are those of
+! the status line.
+Constant Story "REPEAT"; Constant Headline "^^";
+Attribute a0;
+Property p0;
+Global place; Global score = -7; Global turns;
+Global count;
+Array text -> 80; Array parse -> 80;
+Object room "room";
+[ ask; text->0 = 60; parse->0 = 10;
+  #Iftrue #version_number <= 4; @sread text parse; #Endif;
+  #Iftrue #version_number >= 5; text->1 = 0; @aread text parse 0 0 -> count; count = 0; #Endif;
+];
+[ Main; print "ready^"; play(); ];
+[ play c x;
+  while (1) {
+    print ">"; ask();
+    c = text->(1 + (#version_number >= 5));
+    switch (c) {
+      'h': print "same^";
+      'c': turns++; if (turns == 8) turns = 5; print turns, "^";
+      'q': turns++; print turns, "^"; if (turns == 4) @quit;
+      'r': @random 6 -> x; print "again^"; @restart;
+      'b': print "again^"; @restart;
+      'f': turns++; print turns, "^"; if (turns == 3) { x = 0; @div 1 x -> x; }
+      'g': print "deeper^"; play();
+      'd': @random 6 -> x; print x, "^";
+      'n': if (~~turns) { turns = 1; @random (-4) -> x; } @random 100 -> x; print x, "^";
+      'l': while (turns == 0) x = 1;
+#Iftrue #version_number >= 4;
+      'k': print "key^"; @read_char 1 -> x; print x, "^";
+#Endif;
+#Iftrue #version_number >= 5;
+      's': @save_undo -> x; print x, "^";
+      'u': @restore_undo -> x; print "none^"; @quit;
+#Endif;
+    }
+  }
+];

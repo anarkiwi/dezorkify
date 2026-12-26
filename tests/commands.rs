@@ -1,4 +1,4 @@
-//! The commands `run` and `bench`.
+//! The commands `run`, `repeat` and `bench`.
 #[path = "common/play.rs"]
 mod play;
 use serde_json::Value;
@@ -16,6 +16,7 @@ impl Files {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("play"), play::compile("play", 5)).unwrap();
         std::fs::write(dir.path().join("keys"), play::compile("keys", 5)).unwrap();
+        std::fs::write(dir.path().join("repeat"), play::compile("repeat", 5)).unwrap();
         std::fs::write(dir.path().join("inputs"), inputs).unwrap();
         Files(dir)
     }
@@ -176,13 +177,113 @@ fn bench_reports_rates() {
 fn inputs_that_cannot_be_read() {
     let files = Files::new("");
     std::fs::remove_file(files.path("inputs")).unwrap();
-    for command in ["run", "bench"] {
-        let run = files.run(command, "play", &[]);
+    for (command, options) in [("run", &[][..]), ("repeat", &["--line=h"]), ("bench", &[])] {
+        let run = files.run(command, "play", options);
         assert_eq!(run.status.code(), Some(1));
         let error = String::from_utf8(run.stderr).unwrap();
         assert!(
             error.contains("inputs: ") && error.lines().count() == 1,
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn repeat_prints_the_turns_that_differ_and_the_end() {
+    // The first turn after the input changes the text buffer.
+    let run = Files::new("c\n").run("repeat", "repeat", &["--line=h", "--json"]);
+    assert!(run.status.success() && run.stderr.is_empty());
+    let found = lines(&run);
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[1]["changes"], serde_json::json!([]));
+    assert_eq!(
+        (&found[0]["turn"], &found[0]["stop"]),
+        (&1.into(), &"line".into())
+    );
+    assert_eq!(found[0]["text"], "same\n>");
+    let changes = found[0]["changes"].as_array().unwrap();
+    assert!(!changes.is_empty() && changes.iter().all(|r| r[0].as_u64() < r[1].as_u64()));
+    let end =
+        serde_json::json!({"end": "repeats", "turns": 2, "tail": 1, "period": 1, "error": null});
+    assert_eq!(found[2], end);
+
+    let run = Files::new("h\n").run("repeat", "repeat", &["--line=h"]);
+    let text = String::from_utf8(run.stdout).unwrap();
+    let (first, rest) = text.split_once(" steps, ").unwrap();
+    assert!(first.starts_with("turn 1: line, "), "{first}");
+    assert!(rest.starts_with("0 draws, 0 restarts, "), "{rest}");
+    assert!(rest.ends_with(" frames, changes\nsame\n>\nend after 1 turns: repeats every 1 turns after the first 0\n"), "{rest}");
+}
+
+#[test]
+fn repeat_leaves_out_turns_like_the_one_before() {
+    let run = Files::new("").run(
+        "repeat",
+        "repeat",
+        &["--line=g", "--line=k", "--key=65", "--turns=9", "--json"],
+    );
+    let found = lines(&run);
+    let keys = found.iter().filter(|t| t["text"] == "65\n>");
+    assert!(keys.count() == 3 && found.last().unwrap()["end"] == "turns");
+    let run = Files::new("h\n").run(
+        "repeat",
+        "repeat",
+        &["--line=b", "--line=h", "--line=h", "--line=h", "--json"],
+    );
+    let found = lines(&run);
+    let turns: Vec<_> = found.iter().map(|t| t["turn"].as_u64()).collect();
+    // The second also changes the text buffer.
+    assert_eq!(turns, [Some(1), Some(2), Some(3), None]);
+    assert_eq!(found[3]["turns"], 4);
+}
+
+#[test]
+fn repeat_ends_with_its_budget() {
+    let steps = |budget: &str| {
+        let run = Files::new("").run("repeat", "repeat", &["--line=h", budget, "--json"]);
+        assert!(run.status.success());
+        lines(&run)
+    };
+    let end = |turns: u64| serde_json::json!({"end": "budget", "turns": turns, "tail": null, "period": null, "error": null});
+    assert_eq!(steps("--budget=5"), [end(0)]);
+    // One instruction less than the first turn takes.
+    let first = steps("--budget=1000000")[0]["steps"].as_u64().unwrap();
+    let cut = steps(&format!("--budget={}", first - 1));
+    assert_eq!(cut.last().unwrap()["end"], "budget");
+}
+
+#[test]
+fn repeat_fails_with_a_fault_or_a_refused_line() {
+    let long = format!("--line={}", "x".repeat(61));
+    for (line, end, turns, cause) in [
+        ("--line=f", "fault", 3, "division by zero"),
+        (&long, "refused", 0, "than there is room for"),
+    ] {
+        let run = Files::new("").run("repeat", "repeat", &[line, "--json"]);
+        assert_eq!(run.status.code(), Some(1));
+        let last = lines(&run).pop().unwrap();
+        assert_eq!((&last["end"], &last["turns"]), (&end.into(), &turns.into()));
+        let error = last["error"].as_str().unwrap();
+        assert!(error.ends_with(cause), "{error}");
+        assert_eq!(
+            String::from_utf8(run.stderr).unwrap(),
+            format!("error: {error}\n")
+        );
+    }
+    let run = Files::new("").run("repeat", "repeat", &[]);
+    assert_eq!(run.status.code(), Some(1));
+}
+
+/// The story quits at the fourth `q`, and inputs after the end are left.
+#[test]
+fn repeat_goes_on_from_the_inputs() {
+    for (inputs, turns) in [("", 4), ("q\n", 3), ("q\nq\nq\nq\nq\n", 0)] {
+        let run = Files::new(inputs).run("repeat", "repeat", &["--line=q", "--json"]);
+        assert!(run.status.success());
+        let last = lines(&run).pop().unwrap();
+        assert_eq!(
+            (&last["end"], &last["turns"]),
+            (&"quit".into(), &turns.into())
         );
     }
 }

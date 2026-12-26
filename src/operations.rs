@@ -163,7 +163,10 @@ impl Machine {
         let random = &mut self.random;
         let mut value = 0;
         match range {
-            1.. => value = random.draw(range as u16),
+            1.. => {
+                self.counts.draws = self.counts.draws.wrapping_add(1);
+                value = random.draw(range as u16)
+            }
             0 => random.reset(),
             _ => random.seed(range.unsigned_abs()),
         }
@@ -173,6 +176,7 @@ impl Machine {
 
     /// Start again. The low bits of Flags 2 survive (S 6.1.3), as they do an undo.
     fn restart(&mut self, o: &mut Events) -> u32 {
+        self.counts.restarts = self.counts.restarts.wrapping_add(1);
         let (pc, flags) = (self.pc, self.memory[0x11]);
         let mut play = self.play(0);
         play.pages = play.pages.iter().map(|_| None).collect();
@@ -209,6 +213,7 @@ impl Machine {
     }
 
     fn restore_undo(&mut self, o: &mut Events, code: &Code) -> Step<u32> {
+        self.counts.undone = self.counts.undone.wrapping_add(1);
         let Some(undo) = Arc::make_mut(&mut self.undo).pop_back() else {
             return self.result(o, code, 0);
         };

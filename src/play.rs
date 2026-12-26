@@ -1,7 +1,8 @@
 //! The commands that run a story.
 use clap::Args;
 use dezorkify::{
-    Config, Coverage, Input, Job, Machine, Observer, Program, Snapshot, Stop, Story, run_batch,
+    Config, Coverage, End, Input, Job, Machine, Observer, Program, Repeated, Snapshot, Stop, Story,
+    run_batch,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -12,7 +13,7 @@ use std::{
     io::{self, BufRead, BufReader, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Args)]
@@ -28,6 +29,29 @@ pub struct Run {
     #[arg(long, value_name = "N", default_value_t = u64::MAX)]
     budget: u64,
     /// Print a line of JSON for each stop.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+pub struct Repeat {
+    pub story: PathBuf,
+    /// The lines to repeat, in order.
+    #[arg(long = "line", value_name = "TEXT", required = true)]
+    lines: Vec<String>,
+    /// The ZSCII code of the key for prompts that want one.
+    #[arg(long, value_name = "N", default_value_t = 13)]
+    key: u8,
+    /// Play the inputs of this file first.
+    #[arg(long, value_name = "FILE")]
+    inputs: Option<PathBuf>,
+    /// The most inputs to repeat.
+    #[arg(long, value_name = "N", default_value_t = 1000)]
+    turns: usize,
+    /// The most instructions to run for an input.
+    #[arg(long, value_name = "N", default_value_t = u64::MAX)]
+    budget: u64,
+    /// Print a line of JSON for each turn and for the end.
     #[arg(long)]
     json: bool,
 }
@@ -70,6 +94,41 @@ struct Timer {
     routine: u32,
 }
 
+/// What `repeat` prints for a turn.
+#[derive(Serialize)]
+struct Change<'a> {
+    /// The number of the turn, from 1.
+    turn: usize,
+    stop: &'static str,
+    steps: u64,
+    draws: u32,
+    restarts: u32,
+    frames: u32,
+    /// The first address of each range and the one after the last.
+    changes: Vec<(u32, u32)>,
+    text: &'a str,
+}
+
+/// What `repeat` prints for the end.
+#[derive(Serialize)]
+struct Ending {
+    end: &'static str,
+    turns: usize,
+    tail: Option<usize>,
+    period: Option<usize>,
+    error: Option<String>,
+}
+
+fn name(stop: Stop) -> &'static str {
+    match stop {
+        Stop::Line { .. } => "line",
+        Stop::Key { .. } => "key",
+        Stop::Quit => "quit",
+        Stop::Budget | Stop::Observer => "budget",
+        Stop::Fault(_) => "fault",
+    }
+}
+
 /// What a line of the inputs means at a stop, if the story waits.
 fn answer(program: &Program, stop: Stop, line: &str) -> Option<Input> {
     match stop {
@@ -102,12 +161,9 @@ pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<
     loop {
         let stop = machine.run(&mut (), options.budget);
         let output = machine.take_output();
-        let (name, timer) = match stop {
-            Stop::Line { timer, .. } => ("line", timer),
-            Stop::Key { timer } => ("key", timer),
-            Stop::Quit => ("quit", None),
-            Stop::Budget | Stop::Observer => ("budget", None),
-            Stop::Fault(_) => ("fault", None),
+        let timer = match stop {
+            Stop::Line { timer, .. } | Stop::Key { timer } => timer,
+            _ => None,
         };
         if options.json {
             let (room, typed) = match stop {
@@ -115,7 +171,7 @@ pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<
                 _ => (None, None),
             };
             let report = Report {
-                stop: name,
+                stop: name(stop),
                 pc: machine.pc(),
                 steps: machine.steps(),
                 text: output.text,
@@ -155,6 +211,104 @@ pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<
             machine.give(&input)?;
         }
     }
+}
+
+pub fn repeat(options: &Repeat, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let program = Program::new(story);
+    let config = Config::default();
+    let mut machine = Machine::new(program.clone(), config.clone());
+    let mut stop = machine.run(&mut (), options.budget);
+    if let Some(path) = &options.inputs {
+        for line in open(path)?.lines() {
+            let Some(input) = answer(&program, stop, &line?) else {
+                break;
+            };
+            machine.give(&input)?;
+            stop = machine.run(&mut (), options.budget);
+        }
+    }
+    let lines: Vec<&str> = options.lines.iter().map(String::as_str).collect();
+    let (from, key, turns) = (machine.snapshot(), options.key, options.turns);
+    let bar = ProgressBar::new_spinner().with_message("repeating");
+    bar.enable_steady_tick(Duration::from_millis(100));
+    let found = match stop {
+        Stop::Budget => Repeated {
+            turns: Vec::new(),
+            end: End::Budget,
+            last: from,
+        },
+        _ => dezorkify::repeat(&program, &config, &from, &lines, key, turns, options.budget),
+    };
+    bar.finish_and_clear();
+    for (n, turn) in found.turns.iter().enumerate() {
+        if n > 0 && found.turns[n - 1] == *turn {
+            continue;
+        }
+        let change = Change {
+            turn: n + 1,
+            stop: name(turn.stop),
+            steps: turn.steps,
+            draws: turn.draws,
+            restarts: turn.restarts,
+            frames: turn.frames,
+            changes: turn.changes.iter().map(|r| (r.start, r.end)).collect(),
+            text: &turn.text,
+        };
+        if options.json {
+            serde_json::to_writer(&mut *out, &change)?;
+            writeln!(out)?;
+            continue;
+        }
+        let Change {
+            turn,
+            stop,
+            steps,
+            draws,
+            restarts,
+            frames,
+            ..
+        } = change;
+        write!(
+            out,
+            "turn {turn}: {stop}, {steps} steps, {draws} draws, {restarts} restarts, {frames} frames, changes"
+        )?;
+        for (start, end) in &change.changes {
+            write!(out, " {start:x}-{:x}", end - 1)?;
+        }
+        writeln!(out, "\n{}", change.text)?;
+    }
+    let (end, error): (_, Option<Box<dyn Error>>) = match found.end {
+        End::Repeats { .. } => ("repeats", None),
+        End::Quit => ("quit", None),
+        End::Fault(fault) => ("fault", Some(fault.into())),
+        End::Budget => ("budget", None),
+        End::Turns => ("turns", None),
+        End::Refused(error) => ("refused", Some(error.into())),
+    };
+    let (tail, period) = match found.end {
+        End::Repeats { tail, period } => (Some(tail), Some(period)),
+        _ => (None, None),
+    };
+    let count = found.turns.len();
+    if options.json {
+        let ending = Ending {
+            end,
+            turns: count,
+            tail,
+            period,
+            error: error.as_ref().map(|e| e.to_string()),
+        };
+        serde_json::to_writer(&mut *out, &ending)?;
+        writeln!(out)?;
+    } else {
+        write!(out, "end after {count} turns: {end}")?;
+        if let (Some(tail), Some(period)) = (tail, period) {
+            write!(out, " every {period} turns after the first {tail}")?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()?;
+    error.map_or(Ok(()), Err)
 }
 
 /// A measurement.
