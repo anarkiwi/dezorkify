@@ -191,13 +191,16 @@ These rules let an observer keep the last writer of each address and the stack o
 
 `Program::new` may translate hot code to machine code, once for all machines and threads that share the program. `Program::interpreted` never does, and `Program::uncached` stays the reference.
 
-* The interpreter alone defines the meaning of an instruction. Compiled code handles the plain case. For everything else it leaves *before* the instruction, with the state as the interpreter would have it, and the interpreter runs that instruction. Such cases are a fault, input, output, a full stack, a write to the header, and code that can change.
+* The interpreter alone defines the meaning of an instruction. Compiled code handles the plain case. For everything else it leaves *before* the instruction, with the state as the interpreter would have it, and the interpreter runs that instruction. Such cases are a fault, input, output that has an effect, a full stack, a write to the header, and code that can change.
 * Stops, step counts, memory, frames, snapshots, output and draws are the same with and without it, for each budget. A budget that ends within compiled code ends at the same instruction.
+* The unit is a region: the part of a routine that has run, and the routines that it calls most for their size, until the region has twice the instructions. A call within a region still writes its record and its locals, so the interpreter can take over at each instruction.
+* Steps and the room for stack and calls are checked at entries and at each round of a loop, for all that can come until the next check. If there is not enough, the interpreter goes on.
+* Text has no effect when the machine and its observer do not keep it, and printing then costs almost nothing. A run that keeps text leaves its prints to the interpreter.
 * Only code in memory that cannot change is compiled.
 * Observers that ask for events run in the interpreter. An observer that asks for none runs compiled code.
 * All `unsafe` code is in one module. It states what it relies on, and nothing outside can break that.
 * Where the platform has no translator, or it fails, the program is interpreted.
-* No thread that runs a story waits for the translator. One thread for each program translates, started when code first gets hot, and the others interpret until the code is there. It ends with the program, and dropping a program does not wait for more than the region in work.
+* No thread that runs a story waits for the translator. One thread for each program translates, started when code first gets hot, and the others interpret until the code is there. It has a low priority and gives way after each region. While it has work it still takes time from players if all processors are busy, which only long runs earn back. `Program::interpreted` suits a program for a short run. It ends with the program, and dropping a program does not wait for more than the region in work.
 * `Program::compiled(story, after)` sets how often an instruction runs before it is hot, and `Program::machine_code` tells how many bytes there are. `bench --interpreted` measures without the translator.
 
 ## Command
@@ -210,10 +213,12 @@ These rules let an observer keep the last writer of each address and the stack o
 
 | Check | Source of truth |
 | --- | --- |
+| `tests/compiled.rs` | The interpreter, on random, damaged and published stories, for state, text and steps at each stop |
 | `tests/conformance.rs` | The CZECH and Praxix test stories |
 | `tests/frotz.rs` | `dfrotz` on random commands made of words of each story |
 | `tests/machine.rs` | Fixtures for faults, inputs, snapshots, observers and batches |
 | `tests/seen.rs` | Every pair of states, with good and with weak hashes |
+| `tests/translator.rs` | Fixtures for the life of the translator's thread |
 | `tests/turns.rs` | Goals checked from outside after each instruction, coverage of single jobs, and a machine that reads what a snapshot does |
 
 `Program::uncached` runs the same handlers on instructions that are decoded anew. Both programs must agree on every step.
