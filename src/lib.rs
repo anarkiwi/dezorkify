@@ -15,6 +15,7 @@ mod observer;
 mod opcode;
 mod operations;
 mod program;
+mod repeat;
 mod report;
 mod screen;
 mod snapshot;
@@ -32,6 +33,7 @@ pub use object::{Object, Property};
 pub use observer::{Coverage, Observer};
 pub use opcode::Op;
 pub use program::Program;
+pub use repeat::{End, Repeated, Turn, repeat};
 pub use report::Info;
 pub use snapshot::{Mask, Snapshot};
 

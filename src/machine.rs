@@ -308,6 +308,16 @@ pub(crate) struct State {
     pub screen: Screen,
 }
 
+/// What happened since `new`. No run depends on it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counts {
+    /// The results of `random` with a positive range.
+    pub draws: u32,
+    pub restarts: u32,
+    /// The attempts of `restore_undo`, also those that found no level.
+    pub undone: u32,
+}
+
 /// The words of the stack. As many as 16 bits count can be used, and a call can write the most
 /// locals beyond them.
 const STACK: usize = WINDOW + LOCALS;
@@ -344,6 +354,7 @@ pub struct Machine {
     pub(crate) upper: Cells,
     pub(crate) output: Output,
     steps: u64,
+    pub(crate) counts: Counts,
     /// Whether the observer has been asked about the next instruction.
     pub(crate) asked: bool,
     /// The routine that a new line calls and the text that waits for it. None between
@@ -391,6 +402,7 @@ impl Machine {
             upper: Cells::new(&config),
             output: Output::default(),
             steps: 0,
+            counts: Counts::default(),
             asked: false,
             held: None,
             events: Vec::new(),
@@ -630,6 +642,12 @@ impl Machine {
     pub fn global(&self, variable: u8) -> u16 {
         assert!(variable >= 16, "variable {variable} is not global");
         self.word_at(global(&self.layout, variable)).unwrap_or(0)
+    }
+
+    /// The score that the status line shows, in a version 3 story that keeps score (S 8.2.3.1).
+    pub fn score(&self) -> Option<i16> {
+        let time = self.program.story().bytes()[1] & 2 != 0;
+        (self.layout.version == 3 && !time).then(|| self.global(17) as i16)
     }
 
     /// The routines that run, outermost first.

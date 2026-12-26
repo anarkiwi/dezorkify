@@ -36,6 +36,8 @@ enum Command {
     Disasm(Disasm),
     /// Play a story with one input for each line.
     Run(play::Run),
+    /// Repeat inputs until the state comes again or the story ends.
+    Repeat(play::Repeat),
     /// Measure how fast the turns of a session run.
     Bench(play::Bench),
 }
@@ -103,6 +105,7 @@ fn run(command: &Command) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Run(options) => play::run(options, open(&options.story)?, &mut out)?,
+        Command::Repeat(options) => play::repeat(options, open(&options.story)?, &mut out)?,
         Command::Bench(options) => play::bench(options, open(&options.story)?, &mut out)?,
     }
     Ok(out.flush()?)

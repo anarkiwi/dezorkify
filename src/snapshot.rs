@@ -84,6 +84,16 @@ pub(crate) struct Play {
     pub pc: u32,
 }
 
+impl Play {
+    /// The pages, given those of the story.
+    fn pages<'a>(&'a self, first: &'a [Page]) -> impl Iterator<Item = &'a Page> {
+        first
+            .iter()
+            .zip(&*self.pages)
+            .map(|(first, now)| page(first, now))
+    }
+}
+
 /// A saved state of play and where the instruction that saved it stores its result.
 pub(crate) type Undo = Arc<(Play, Option<u8>)>;
 
@@ -108,8 +118,20 @@ pub(crate) struct Whole {
 
 impl Whole {
     fn pages(&self) -> impl Iterator<Item = &Page> {
-        let pages = self.first.iter().zip(&*self.play.pages);
-        pages.map(|(first, now)| page(first, now))
+        self.play.pages(&self.first)
+    }
+
+    /// Whether two states of play are equal apart from what a mask leaves out. The first is of this
+    /// snapshot and the second of the other.
+    fn same_play(&self, other: &Whole, (a, b): (&Play, &Play), mask: &Mask) -> bool {
+        let mut pages = a
+            .pages(&self.first)
+            .zip(b.pages(&other.first))
+            .zip(mask.pages());
+        a.pc == b.pc
+            && a.stack == b.stack
+            && a.calls == b.calls
+            && pages.all(|((a, b), counts)| Page::same(a, b, counts))
     }
 }
 
@@ -187,15 +209,35 @@ impl Snapshot {
     /// Whether both are equal apart from what a mask leaves out.
     pub fn same_without(&self, other: &Snapshot, mask: &Mask) -> bool {
         let (a, b) = (&*self.0, &*other.0);
-        let mut pages = a.pages().zip(b.pages()).zip(mask.pages());
         Arc::ptr_eq(&self.0, &other.0)
             || a.story == b.story
-                && a.play.pc == b.play.pc
-                && a.play.stack == b.play.stack
-                && a.play.calls == b.play.calls
                 && a.state == b.state
                 && (mask.random || a.random == b.random)
-                && pages.all(|((a, b), counts)| Page::same(a, b, counts))
+                && a.same_play(b, (&a.play, &b.play), mask)
+    }
+
+    /// The hash of the levels of undo.
+    pub(crate) fn undo_hash(&self) -> u64 {
+        let mut hasher = Xxh3::new();
+        for level in &*self.0.undo {
+            let (play, store) = &**level;
+            (&play.calls, &play.stack, play.pc, store).hash(&mut hasher);
+            for page in play.pages(&self.0.first) {
+                hasher.write_u64(page.hash);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Whether two snapshots of a story have the same levels of undo, which equality leaves out.
+    pub(crate) fn same_undo(&self, other: &Snapshot) -> bool {
+        let (a, b) = (&*self.0, &*other.0);
+        let all = Mask::new(&[], false);
+        let same = |(x, y): (&Undo, &Undo)| {
+            Arc::ptr_eq(x, y) || x.1 == y.1 && a.same_play(b, (&x.0, &y.0), &all)
+        };
+        Arc::ptr_eq(&a.undo, &b.undo)
+            || a.undo.len() == b.undo.len() && a.undo.iter().zip(&*b.undo).all(same)
     }
 
     /// The addresses in dynamic memory where two snapshots of a story differ. Ranges are in order
