@@ -170,20 +170,39 @@ fn what_nothing_used_names_is_stranded() {
     }
 }
 
-/// A routine that is as stranded as the one that prints it is not listed, but it is a conflict.
+/// Data names a routine at the text that a named routine prints.
 #[test]
-fn equal_grounds_are_a_conflict() {
-    for version in VERSIONS {
+fn a_print_outranks_a_word_of_data() {
+    for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
         let story = Planted::text(version);
-        let (routine, pc) = story.printer(" 8 bats are here.");
-        let packed = (1..=u16::MAX).find(|&n| story.story.layout().routine(n) == routine);
-        let words = story.bytes.windows(2);
-        let word = words.into_iter().enumerate().skip(64);
-        let name = packed.unwrap().to_be_bytes();
-        let (table, _) = word.into_iter().find(|(_, w)| **w == name).unwrap();
-        let text = story.printed(pc);
-        let story = story.with(table as u32, &[0, 0]);
-        assert!(story.lists(routine) && !story.lists(text));
+        let text = story.printed(story.printer(" 8 bats are here.").1);
+        let globals = story.story.layout().globals;
+        let story = story.with(globals + 200, &story.string(text).to_be_bytes());
+        assert!(!story.lists(text), "version {version}");
+        let found = story.audit();
+        assert_eq!(found.conflicts, [], "version {version}");
+        assert_eq!(kind(&found, text), Kind::Text);
+    }
+}
+
+/// A named routine calls what another one prints. The claims are equal, so it is not listed.
+#[test]
+fn a_print_and_a_call_are_equal() {
+    for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
+        let story = Planted::text(version);
+        let (caller, print) = story.printer(" 8 bats are here.");
+        let text = story.printed(print);
+        // The instruction after the print, `add local0 #03`, and the return become a call.
+        let next = story.story.decode(print).unwrap().next;
+        let [high, low] = story.string(text).to_be_bytes();
+        let mut call = vec![if version == 3 { 0xe0 } else { 0x88 }];
+        call.extend([0x3f].iter().filter(|_| version == 3));
+        call.extend([high, low, 0, 0xb8]);
+        let story = story.with(next, &call);
+        assert!(
+            story.lists(caller) && !story.lists(text),
+            "version {version}"
+        );
         let found = story.audit();
         let conflict = only(&found);
         assert_eq!(
@@ -192,8 +211,9 @@ fn equal_grounds_are_a_conflict() {
         );
         assert_eq!(
             (conflict.ground, &conflict.claims[..]),
-            (Ground::Stranded, &[pc][..])
+            (Ground::Named, &[print, next][..])
         );
+        assert_eq!(kind(&found, text), Kind::Text);
     }
 }
 
@@ -370,6 +390,11 @@ fn command_line() {
         "conflict print 3ffc0 length 0 named by 0 calls 1 prints 0 constants 0 words by reached code at {pc:05x}\n"
     );
     assert!(String::from_utf8(bad.stdout).unwrap().contains(&line));
+    let (_, stranded) = story.printer("Nobody reads this.");
+    let hint = run(&story.prints(stranded, 0xfff0).bytes, &[]);
+    assert_eq!(hint.status.code(), Some(0));
+    let text = String::from_utf8(hint.stdout).unwrap();
+    assert!(text.contains("hint print 3ffc0 ") && !text.contains("conflict"));
     let bad = run(&planted.bytes, &["--json"]);
     assert_eq!(bad.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&bad.stdout).unwrap();

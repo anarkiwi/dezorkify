@@ -1,7 +1,7 @@
 //! Which claims stay where routines and the texts that code prints meet.
 use crate::{Insn, Layout, Operand, Story, descend::Group, opcode::flag};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What the claims of a routine rest on, the strongest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -62,7 +62,20 @@ pub(crate) fn ground(groups: &mut [Group], data: &[u32], layout: &Layout) {
     }
 }
 
-/// A routine that is not listed because code with the same ground prints its bytes.
+/// The strongest ground of the other routines whose instructions name each address.
+fn coded(groups: &[Group], layout: &Layout) -> HashMap<u32, Ground> {
+    let mut grounds = HashMap::new();
+    for g in groups {
+        let names = g.code.iter().flat_map(|i| named(i, layout));
+        for address in names.filter(|&address| Some(address) != g.address) {
+            let ground = grounds.entry(address).or_insert(g.ground);
+            *ground = g.ground.min(*ground);
+        }
+    }
+    grounds
+}
+
+/// A routine that is not listed because code with an equal claim prints its bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Contest {
     pub address: u32,
@@ -82,7 +95,7 @@ pub(crate) struct Settled {
     pub texts: BTreeMap<u32, u32>,
     /// Routines whose claims refute each other.
     pub refuted: BTreeSet<u32>,
-    pub contests: Vec<Contest>,
+    contests: Vec<Contest>,
 }
 
 /// A text that a routine prints from the bytes of other routines.
@@ -134,6 +147,7 @@ impl Settled {
     /// all go. Return whether any did.
     pub fn settle(&mut self, groups: &[Group], story: &Story, ends: &[u32]) -> bool {
         let prints = prints(groups, story, ends);
+        let coded = coded(groups, story.layout());
         let hits = |n: usize| prints[n].iter().flat_map(|p| p.hits.iter().copied());
         let mut against = vec![0u32; groups.len()];
         for n in (0..groups.len()).flat_map(hits) {
@@ -162,19 +176,37 @@ impl Settled {
             }
             for print in &prints[n] {
                 let others = print.hits.iter().map(|&n| &groups[n]);
-                let equal = others.filter(|g| g.ground == group.ground);
+                // Only words of data name the others, if anything does, and a print outranks them.
+                let by_code = |g: &Group| {
+                    let ground = g.address.and_then(|address| coded.get(&address));
+                    ground.is_some_and(|&ground| ground <= g.ground)
+                };
+                let mutual = state[n].is_none();
+                let equal = others.filter(|g| g.ground == group.ground && (mutual || by_code(g)));
                 let contest = |g: &Group| {
                     Some(Contest {
                         address: g.address?,
                         length: g.size(),
                         pc: print.pc,
                         ground: g.ground,
-                        mutual: state[n].is_none(),
+                        mutual,
                     })
                 };
                 self.contests.extend(equal.filter_map(contest));
             }
         }
         prints.iter().any(|p| !p.is_empty())
+    }
+
+    /// The contests between claims that the listed routines still make.
+    pub fn contests(self, groups: &[Group], layout: &Layout) -> Vec<Contest> {
+        let coded = coded(groups, layout);
+        let code = groups.iter().flat_map(|g| &g.code);
+        let listed: HashSet<u32> = code.map(|insn| insn.pc).collect();
+        let stands = |c: &Contest| {
+            let named = coded.get(&c.address).is_some_and(|&g| g <= c.ground);
+            c.mutual || named && listed.contains(&c.pc)
+        };
+        self.contests.into_iter().filter(stands).collect()
     }
 }

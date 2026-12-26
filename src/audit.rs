@@ -71,6 +71,14 @@ pub struct Conflict {
     pub claims: Vec<u32>,
 }
 
+impl Conflict {
+    /// Whether it rests on code that is reached from a root. The code that makes another claim can
+    /// be none.
+    pub fn is_error(&self) -> bool {
+        self.ground == Ground::Reached
+    }
+}
+
 /// Account for every byte of a story.
 pub fn audit(story: &Story) -> Audit {
     audit_with(story, |_, _| ())
@@ -232,14 +240,12 @@ impl<'a> Auditor<'a> {
         }
     }
 
-    /// Routines that code with the same ground prints.
+    /// Routines that code with an equal claim prints.
     fn contests(&mut self) {
         let mut contests: BTreeMap<(u32, u32, Ground), Vec<u32>> = BTreeMap::new();
         for c in &self.found.contests {
-            if c.mutual || self.grounds.contains_key(&c.pc) {
-                let key = (c.address, c.length, c.ground);
-                contests.entry(key).or_default().push(c.pc);
-            }
+            let key = (c.address, c.length, c.ground);
+            contests.entry(key).or_default().push(c.pc);
         }
         for ((address, length, ground), mut claims) in contests {
             claims.extend(
@@ -456,7 +462,8 @@ impl Audit {
         for c in &self.conflicts {
             let kind = format!("{:?}", c.conflict).to_lowercase();
             let ground = format!("{:?}", c.ground).to_lowercase();
-            write!(out, "conflict {kind} {} by {ground} code at", c.at)?;
+            let label = if c.is_error() { "conflict" } else { "hint" };
+            write!(out, "{label} {kind} {} by {ground} code at", c.at)?;
             c.claims
                 .iter()
                 .try_for_each(|pc| write!(out, " {pc:05x}"))?;

@@ -2,7 +2,7 @@
 mod play;
 
 use clap::{Args, Parser, Subcommand};
-use dezorkify::{Info, Story, audit_with, disassemble_with};
+use dezorkify::{Conflict, Info, Story, audit_with, disassemble_with};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{
     error::Error,
@@ -34,7 +34,8 @@ enum Command {
     },
     /// Print the instructions.
     Disasm(Disasm),
-    /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict.
+    /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
+    /// code that is reached from the start.
     Audit {
         story: PathBuf,
         /// Print JSON.
@@ -116,7 +117,7 @@ fn run(command: &Command) -> Result<ExitCode, Box<dyn Error>> {
                 true => serde_json::to_writer(&mut out, &found)?,
                 false => found.listing(&mut out)?,
             }
-            if !found.conflicts.is_empty() {
+            if found.conflicts.iter().any(Conflict::is_error) {
                 code = ExitCode::FAILURE;
             }
         }

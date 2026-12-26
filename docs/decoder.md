@@ -94,8 +94,6 @@ Text and code cannot share bytes. A string that code prints by a constant addres
 
 A routine is named when a word of data, reached code or another named routine has its packed address, as a call or as another constant. Words of data are those of global variables, properties, the data of dictionary words and what no table of the Standard holds below the first routine and high memory. They can start at any byte.
 
-A print makes no claim when its text does not decode, or when the address is in dynamic memory, where the program can write before it prints. Reached code stays listed in any case, and a print from it is a conflict.
-
 An instruction that fails to decode on a path from a root ends that path and is listed in `errors`.
 
 ## Audit
@@ -109,7 +107,7 @@ An instruction that fails to decode on a path from a root ends that path and is 
 | Stranded text | As above, for a string between other strings |
 | Unexplained | Bytes that are none of these |
 
-Each finding has its address, its length and, for a conflict, the instructions that make the claims. A word that equals a packed address can be a plain number, so the audit gives the number of names of each kind and not a verdict. A conflict that rests on code reached from a root is an error, and the command ends with exit code 1 when there are any. Other conflicts and findings are hints, as the code that makes the claim may be none.
+Each finding has its address, its length and, for a conflict, the instructions that make the claims. A word that equals a packed address can be a plain number, so the audit gives the number of names of each kind and not a verdict. A conflict that rests on code reached from a root is an error, and the command ends with exit code 1 when there are any. Other conflicts and findings are hints, as the code that makes the claim may be none. The text output starts their lines with `hint` in place of `conflict`.
 
 Bytes that no print claims are text when a run of valid texts one after another holds them, between two texts that something used names. The length of a routine is the number of bytes in its header and its instructions. A call or print that leads to nothing has length 0.
 
