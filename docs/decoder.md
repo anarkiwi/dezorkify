@@ -1,0 +1,156 @@
+# Story decoder
+
+Specification of the parser, decoder and disassembler for Z-machine story files of versions 3 to 8. The reference is the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html), cited below as S.
+
+## Provenance
+
+The code is written from the Standard, story bytes and this document. Do not read or copy another interpreter, disassembler or analyzer, including the sibling project invisisolver and the sources of `txd` and Frotz. Running `txd`, `infodump`, `dfrotz` and Inform 6 as black boxes is allowed. Libraries from crates.io are allowed when they do not implement the Z-machine.
+
+## Scope
+
+In scope: header, memory map, text, dictionary, objects, instructions, recursive descent, cross-references and the commands `info` and `disasm`. Out of scope: execution, grammar tables, HTML, any intermediate representation and anything specific to one game.
+
+## Library
+
+The crate `dezorkify` is a library with a thin command line. The decoder is the base of a later virtual machine, so `decode` is a pure function of the memory, a `Copy` layout and an address. It does not allocate.
+
+```rust
+pub struct Story;                       // owns the bytes
+impl Story {
+    pub fn new(bytes: Vec<u8>) -> Result<Story, Error>;
+    pub fn bytes(&self) -> &[u8];
+    pub fn layout(&self) -> &Layout;
+    pub fn decode(&self, pc: u32) -> Result<Insn, Error>;
+    pub fn text(&self, address: u32) -> Result<(String, u32), Error>; // the text and the address after it
+    pub fn objects(&self) -> Result<Vec<Object>, Error>;
+    pub fn dictionary(&self) -> Result<Vec<Word>, Error>;
+}
+pub fn decode(memory: &[u8], layout: &Layout, pc: u32) -> Result<Insn, Error>;
+pub fn disassemble(story: &Story, routines: &[u32], sweep: bool) -> Disassembly; // what `disasm` prints; serializes to its JSON
+
+#[derive(Clone, Copy)] pub struct Layout {
+    pub version: u8,
+    pub length: u32,        // the header's length in bytes, or the file size when it is 0
+    pub initial_pc: u32,    // the first instruction
+    pub high: u32, pub static_base: u32,
+    pub dictionary: u32, pub objects: u32, pub globals: u32, pub abbreviations: u32,
+    pub alphabet: u32, pub unicode: u32,  // 0 when absent
+    /* private: what the packed address methods need */
+}
+impl Layout {
+    pub fn routine(&self, packed: u16) -> u32;   // S 1.2.3
+    pub fn string(&self, packed: u16) -> u32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Insn {
+    pub pc: u32, pub next: u32,
+    pub op: Op,
+    pub store: Option<u8>,
+    pub branch: Option<Branch>,
+    pub text: Option<u32>,  // address of inline text
+    /* operands, at most 8, stored inline */
+}
+impl Insn { pub fn operands(&self) -> &[Operand]; }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Operand { Large(u16), Small(u8), Variable(u8) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Branch { pub when: bool, pub to: Target }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Target { Return(bool), Address(u32) }
+impl Op { pub fn name(self) -> &'static str; }
+
+pub struct Object { pub id: u16, pub name: String, pub parent: u16, pub sibling: u16, pub child: u16,
+    pub attributes: Vec<u8>, pub properties: Vec<Property> }
+pub struct Property { pub id: u8, pub address: u32, pub data: Vec<u8> }
+pub struct Word { pub address: u32, pub text: String, pub data: Vec<u8> }
+pub struct Error { pub address: u32, pub kind: ErrorKind }   // std::error::Error; Display names the address in hexadecimal
+```
+
+`Op` is a `#[repr(u8)]` enum with one variant for each operation. An operation whose store, branch or meaning changes with the version may be one variant or several, but `name` gives the name below.
+
+## Rules
+
+1. One table holds the opcodes: the versions that have each, its name, and whether it stores, branches or has inline text. Nothing else in the crate tests for an opcode's version. The version tests for addresses, object entries and text live in `Layout` or beside the table that they read.
+2. Names are those of the Inform column in S 14, for the version of the story: `call` in version 3 and `call_vs` from 4, `sread` to version 4 and `aread` from 5, `not` for both encodings, `pop` to version 4 and `catch` from 5.
+3. An opcode that the version does not have is an error. S 14.2.1 lets an interpreter ignore extended opcodes from 29. The decoder accepts 29 in version 6 only and rejects the other undefined ones.
+4. Operand types follow S 4.4. An omitted type ends the list. A given operand after an omitted one is an error. `call_vs2` and `call_vn2` have two bytes of types.
+5. Branches follow S 4.7. Offsets 0 and 1 return. `decode` accepts a target outside the story when it fits a `u32`, and descent lists it in `errors`.
+6. Text follows S 3 with abbreviations, alphabet tables from version 5, ten-bit ZSCII and the Unicode table. An abbreviation inside an abbreviation is an error. Text that ends inside a multi-character construction is legal and the construction is dropped. ZSCII 13 is `\n`.
+7. The number of objects is not stored. Entries end where the lowest property table begins. An object table without entries is legal.
+8. Property sizes follow S 12.4. In versions 4 and later a second size byte of 0 means 64.
+9. The dictionary may be unsorted with a negative count, S 13.
+10. No input panics, overflows, loops without end or allocates in proportion to a number that the file only claims. Every read is checked, and an error carries the address that failed.
+11. A file shorter than its header says is an error in `Story::new`. Padding after the stated length is legal and is not code. Versions 1, 2 and above 8 are errors.
+
+## Descent
+
+Roots are the initial PC, the routine header of version 6's main routine, and routines that `--routine` names. From each instruction follow the next one unless it ends the path, the branch target, the target of a `jump` with a constant operand, and the routine in a call with a constant operand that is not 0. Operands that hold a routine besides those of calls are followed too: the fourth of `aread` and of `sread` in version 4, the third of `read_char`, the fourth of `sound_effect`.
+
+`rtrue`, `rfalse`, `ret`, `ret_popped`, `print_ret`, `quit`, `restart` and `throw` end a path, as does `jump`.
+
+Calls through variables and jumps through variables are listed as `unresolved` and never guessed.
+
+A sweep then looks for routines in the bytes from the lowest of the high memory mark and the first decoded routine to the end of the file that no decoded instruction covers. A candidate starts at an address that a packed address can name, with at most 15 locals. All paths from it decode, stay in the gap, do not overlap themselves in the middle of an instruction and end properly. The sweep takes the lowest candidate, goes on after its last instruction, and follows its calls. A routine carries its `basis`: `decoded` when it was reached from a root, `candidate` when only the sweep found it or a candidate calls it. A candidate can be data. `--no-sweep` leaves the sweep out.
+
+An instruction that fails to decode on a path from a root ends that path and is listed in `errors`.
+
+## Commands
+
+`dezorkify info STORY [--json]` prints the header, memory map, objects, dictionary and abbreviations.
+
+`dezorkify disasm STORY [--json | --dot] [--routine=HEX ...] [--no-sweep]` prints a listing. Text output starts each routine with a header line and shows addresses in hexadecimal. DOT has a node for each basic block and edges for control flow, and dashed edges for calls. Progress goes to standard error through `indicatif`, only when that is a terminal. A closed pipe ends the program quietly.
+
+An error is one line on standard error with exit status 1. Standard output is empty when the story cannot be opened.
+
+### JSON of `disasm`
+
+All addresses are decimal byte addresses.
+
+```json
+{
+  "schema": 1, "version": 5, "sha256": "...", "initial_pc": 1557,
+  "routines": [{
+    "address": 1564, "entry": 1565, "locals": [0, 0], "basis": "decoded",
+    "code": [{
+      "pc": 1565, "next": 1569, "op": "add",
+      "operands": [{"variable": 1}, {"small": 2}, {"large": 300}],
+      "store": 0,
+      "branch": {"when": true, "to": 1600},
+      "text": null, "call": null, "successors": [1569]
+    }]
+  }],
+  "unresolved": [{"pc": 1600, "op": "call_vs"}],
+  "errors": [{"pc": 1700, "error": "..."}],
+  "xrefs": {
+    "routines": {"1564": [1557]}, "strings": {"4200": [1580]},
+    "globals": {"16": {"read": [1570], "write": [1575]}}
+  }
+}
+```
+
+`address` is the routine header, or null for the code at the initial PC when that has none. `locals` has the initial values, all 0 from version 5. `branch.to` is an address, `"rtrue"` or `"rfalse"`. `text` is the inline text, or the string that `print_paddr` or `print_addr` names with a constant. `call` is the address of a routine called by a constant. `routines` is in order of address and `code` in order of `pc`. Keys of `globals` are variable numbers from 16. An operand that names a variable by its number in a constant counts as a use of that variable: read for `load`, write for `store` and `pull` before version 6, both for `inc`, `dec`, `inc_chk` and `dec_chk`.
+
+### JSON of `info`
+
+```json
+{
+  "schema": 1, "version": 5, "release": 1, "serial": "261226", "length": 5120,
+  "checksum": {"header": 1, "computed": 1},
+  "initial_pc": 1557,
+  "map": {"high": 0, "static": 0, "dictionary": 0, "objects": 0, "globals": 0, "abbreviations": 0},
+  "objects": [{"id": 1, "name": "", "parent": 0, "sibling": 0, "child": 0, "attributes": [7],
+               "properties": [{"id": 5, "address": 600, "data": [0, 9]}]}],
+  "dictionary": [{"address": 1500, "text": "lamp", "data": [128, 0, 0]}],
+  "abbreviations": ["..."]
+}
+```
+
+A part that cannot be read is null and its error is in `errors`, and the other parts are still shown. The checksum covers the bytes from 64 to the length.
+
+## Checks
+
+| Check | Source of truth |
+| --- | --- |
+| `tests/decode.rs` | Instructions encoded by hand, and `tests/opcodes.tsv`, transcribed from S 14 |
+| `tests/fixtures.rs` | A program that Inform 6 compiles for every version, against `txd`, and version 7 against version 8 because `txd` cannot open version 7 |
+| `tests/stories.rs` | Stories that `tests/stories.toml` pins and pyfixturecache keeps, against `txd`. Run `fixturecache fetch tests/stories.toml` first. No story file is committed |
+| `tests/damage.rs` | Property tests on damaged stories |
+
+`txd` also lists code that no path leads to, such as what follows `quit`, which `disasm` leaves out. It calls `aread` and `sread` both `read`, and lists a routine as data when it has an opcode of Standard 1.0 or later.

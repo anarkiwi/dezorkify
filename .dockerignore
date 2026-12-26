@@ -1,0 +1,7 @@
+.git
+.worktrees
+.agent-tmp
+.cache
+out
+target
+.fixturecache

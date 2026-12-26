@@ -1,0 +1,34 @@
+[fixtures.zork2]
+filename = "zork2-r48-s840904.z3"
+sha256 = "39e3a8bda879e9296ac05c8bdcdae12a1a6fb447a1ef531838e82cfa2db210ac"
+sources = ["https://eblong.com/infocom/gamefiles/zork2-r48-s840904.z3"]
+
+[fixtures.trinity]
+filename = "trinity-r12-s860926.z4"
+sha256 = "cb3e868ac0d06e41ccd2522ba8e49842134146d822dec23b47dedd39070588d6"
+sources = ["https://eblong.com/infocom/gamefiles/trinity-r12-s860926.z4"]
+
+[fixtures.beyondzork]
+filename = "beyondzork-r57-s871221.z5"
+sha256 = "ca553e4d2c1f1127928beb7a0af3af066fab4d2c42f2297fd35c96b51a7ad6da"
+sources = ["https://eblong.com/infocom/gamefiles/beyondzork-r57-s871221.z5"]
+
+[fixtures.sherlock]
+filename = "sherlock-r26-s880127.z5"
+sha256 = "1ef017bf8895620586bb6000d18f1c39fcf22e136e1364260ec8974fb5255315"
+sources = ["https://eblong.com/infocom/gamefiles/sherlock-r26-s880127.z5"]
+
+[fixtures.journey]
+filename = "journey-r83-s890706.z6"
+sha256 = "cd3cbaca2dd8d8afcd7dfe24f12fa8636b181d8676ac7254f42ace331e54d77f"
+sources = ["https://eblong.com/infocom/gamefiles/journey-r83-s890706.z6"]
+
+[fixtures.arthur]
+filename = "arthur-r74-s890714.z6"
+sha256 = "57bc01b8f80ec79e583b5f8c5b9fc5227af8baa770906e372d5cc538ffff511a"
+sources = ["https://eblong.com/infocom/gamefiles/arthur-r74-s890714.z6"]
+
+[fixtures.czech]
+filename = "czech.z8"
+sha256 = "051bf8a08249483773a0428b389f50f1cfd24596022fd76d68577b137364abe4"
+sources = ["https://raw.githubusercontent.com/bkirwi/folly/97f5813086a9adabb70114b12aa5a2073458bc91/encrusted-heart/tests/czech.z8"]
