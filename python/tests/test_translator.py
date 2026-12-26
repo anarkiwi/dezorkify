@@ -30,6 +30,17 @@ def working():
     return False
 
 
+def states_with_work(path):
+    """States of a new program whose code is being made."""
+    for _ in range(20):
+        states = states_of(path)
+        for _ in range(1_000):
+            states.run(LINES * 5, text=False)
+            if working():
+                return states
+    raise AssertionError("no code was being made")
+
+
 def play_and_drop(states, path, expected):
     assert results(states) == expected
     del states
@@ -44,21 +55,13 @@ def test_a_process_can_fork_while_code_is_made(story):
     path = story("play", 5)
     expected = results(states_of(path, compiled=False))
     context = multiprocessing.get_context("fork")
-    forked = 0
-    for size in range(100, 20_000, 100):
-        states = states_of(path)
-        states.run(LINES * size, text=False)
-        if not working():
-            continue
+    for _ in range(20):
+        states = states_with_work(path)
         child = context.Process(target=play_and_drop, args=(states, path, expected))
         child.start()
         assert results(states) == expected
         child.join(60)
         assert child.exitcode == 0
-        forked += 1
-        if forked == 20:
-            break
-    assert forked == 20
 
 
 ENDS = """
