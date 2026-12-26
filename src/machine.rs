@@ -439,7 +439,7 @@ impl Machine {
                     break Stop::Budget;
                 }
                 if let Some(native) = native {
-                    let known = known.get(self.pc);
+                    let known = known.get(self.pc).is_some();
                     sample = steps + native.sample(known, &self.core, self.pc);
                 }
                 pause = end.min(sample);

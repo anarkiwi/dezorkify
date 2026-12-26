@@ -2,7 +2,7 @@
 use crate::{
     Insn, Op, Operand, Story, Target,
     layout::{Error, Layout, Memory},
-    native::{HOT, Native, READY},
+    native::{HOT, Native},
     opcode::number,
     snapshot::{Page, pages},
 };
@@ -11,7 +11,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU16, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
 use xxhash_rust::xxh3::xxh3_128;
@@ -56,22 +56,23 @@ pub(crate) struct Code {
     pub store: Option<u8>,
 }
 
-/// An instruction and the times that the interpreter came to it, as far as they matter.
+/// An instruction and whether machine code can start there, which changes at most once: all threads
+/// read this all the time.
 pub(crate) struct Known {
     pub code: Code,
-    pub count: AtomicU16,
+    pub ready: AtomicBool,
 }
 
 impl Known {
     pub fn new(code: Code) -> Known {
-        let count = AtomicU16::new(0);
-        Known { code, count }
+        let ready = AtomicBool::new(false);
+        Known { code, ready }
     }
 
     /// Whether machine code can start here.
     #[inline(always)]
     pub fn has_code(&self) -> bool {
-        self.count.load(Relaxed) == READY
+        self.ready.load(Relaxed)
     }
 }
 

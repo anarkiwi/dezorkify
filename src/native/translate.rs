@@ -28,7 +28,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     iter::successors,
     mem::{offset_of, take},
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicU16, Ordering::Relaxed},
 };
 
 /// The most instructions of a region.
@@ -52,6 +52,26 @@ pub(crate) struct Tables {
     /// `Header::pack` by packed address, `u32` each.
     pub routines: i64,
     pub find: Find,
+}
+
+/// The instructions that have run, and how often as far as samples tell.
+#[derive(Clone, Copy)]
+pub(crate) struct Ran<'a> {
+    pub known: &'a Lazy<Known>,
+    /// By address.
+    pub counts: &'a [AtomicU16],
+}
+
+impl Ran<'_> {
+    pub fn count(&self, pc: u32) -> u16 {
+        let count = self.counts.get(pc as usize);
+        count.map_or(0, |count| count.load(Relaxed))
+    }
+
+    /// An instruction, if it has run.
+    pub fn code(&self, pc: u32) -> Option<Code> {
+        self.known.get(pc).map(|known| known.code)
+    }
 }
 
 /// What code after a call relies on.
@@ -150,7 +170,7 @@ struct Node {
 /// The parts of a story that do not change while it runs.
 pub(crate) struct Region<'a> {
     story: &'a Story,
-    known: &'a Lazy<Known>,
+    ran: Ran<'a>,
     layout: Layout,
     tables: Tables,
     /// The end of the story in the window, and that of dynamic memory.
@@ -180,7 +200,7 @@ struct Search {
 impl<'a> Region<'a> {
     pub fn new(
         story: &'a Story,
-        known: &'a Lazy<Known>,
+        ran: Ran<'a>,
         tables: Tables,
         starts: [u32; 2],
         locals: u8,
@@ -191,7 +211,7 @@ impl<'a> Region<'a> {
         let limit = i64::from(layout.length).min(WINDOW as i64);
         let mut region = Region {
             story,
-            known,
+            ran,
             layout,
             tables,
             limit,
@@ -265,7 +285,8 @@ impl<'a> Region<'a> {
                 arguments: code.count - 1,
             });
             self.inside.insert(site, child);
-            let known = |_, pc| self.known.get(pc).is_some();
+            let ran = self.ran;
+            let known = |_, pc| ran.code(pc).is_some();
             let first = (child, header.entry);
             search.seen.insert(first);
             search.queue.push_back(first);
@@ -284,10 +305,9 @@ impl<'a> Region<'a> {
     fn follow(&mut self, search: &mut Search, wanted: &dyn Fn(usize, u32) -> bool, most: usize) {
         while let Some(at) = search.queue.pop_front() {
             let (frame, pc) = at;
-            let Some(known) = self.known.get(pc) else {
+            let Some(code) = self.ran.code(pc) else {
                 continue;
             };
-            let code = known.code;
             let plain = self.plain(&code, self.frames[frame].locals);
             if !plain && frame > 0 {
                 continue;
@@ -316,7 +336,7 @@ impl<'a> Region<'a> {
             }
             if let Some(header) = code.callee() {
                 let size = (search.sizes.entry(header.entry)).or_insert_with(|| self.size(&header));
-                let count = u32::from(known.count.load(Relaxed));
+                let count = u32::from(self.ran.count(pc));
                 if *size > 0 && count > 0 {
                     let gain = (count << 8) / *size as u32;
                     search.calls.push((gain, Reverse(at)));
@@ -338,10 +358,12 @@ impl<'a> Region<'a> {
         let mut seen = HashSet::from([header.entry]);
         let mut count = 0;
         while let Some(pc) = queue.pop() {
-            let code = match self.known.get(pc) {
-                Some(known) if self.plain(&known.code, header.locals) => known.code,
-                _ => continue,
+            let Some(code) = self.ran.code(pc) else {
+                continue;
             };
+            if !self.plain(&code, header.locals) {
+                continue;
+            }
             count += 1;
             if count > LARGEST {
                 break;

@@ -35,11 +35,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence},
+        atomic::{
+            AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence,
+        },
     },
     thread::{self, Thread},
 };
-use translate::{ADDRESS, RECORD, Region, Tables, signature};
+use translate::{ADDRESS, RECORD, Ran, Region, Tables, signature};
 
 /// More than the locals of a routine.
 pub(crate) const LOCALS: usize = 16;
@@ -276,9 +278,6 @@ pub(crate) const HOT: u16 = 10_000;
 /// The samples until an instruction is hot, which are enough to tell it from others.
 const SAMPLES: u16 = 32;
 
-/// The count of an instruction that has an entry, which is always hot.
-pub(crate) const READY: u16 = u16::MAX;
-
 /// The memory for machine code. When it is used up, no more is made.
 const ROOM: usize = 128 << 20;
 
@@ -306,6 +305,9 @@ pub(crate) struct Shared {
     /// The number of locals plus 1 with which an address runs, or 0 if it is open. By address in the
     /// story up to and including its length.
     locals: Box<[AtomicU8]>,
+    /// The times that the interpreter came to each address, as far as samples tell. They are not with
+    /// the instructions, as a thread that writes would take those from the caches of all others.
+    counts: Box<[AtomicU16]>,
     /// The addresses that wait for code, a bit each.
     asked: Box<[AtomicU64]>,
     /// The routine that an address was hot in.
@@ -352,12 +354,13 @@ impl Deref for Native {
 impl Native {
     pub fn new(story: &Arc<Story>, known: &Arc<Lazy<Known>>, hot: u16) -> Native {
         let count = story.layout().length as usize + 1;
-        let hot = hot.clamp(1, READY - 1);
+        let hot = hot.max(1);
         Native(Arc::new(Shared {
             story: story.clone(),
             known: known.clone(),
             places: OnceLock::new(),
             locals: zeroed(count),
+            counts: zeroed(count),
             asked: zeroed(count.div_ceil(64)),
             owners: zeroed(count),
             routines: zeroed(WINDOW),
@@ -376,17 +379,12 @@ impl Native {
     /// for each instruction would wait for each other's caches. Returns how many to run until the
     /// next sample.
     #[cold]
-    pub fn sample(&self, known: Option<&Known>, core: &Core, pc: u32) -> u64 {
-        if let Some(known) = known {
-            let old = known.count.load(Relaxed);
-            // A thread that counts can overwrite the mark of code that has just been made.
-            let new = match self.has_entry(pc) {
-                false => old.saturating_add(self.stride).min(READY - 1),
-                true => READY,
-            };
-            // Other threads read what is next to the count.
+    pub fn sample(&self, known: bool, core: &Core, pc: u32) -> u64 {
+        if known && !self.has_entry(pc) {
+            let old = self.ran().count(pc);
+            let new = old.saturating_add(self.stride);
             if new != old {
-                known.count.store(new, Relaxed);
+                self.counts[pc as usize].store(new, Relaxed);
             }
             if old < self.hot && new >= self.hot {
                 self.ask(core, pc);
@@ -442,6 +440,13 @@ impl Drop for Native {
 }
 
 impl Shared {
+    fn ran(&self) -> Ran<'_> {
+        Ran {
+            known: &self.known,
+            counts: &self.counts,
+        }
+    }
+
     fn has_entry(&self, pc: u32) -> bool {
         let places = self.places.get();
         places.is_some_and(|places| places.entries[pc as usize].load(Relaxed) != 0)
@@ -467,8 +472,7 @@ impl Shared {
                 (0..64 * u32::from(word != 0))
                     .filter_map(move |n| (word >> n & 1 != 0).then_some(first + n))
             });
-        let count = |pc: &u32| self.known.get(*pc).map(|known| known.count.load(Relaxed));
-        bits.max_by_key(count)
+        bits.max_by_key(|&pc| self.ran().count(pc))
     }
 
     /// Make code for all requests until the program is gone.
@@ -492,6 +496,8 @@ impl Shared {
                     Some(pc) => {
                         self.make(maker, places, pc)?;
                         self.asked[pc as usize / 64].fetch_and(!(1 << (pc % 64)), Release);
+                        // A player may wait for this processor.
+                        thread::yield_now();
                     }
                     None => thread::park(),
                 }
@@ -575,8 +581,7 @@ impl Shared {
         }
         // Code that has not run is not worth the time, and some of it is not code.
         let wanted = |pc: u32| {
-            let run = self.known.get(pc).is_some();
-            run && !self.has_entry(pc) && self.claim(pc, locals)
+            self.ran().code(pc).is_some() && !self.has_entry(pc) && self.claim(pc, locals)
         };
         let values = match self.story.layout().version {
             ..5 => 2 * u32::from(locals),
@@ -585,7 +590,7 @@ impl Shared {
         let starts = [self.owners[pc as usize].load(Relaxed) + 1 + values, pc];
         let region = Region::new(
             &self.story,
-            &self.known,
+            self.ran(),
             self.tables(places),
             starts,
             locals,
@@ -603,7 +608,7 @@ impl Shared {
                 None => {
                     places.entries[pc as usize].store(entry, Release);
                     let known = self.known.get(pc);
-                    known.inspect(|known| known.count.store(READY, Relaxed));
+                    known.inspect(|known| known.ready.store(true, Relaxed));
                 }
                 Some(resume) => {
                     let place = &places.returns[pc as usize];
