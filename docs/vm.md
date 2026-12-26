@@ -115,6 +115,8 @@ impl Snapshot {         // without a machine
 }
 ```
 
+A batch has one machine for each thread. What a job writes belongs to its thread, apart from the counts of references to pages that its result shares with other states. The results of a large batch take long to drop on one thread: `rows.into_par_iter().for_each(drop)` uses all, as the Python package does.
+
 `run_turns` makes each job when a thread is free for it. A job that meets the goal has `Stop::Observer`. The goal is checked after each instruction that wrote what it depends on, also after `restart` and `restore_undo`. `Word` is met when the word was another one before that instruction, and `At` before the instruction there runs. A job without an input that starts at the goal goes on. `fresh` counts the instructions that are not in `known`, and `Turns::fresh` has them all. Without a goal and `known`, jobs run without an observer. When `cancel` is set, the batch ends soon, also within a job.
 
 ### Repeated input
@@ -189,7 +191,7 @@ These rules let an observer keep the last writer of each address and the stack o
 
 `dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
 
-`dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` plays the inputs once, then repeats each turn from its snapshot by `run_batch` and reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
+`dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` measures the turns of a search. It plays the inputs once, then goes on breadth first from the states of the session with each of its lines, until there are enough states. `run_batch` runs every line from every state, the lines of a state next to each other, and the time includes the drop of the outcomes. It reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 
 ## Checks
 

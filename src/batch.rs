@@ -1,7 +1,8 @@
 //! Many turns on all threads of the pool.
 use crate::{Config, Input, InputError, Machine, Observer, Output, Program, Snapshot, Stop};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
+use thread_local::ThreadLocal;
 
 /// A run from a snapshot.
 #[derive(Clone, Debug)]
@@ -41,6 +42,23 @@ pub struct Outcome<O> {
     pub observer: O,
 }
 
+/// Do something for each place of a batch, in parallel, with a value that each thread makes once.
+pub(crate) fn each<W: Send, T: Send, C: FromParallelIterator<T>>(
+    count: usize,
+    worker: impl Fn() -> W + Sync,
+    run: impl Fn(&mut W, usize) -> T + Sync + Send,
+) -> C {
+    let workers = ThreadLocal::new();
+    // In memory of the thread's own, as `ThreadLocal` puts the values of threads side by side.
+    let own = || Box::new(RefCell::new(worker()));
+    let run = |place| match workers.get_or(own).try_borrow_mut() {
+        Ok(mut worker) => run(&mut worker, place),
+        // An observer that waits for other work of the pool can begin this within its own.
+        Err(_) => run(&mut worker(), place),
+    };
+    (0..count).into_par_iter().map(run).collect()
+}
+
 /// Bring a machine to the start of a job.
 pub(crate) fn prepare(machine: &mut Machine, job: &Job) -> Result<(), InputError> {
     machine.restore(job.from)?;
@@ -78,8 +96,8 @@ pub fn run_batch_with<O: Observer + Send>(
     observer: impl Fn(usize) -> O + Sync,
 ) -> Vec<Result<Outcome<O>, InputError>> {
     let machine = || Machine::new(program.clone(), config.clone());
-    let run = |machine: &mut Machine, (place, job): (usize, &Job)| {
-        prepare(machine, job)?;
+    let run = |machine: &mut Machine, place: usize| {
+        prepare(machine, &jobs[place])?;
         let before = machine.steps();
         let mut observer = observer(place);
         let stop = machine.run(&mut observer, budget);
@@ -91,6 +109,5 @@ pub fn run_batch_with<O: Observer + Send>(
             observer,
         })
     };
-    let jobs = jobs.par_iter().enumerate();
-    jobs.map_init(machine, run).collect()
+    each(jobs.len(), machine, run)
 }

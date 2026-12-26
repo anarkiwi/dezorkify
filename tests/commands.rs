@@ -152,7 +152,8 @@ fn bench_reports_rates() {
     let report = &lines(&run)[0];
     assert_eq!(
         (&report["threads"], &report["different_turns"]),
-        (&2.into(), &3.into())
+        // The states before the three lines and what a search finds from them.
+        (&2.into(), &10.into())
     );
     let rates = report["rates"].as_array().unwrap();
     let names: Vec<_> = rates.iter().map(|r| r["name"].as_str().unwrap()).collect();

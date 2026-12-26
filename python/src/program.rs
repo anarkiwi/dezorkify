@@ -117,7 +117,7 @@ impl Program {
         let states = States {
             program: self.0.clone(),
             config,
-            all: [first].into(),
+            all: Arc::new(vec![first].into()),
         };
         let none = vec![-1; count];
         Turns::new(py, &states, turns.rows, none.clone(), none, true, false)

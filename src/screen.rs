@@ -6,7 +6,7 @@ use crate::{
     snapshot::Upper,
     text::Text,
 };
-use std::{mem::take, sync::Arc};
+use std::{mem::take, ptr};
 
 /// The depth to which output stream 3 nests (S 7.1.2.1.1).
 const TABLES: usize = 16;
@@ -118,7 +118,7 @@ impl Cells {
             cells: vec![BLANK; columns * usize::from(config.rows)],
             columns,
             saved: Upper {
-                cells: Arc::new([]),
+                cells: None,
                 columns,
             },
             changed: false,
@@ -157,18 +157,18 @@ impl Cells {
 
     pub fn save(&mut self, rows: usize) -> Upper {
         let cells = &self.cells[..rows * self.columns];
-        if take(&mut self.changed) && *self.saved.cells != *cells {
-            self.saved.cells = cells.into();
+        if take(&mut self.changed) && *self.saved.cells() != *cells {
+            self.saved.cells = (!cells.is_empty()).then(|| cells.into());
         }
         self.saved.clone()
     }
 
     pub fn load(&mut self, from: &Upper) {
-        if !take(&mut self.changed) && Arc::ptr_eq(&self.saved.cells, &from.cells) {
+        if !take(&mut self.changed) && ptr::eq(self.saved.cells(), from.cells()) {
             return;
         }
         self.cells.fill(BLANK);
-        let old = from.cells.chunks(from.columns.max(1));
+        let old = from.cells().chunks(from.columns.max(1));
         for (new, old) in self.cells.chunks_mut(self.columns.max(1)).zip(old) {
             let size = new.len().min(old.len());
             new[..size].copy_from_slice(&old[..size]);

@@ -6,9 +6,9 @@ use crate::{
     layout::Memory,
     program::{Code, Header, NONE, RETURN, SHAPES, WINDOW, global, kind},
     screen::{Cells, Screen},
-    snapshot::{PAGE, Pages, Undo},
+    snapshot::{Levels, PAGE, Page, Pages},
 };
-use std::{borrow::Cow, collections::VecDeque, mem::take, sync::Arc};
+use std::{borrow::Cow, mem::take, sync::Arc};
 use thiserror::Error as ThisError;
 
 #[derive(Clone, Debug)]
@@ -327,7 +327,11 @@ const LOCALS: usize = 16;
 
 /// Runs a program.
 pub struct Machine {
-    pub(crate) program: Arc<Program>,
+    /// Counted by this machine alone, as all threads read the program all the time.
+    #[expect(clippy::redundant_allocation, reason = "for a count of its own")]
+    pub(crate) program: Arc<Arc<Program>>,
+    /// The pages of the story, with a count of this machine's own.
+    pub(crate) first: Arc<Arc<[Page]>>,
     pub(crate) config: Config,
     pub(crate) layout: Layout,
     /// The window and a byte that makes a word at any address fit.
@@ -350,7 +354,7 @@ pub struct Machine {
     pub(crate) pc: u32,
     pub(crate) random: Random,
     pub(crate) state: State,
-    pub(crate) undo: Arc<VecDeque<Undo>>,
+    pub(crate) undo: Levels,
     pub(crate) upper: Cells,
     pub(crate) output: Output,
     steps: u64,
@@ -398,7 +402,7 @@ impl Machine {
                 tables: Vec::new(),
                 screen: Screen::new(&config),
             },
-            undo: Arc::default(),
+            undo: None,
             upper: Cells::new(&config),
             output: Output::default(),
             steps: 0,
@@ -408,7 +412,8 @@ impl Machine {
             events: Vec::new(),
             scratch: String::new(),
             layout,
-            program,
+            first: Arc::new(program.pages.clone()),
+            program: Arc::new(program),
             config,
         };
         machine.start();

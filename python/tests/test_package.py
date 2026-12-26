@@ -130,6 +130,32 @@ except KeyboardInterrupt:
         assert process.wait(10) == 0
 
 
+DROPS = """
+import sys, threading, time
+import dezorkify as dz
+
+turns = dz.Program.open(sys.argv[1]).start().states.run(["c"] * 5000)
+endless = dz.Program.open(sys.argv[2]).start(budget=1).states
+jobs = threading.Thread(target=endless.run, args=(None, [0] * 8), kwargs={"budget": 2**63})
+jobs.daemon = True
+jobs.start()
+time.sleep(0.5)
+del turns
+print("dropped", flush=True)
+"""
+
+
+def test_a_drop_does_not_wait_for_jobs(story, endless):
+    environment = os.environ | {"RAYON_NUM_THREADS": "2"}
+    command = [sys.executable, "-c", DROPS, str(story("play", 5)), str(endless)]
+    with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            # The jobs never end, and neither would a drop that waited for them.
+            assert process.communicate(timeout=30)[0] == "dropped\n"
+        finally:
+            process.kill()
+
+
 def count_stops(path):
     return dz.Program.open(path).start().states.run(["c", "q"]).stop.tolist()
 
