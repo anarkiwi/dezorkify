@@ -240,7 +240,7 @@ impl<'a> Auditor<'a> {
         }
     }
 
-    /// Routines that code with an equal claim prints.
+    /// Routines whose claims refute each other.
     fn contests(&mut self) {
         let mut contests: BTreeMap<(u32, u32, Ground), Vec<u32>> = BTreeMap::new();
         for c in &self.found.contests {

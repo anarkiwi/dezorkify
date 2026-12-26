@@ -154,7 +154,7 @@ pub(crate) fn find(
         unresolved: Vec::new(),
         errors: Vec::new(),
         xrefs: Xrefs::default(),
-        contests: settled.contests(&groups, layout),
+        contests: settled.contests,
         start,
     };
     let list = |g| Routine::new(story, g, &mut errors);

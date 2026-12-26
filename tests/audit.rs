@@ -185,24 +185,39 @@ fn a_print_outranks_a_word_of_data() {
     }
 }
 
-/// A named routine calls what another one prints. The claims are equal, so it is not listed.
+/// The named routine with a push or a call of the text that it prints in place of what follows the
+/// print, and the addresses of the print, of the text and of the new instruction.
+fn naming(version: u8, opcode: &[u8], rest: &[u8]) -> (Planted, u32, u32, u32) {
+    let story = Planted::text(version);
+    let (_, print) = story.printer(" 8 bats are here.");
+    let text = story.printed(print);
+    let next = story.story.decode(print).unwrap().next;
+    let packed = story.string(text).to_be_bytes();
+    let story = story.with(next, &[opcode, &packed, rest].concat());
+    (story, print, text, next)
+}
+
+/// A constant that is neither called nor printed can be a number.
 #[test]
-fn a_print_and_a_call_are_equal() {
+fn a_print_outranks_another_constant() {
     for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
-        let story = Planted::text(version);
-        let (caller, print) = story.printer(" 8 bats are here.");
-        let text = story.printed(print);
-        // The instruction after the print, `add local0 #03`, and the return become a call.
-        let next = story.story.decode(print).unwrap().next;
-        let [high, low] = story.string(text).to_be_bytes();
-        let mut call = vec![if version == 3 { 0xe0 } else { 0x88 }];
-        call.extend([0x3f].iter().filter(|_| version == 3));
-        call.extend([high, low, 0, 0xb8]);
-        let story = story.with(next, &call);
-        assert!(
-            story.lists(caller) && !story.lists(text),
-            "version {version}"
-        );
+        let (story, _, text, next) = naming(version, &[0xe8, 0x3f], &[0xb8]);
+        assert_eq!(story.story.decode(next).unwrap().op.name(), "push");
+        assert!(!story.lists(text), "version {version}");
+        let found = story.audit();
+        assert_eq!(found.conflicts, [], "version {version}");
+        assert_eq!(kind(&found, text), Kind::Text);
+    }
+}
+
+/// The bytes are both a routine and a text. The routine is listed and the print is a hint.
+#[test]
+fn a_call_outranks_a_print() {
+    for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
+        let opcode: &[u8] = if version == 3 { &[0xe0, 0x3f] } else { &[0x88] };
+        let (story, print, text, next) = naming(version, opcode, &[0, 0xb8]);
+        assert!(story.lists(text), "version {version}");
+        assert!(story.found.xrefs.routines[&text].contains(&next));
         let found = story.audit();
         let conflict = only(&found);
         assert_eq!(
@@ -211,9 +226,10 @@ fn a_print_and_a_call_are_equal() {
         );
         assert_eq!(
             (conflict.ground, &conflict.claims[..]),
-            (Ground::Named, &[print, next][..])
+            (Ground::Named, &[print][..])
         );
-        assert_eq!(kind(&found, text), Kind::Text);
+        assert!(!conflict.is_error());
+        assert_eq!(kind(&found, text), Kind::Routine);
     }
 }
 
