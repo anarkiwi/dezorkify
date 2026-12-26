@@ -16,6 +16,9 @@ use std::{
 };
 use xxhash_rust::xxh3::xxh3_128;
 
+/// The most Z-characters of a word in a dictionary (S 13.3), of which each letter needs at least one.
+pub(crate) const LETTERS: usize = 9;
+
 /// The addresses that 16 bits reach.
 pub(crate) const WINDOW: usize = 1 << 16;
 
@@ -241,9 +244,56 @@ pub(crate) struct Cache {
     pub texts: Lazy<Box<str>>,
     /// The parts of dynamic memory that give text its meaning.
     pub tables: Vec<Range<usize>>,
-    /// The words of the dictionary of the header by their encoded text, if it is not in dynamic
-    /// memory.
-    pub words: Option<HashMap<u64, u16>>,
+    /// The dictionary of the header, if it is not in dynamic memory.
+    pub words: Option<Words>,
+}
+
+/// A dictionary that cannot change.
+pub(crate) struct Words {
+    /// The entries by their encoded text.
+    pub index: HashMap<u64, u16>,
+    /// Whether each ZSCII code separates words.
+    pub separators: [bool; 256],
+    /// Whether the letters that text is encoded with cannot change either.
+    pub fixed: bool,
+}
+
+impl Words {
+    fn new(memory: Memory, layout: &Layout) -> Option<Words> {
+        let entries = Entries::new(memory, layout, layout.dictionary).ok()?;
+        let mut separators = [false; 256];
+        for at in layout.dictionary + 1..entries.first - 3 {
+            separators[usize::from(memory.byte(at).ok()?)] = true;
+        }
+        Some(Words {
+            index: entries.index()?,
+            separators,
+            fixed: layout.alphabet == 0 || layout.alphabet >= layout.static_base,
+        })
+    }
+}
+
+/// The dictionary entries of the words that a machine has looked up last. A word is as many letters
+/// as a dictionary can tell apart.
+pub(crate) struct Recent([(u128, u16); 256]);
+
+impl Recent {
+    pub fn new() -> Box<Recent> {
+        Box::new(Recent([(0, 0); 256]))
+    }
+
+    /// The entry of a word that is not empty, found by a function if it is not here.
+    #[inline(always)]
+    pub fn find(&mut self, word: &[u8], find: impl FnOnce() -> u16) -> u16 {
+        let word = &word[..word.len().min(LETTERS)];
+        let key = word.iter().fold(1, |key, &c| key << 8 | u128::from(c));
+        let mixed = (key as u64 ^ (key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let place = &mut self.0[(mixed >> 56) as usize];
+        if place.0 != key {
+            *place = (key, find());
+        }
+        place.1
+    }
 }
 
 /// A story in the form in which machines run it.
@@ -292,7 +342,7 @@ impl Program {
             tables: merge(text.tables().filter_map(changing).collect()),
             words: Some(layout.dictionary)
                 .filter(|at| range.contains(at))
-                .and_then(|at| Entries::new(story.memory(), &layout, at).ok()?.index()),
+                .and_then(|_| Words::new(story.memory(), &layout)),
         };
         Program::with(story, Some(cache), native)
     }

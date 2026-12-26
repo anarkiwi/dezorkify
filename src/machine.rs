@@ -5,7 +5,7 @@ use crate::{
     handlers::{HANDLERS, Handlers},
     layout::Memory,
     native::{Call, Core, FULL, LOCALS, Reply},
-    program::{Code, Header, Known, NONE, RETURN, SHAPES, WINDOW, global, kind},
+    program::{Code, Header, Known, NONE, RETURN, Recent, SHAPES, WINDOW, global, kind},
     screen::{Cells, Screen},
     snapshot::{Levels, PAGE, Page, Pages},
 };
@@ -331,6 +331,7 @@ pub struct Machine {
     /// Room for `Events`.
     pub(crate) events: Vec<Event>,
     pub(crate) scratch: String,
+    pub(crate) recent: Box<Recent>,
 }
 
 impl Machine {
@@ -368,6 +369,7 @@ impl Machine {
             held: None,
             events: Vec::new(),
             scratch: String::new(),
+            recent: Recent::new(),
             layout,
             first: Arc::new(program.pages.clone()),
             program: Arc::new(program),

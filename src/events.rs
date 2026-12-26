@@ -24,6 +24,14 @@ pub(crate) struct Events {
     flow: bool,
 }
 
+impl Events {
+    /// Whether nobody hears of reads.
+    #[inline(always)]
+    pub fn blind(&self) -> bool {
+        !self.memory
+    }
+}
+
 impl Observer for Events {
     const MEMORY: bool = true;
     const FLOW: bool = true;
