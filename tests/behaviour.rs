@@ -721,3 +721,39 @@ fn a_routine_header_across_the_window() {
     assert_eq!(m.run(&mut (), 10), Stop::Quit);
     assert_eq!(m.global(16), 7);
 }
+
+/// Arguments replace initial values, which stay for the other locals, and those that have no local
+/// are dropped but count.
+#[test]
+fn arguments_and_initial_values() {
+    // The routine at 0x380 has locals and jumps to itself.
+    let frame = |version: u8, call: &[u8], header: &[u8]| {
+        let mut story = raw(call);
+        story[0] = version;
+        story[0x380..0x380 + header.len()].copy_from_slice(header);
+        let story = || Story::new(story.clone()).unwrap();
+        let frame = |p| {
+            let mut m = Machine::new(p, Config::default());
+            assert_eq!(m.run(&mut (), 3), Stop::Budget);
+            let frame = m.frames().pop().unwrap();
+            assert!(frame.stack.is_empty());
+            (frame.locals, frame.arguments)
+        };
+        let found = frame(Program::new(story()));
+        assert_eq!(found, frame(Program::uncached(story())));
+        found
+    };
+    let jump = [0x8c, 0xff, 0xff];
+    let values = [&[3, 0, 5, 0, 6, 0, 7][..], &jump].concat();
+    // call 0xe0, call_vs2 0xec, with the packed address 0xe0
+    let one = [0xe0, 0x1f, 0, 0xe0, 9, 16];
+    assert_eq!(frame(4, &one, &values), (vec![9, 6, 7], 1));
+    let none = [0xe0, 0x3f, 0, 0xe0, 16];
+    assert_eq!(frame(4, &none, &values), (vec![5, 6, 7], 0));
+    let seven = [0xec, 0x15, 0x55, 0, 0xe0, 1, 2, 3, 4, 5, 6, 7, 16];
+    assert_eq!(frame(4, &seven, &values), (vec![1, 2, 3], 7));
+    let zeros = |locals| [&[locals][..], &jump].concat();
+    assert_eq!(frame(5, &seven, &zeros(2)), (vec![1, 2], 7));
+    let most = [&[1, 2, 3, 4, 5, 6, 7][..], &[0; 8]].concat();
+    assert_eq!(frame(5, &seven, &zeros(15)), (most, 7));
+}

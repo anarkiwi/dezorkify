@@ -11,6 +11,10 @@ use std::{
     process::ExitCode,
 };
 
+/// Batches allocate and free many small pages on all threads.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Read and run Z-machine story files of versions 3 to 8.
 #[derive(Parser)]
 #[command(version)]

@@ -68,7 +68,7 @@ impl Machine {
         };
         if let (Answer::Timeout, Some((_, routine))) = (answer, pending.timer) {
             self.state.interrupted.push(Interrupted::Input(pending));
-            return self.enter(o, routine, &[], Reply::Interrupt, self.pc);
+            return self.enter(o, routine, (&[0; 7], 0), Reply::Interrupt, self.pc);
         }
         self.complete(o, pending, answer)
     }

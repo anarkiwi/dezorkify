@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     hash::{Hash, Hasher},
     ops::Range,
+    ptr,
     sync::Arc,
 };
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
@@ -21,11 +22,11 @@ pub(crate) struct Page {
 }
 
 impl Page {
-    fn new(bytes: &[u8; PAGE]) -> Arc<Page> {
-        Arc::new(Page {
+    fn new(bytes: &[u8; PAGE]) -> Page {
+        Page {
             hash: xxh3_64(bytes),
             bytes: *bytes,
-        })
+        }
     }
 
     /// The hash of the bytes that count, which is that of the page if all do.
@@ -39,8 +40,8 @@ impl Page {
     }
 
     /// Whether the bytes that count are the same.
-    fn same(a: &Arc<Page>, b: &Arc<Page>, counts: Option<&[bool; PAGE]>) -> bool {
-        Arc::ptr_eq(a, b)
+    fn same(a: &Page, b: &Page, counts: Option<&[bool; PAGE]>) -> bool {
+        ptr::eq(a, b)
             || match counts {
                 None => a.hash == b.hash && a.bytes == b.bytes,
                 Some(counts) => {
@@ -51,11 +52,13 @@ impl Page {
     }
 }
 
-/// Dynamic memory. What follows it in the last page is static.
-pub(crate) type Pages = Arc<[Arc<Page>]>;
+/// The pages of dynamic memory. None is the page of the story, so that a snapshot counts references
+/// only to pages that have changed since the start. What follows dynamic memory in the last page is
+/// static.
+pub(crate) type Pages = Arc<[Option<Arc<Page>>]>;
 
-/// The pages of the first `size` bytes.
-pub(crate) fn pages(bytes: &[u8], size: usize) -> Pages {
+/// The pages of the first `size` bytes of a story.
+pub(crate) fn pages(bytes: &[u8], size: usize) -> Arc<[Page]> {
     let page = |bytes: &[u8]| {
         let mut page = [0; PAGE];
         page[..bytes.len()].copy_from_slice(bytes);
@@ -65,21 +68,9 @@ pub(crate) fn pages(bytes: &[u8], size: usize) -> Pages {
     pages.map(page).collect()
 }
 
-/// The pages after those that are marked changed.
-pub(crate) fn update(
-    pages: &Pages,
-    memory: &[u8; WINDOW + 1],
-    changed: &[bool; WINDOW / PAGE],
-) -> Pages {
-    let (current, _) = memory.as_chunks::<PAGE>();
-    let page = |((old, bytes), &changed): ((&Arc<Page>, &[u8; PAGE]), &bool)| {
-        if changed && old.bytes != *bytes {
-            Page::new(bytes)
-        } else {
-            old.clone()
-        }
-    };
-    pages.iter().zip(current).zip(changed).map(page).collect()
+/// The page that stands in `Pages`, given that of the story.
+fn page<'a>(first: &'a Page, now: &'a Option<Arc<Page>>) -> &'a Page {
+    now.as_deref().unwrap_or(first)
 }
 
 /// The state of play (S 6.1).
@@ -106,11 +97,20 @@ pub(crate) struct Upper {
 pub(crate) struct Whole {
     /// `Program::hash`
     pub story: u128,
+    /// The pages of the story.
+    pub first: Arc<[Page]>,
     pub play: Play,
     pub random: Random,
     pub state: State,
-    pub undo: VecDeque<Undo>,
+    pub undo: Arc<VecDeque<Undo>>,
     pub upper: Upper,
+}
+
+impl Whole {
+    fn pages(&self) -> impl Iterator<Item = &Page> {
+        let pages = self.first.iter().zip(&*self.play.pages);
+        pages.map(|(first, now)| page(first, now))
+    }
 }
 
 /// What a comparison of snapshots leaves out.
@@ -178,7 +178,7 @@ impl Snapshot {
 
     fn memory_hash_without(&self, mask: &Mask) -> u64 {
         let mut hasher = Xxh3::new();
-        for (page, counts) in self.0.play.pages.iter().zip(mask.pages()) {
+        for (page, counts) in self.0.pages().zip(mask.pages()) {
             hasher.write_u64(page.hash_of(counts));
         }
         hasher.finish()
@@ -187,7 +187,7 @@ impl Snapshot {
     /// Whether both are equal apart from what a mask leaves out.
     pub fn same_without(&self, other: &Snapshot, mask: &Mask) -> bool {
         let (a, b) = (&*self.0, &*other.0);
-        let mut pages = a.play.pages.iter().zip(&*b.play.pages).zip(mask.pages());
+        let mut pages = a.pages().zip(b.pages()).zip(mask.pages());
         Arc::ptr_eq(&self.0, &other.0)
             || a.story == b.story
                 && a.play.pc == b.play.pc
@@ -202,9 +202,9 @@ impl Snapshot {
     /// and do not touch each other.
     pub fn changes(&self, other: &Snapshot) -> Vec<Range<u32>> {
         let mut found: Vec<Range<u32>> = Vec::new();
-        let pages = self.0.play.pages.iter().zip(&*other.0.play.pages);
+        let pages = self.0.pages().zip(other.0.pages());
         for (base, (a, b)) in (0..).step_by(PAGE).zip(pages) {
-            if Arc::ptr_eq(a, b) {
+            if ptr::eq(a, b) {
                 continue;
             }
             for (at, (a, b)) in (base..).zip(a.bytes.iter().zip(&b.bytes)) {
@@ -221,15 +221,15 @@ impl Snapshot {
     /// A copy of dynamic memory.
     pub fn memory(&self) -> Vec<u8> {
         let whole = &*self.0;
-        let mut memory: Vec<u8> = whole.play.pages.iter().flat_map(|p| p.bytes).collect();
+        let mut memory: Vec<u8> = whole.pages().flat_map(|p| p.bytes).collect();
         memory.truncate(whole.play.size);
         memory
     }
 
     /// The number of pages that are the same allocation in both.
     pub fn shared_pages(&self, other: &Snapshot) -> usize {
-        let pages = self.0.play.pages.iter().zip(&*other.0.play.pages);
-        pages.filter(|(a, b)| Arc::ptr_eq(a, b)).count()
+        let pages = self.0.pages().zip(other.0.pages());
+        pages.filter(|(a, b)| ptr::eq(*a, *b)).count()
     }
 }
 
@@ -262,6 +262,7 @@ impl Machine {
     pub fn snapshot(&mut self) -> Snapshot {
         Snapshot(Arc::new(Whole {
             story: self.program.hash,
+            first: self.program.pages.clone(),
             play: self.play(self.pc),
             random: self.random.clone(),
             state: self.state.clone(),
@@ -293,7 +294,16 @@ impl Machine {
     /// The state of play with another program counter.
     pub(crate) fn play(&mut self, pc: u32) -> Play {
         if self.changed.contains(&true) {
-            self.pages = update(&self.pages, &self.memory, &self.changed);
+            let (current, _) = self.memory.as_chunks::<PAGE>();
+            let now = self.program.pages.iter().zip(&*self.pages);
+            let now = now.zip(current).zip(&self.changed);
+            let now = now.map(|(((first, old), bytes), &changed)| {
+                match changed && page(first, old).bytes != *bytes {
+                    true => Some(Arc::new(Page::new(bytes))),
+                    false => old.clone(),
+                }
+            });
+            self.pages = now.collect();
             self.changed.fill(false);
         }
         Play {
@@ -308,8 +318,11 @@ impl Machine {
     pub(crate) fn set_play(&mut self, play: &Play) {
         let (memory, _) = self.memory.as_chunks_mut::<PAGE>();
         let pages = memory.iter_mut().zip(&mut self.changed);
-        for ((bytes, changed), (old, new)) in pages.zip(self.pages.iter().zip(&*play.pages)) {
-            if std::mem::take(changed) || !Arc::ptr_eq(old, new) {
+        let old = self.pages.iter().zip(&*play.pages);
+        for ((bytes, changed), (first, (old, new))) in pages.zip(self.program.pages.iter().zip(old))
+        {
+            let (old, new) = (page(first, old), page(first, new));
+            if std::mem::take(changed) || !ptr::eq(old, new) {
                 *bytes = new.bytes;
             }
         }

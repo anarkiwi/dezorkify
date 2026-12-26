@@ -3,7 +3,7 @@ use crate::{
     Insn, Op, Operand, Story, Target,
     layout::{Error, Layout, Memory},
     opcode::number,
-    snapshot::{Pages, pages},
+    snapshot::{Page, pages},
 };
 use std::{
     collections::HashMap,
@@ -34,17 +34,19 @@ pub(crate) const RETURN: Range<u32> = u32::MAX - 1..u32::MAX;
 pub(crate) struct Code {
     pub next: u32,
     /// Where the branch leads, `RETURN.start` plus the value that it returns, or the inline text.
+    /// For a call what `Header::pack` makes of the routine if that is known.
     pub target: u32,
     /// Constants, numbers of locals from 0 and addresses of globals. 0 when absent.
     pub operands: [u16; 8],
     /// Two bits of `kind` for each operand, from the lowest.
     pub kinds: u16,
     pub count: u8,
+    /// Whether the branch is taken on true.
+    pub when: bool,
     /// The place in `Handlers::TABLE`.
     pub handler: u16,
     pub op: Op,
     pub store: Option<u8>,
-    pub when: bool,
 }
 
 /// The address of a global variable. One beyond the window becomes its last byte, where no word is.
@@ -53,8 +55,51 @@ pub(crate) fn global(layout: &Layout, variable: u8) -> u16 {
     address.try_into().unwrap_or(u16::MAX)
 }
 
+/// The parts of a routine header that a call needs.
+#[derive(Clone, Copy)]
+pub(crate) struct Header {
+    /// The first instruction. The initial values of locals end there.
+    pub entry: u32,
+    pub locals: u8,
+    /// Whether the locals start as 0.
+    pub zero: bool,
+}
+
+impl Header {
+    pub fn new(memory: Memory, layout: &Layout, routine: u32) -> Option<Header> {
+        let (entry, locals) = layout.header(memory, routine).ok()?;
+        let mut values = routine + 1..entry;
+        Some(Header {
+            entry,
+            locals: locals as u8,
+            zero: values.all(|at| memory.byte(at).is_ok_and(|byte| byte == 0)),
+        })
+    }
+
+    /// The address in the low bits, which reach beyond the largest story, and above them the rest
+    /// and a bit that tells this from 0.
+    fn pack(self) -> u32 {
+        1 << 31 | u32::from(self.zero) << 30 | u32::from(self.locals) << 24 | self.entry
+    }
+
+    #[inline(always)]
+    fn unpack(from: u32) -> Option<Header> {
+        (from >> 31 != 0).then_some(Header {
+            entry: from & 0xff_ffff,
+            locals: (from >> 24 & 15) as u8,
+            zero: from >> 30 & 1 != 0,
+        })
+    }
+}
+
 impl Code {
-    pub fn new(insn: &Insn, layout: &Layout) -> Code {
+    /// The header of the routine that a call names, if it is a constant and cannot change.
+    #[inline(always)]
+    pub fn header(&self) -> Option<Header> {
+        Header::unpack(self.target)
+    }
+
+    pub fn new(insn: &Insn, memory: Memory, layout: &Layout) -> Code {
         let mut operands = [0; 8];
         let mut kinds = 0;
         for (n, operand) in insn.operands().iter().enumerate() {
@@ -77,21 +122,41 @@ impl Code {
             insn.op,
             Op::IncChk | Op::DecChk | Op::GetSibling | Op::GetChild
         ) && target.is_some_and(|t| t >= RETURN.start);
-        let number = if twice {
-            number::COUNT
-        } else {
-            insn.op as usize
+        let call = matches!(
+            insn.op,
+            Op::Call
+                | Op::CallVs
+                | Op::CallVs2
+                | Op::Call1s
+                | Op::Call2s
+                | Op::Call1n
+                | Op::Call2n
+                | Op::CallVn
+                | Op::CallVn2
+        );
+        let known = call && kinds & 3 == kind::CONSTANT && operands[0] != 0;
+        let routine =
+            Some(layout.routine(operands[0])).filter(|&r| known && r >= layout.static_base);
+        let header = routine.and_then(|r| Header::new(memory, layout, r));
+        // All calls are one operation.
+        let number = match insn.op {
+            _ if twice => number::COUNT,
+            _ if call => number::Call as usize,
+            op => op as usize,
         };
         Code {
             next: insn.next,
-            target: target.or(insn.text).unwrap_or(0),
+            target: target
+                .or(insn.text)
+                .or(header.map(Header::pack))
+                .unwrap_or(0),
             operands,
             kinds,
             count: insn.operands().len() as u8,
+            when: insn.branch.is_some_and(|b| b.when),
             handler: (number * SHAPES) as u16 + kinds % SHAPES as u16,
             op: insn.op,
             store: insn.store,
-            when: insn.branch.is_some_and(|b| b.when),
         }
     }
 }
@@ -156,7 +221,7 @@ pub struct Program {
     /// The hash of the story, which tells whether a snapshot is of the same one.
     pub(crate) hash: u128,
     /// Dynamic memory before the start.
-    pub(crate) pages: Pages,
+    pub(crate) pages: Arc<[Page]>,
     /// Whether the checksum of the header is right.
     pub(crate) genuine: bool,
 }

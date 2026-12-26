@@ -11,6 +11,9 @@ use std::marker::PhantomData;
 /// Runs an instruction and returns the address of the next.
 pub(crate) type Handler<O> = fn(&mut Machine, &mut O, &Program, &Code) -> Step<u32>;
 
+/// The size of the table, a power of two so that an index needs no check.
+pub(crate) const HANDLERS: usize = ((number::COUNT + 1) * SHAPES).next_power_of_two();
+
 /// The handlers for an observer.
 pub(crate) struct Handlers<O>(PhantomData<O>);
 
@@ -41,14 +44,13 @@ macro_rules! specialize {
 
 impl<O: Observer> Handlers<O> {
     /// By `Code::handler`.
-    pub const TABLE: [Handler<O>; (number::COUNT + 1) * SHAPES] = {
-        let mut table = [Machine::operate_atomically as Handler<O>; (number::COUNT + 1) * SHAPES];
+    pub const TABLE: [Handler<O>; HANDLERS] = {
+        let mut table = [Machine::operate_atomically as Handler<O>; HANDLERS];
         specialize! { table:
             16: Je Jl Jg Test Jin TestAttr IncChk DecChk Or And Add Sub Mul Loadw Loadb GetProp
-                GetPropAddr Store Storew Storeb;
+                GetPropAddr Store Storew Storeb Call;
             4: Jz Inc Dec GetParent GetSibling GetChild Load Push Pull Ret Jump CheckArgCount;
-            1: Rtrue Rfalse RetPopped Call CallVs CallVs2 Call1s Call2s Call1n Call2n CallVn
-                CallVn2;
+            1: Rtrue Rfalse RetPopped;
         }
         table
     };
@@ -159,15 +161,7 @@ impl Machine {
                 self.assign(o, variable, value)?;
                 Ok(code.next)
             }
-            number::Call
-            | number::CallVs
-            | number::CallVs2
-            | number::Call1s
-            | number::Call2s
-            | number::Call1n
-            | number::Call2n
-            | number::CallVn
-            | number::CallVn2 => self.call(o, code),
+            number::Call => self.call::<O, SHAPE>(o, code),
             number::Ret => {
                 let value = operand!(0);
                 self.leave(o, value)
