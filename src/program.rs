@@ -2,7 +2,7 @@
 use crate::{
     Insn, Op, Operand, Story, Target,
     layout::{Error, Layout, Memory},
-    native::Native,
+    native::{HOT, Native},
     opcode::number,
     snapshot::{Page, pages},
 };
@@ -239,15 +239,22 @@ pub struct Program {
 
 impl Program {
     pub fn new(story: Story) -> Arc<Program> {
-        Program::cached(story, true)
+        Program::compiled(story, HOT)
+    }
+
+    /// A program whose code becomes machine code after an instruction has run this many times. Less
+    /// is better for many turns and more for few.
+    pub fn compiled(story: Story, after: u16) -> Arc<Program> {
+        let native = Native::new(&story, after);
+        Program::cached(story, native)
     }
 
     /// A program that never becomes machine code.
     pub fn interpreted(story: Story) -> Arc<Program> {
-        Program::cached(story, false)
+        Program::cached(story, None)
     }
 
-    fn cached(story: Story, native: bool) -> Arc<Program> {
+    fn cached(story: Story, native: Option<Native>) -> Arc<Program> {
         let layout = *story.layout();
         let range = layout.static_base.min(layout.length)..layout.length;
         let text = story.texts();
@@ -263,7 +270,6 @@ impl Program {
                 .filter(|at| range.contains(at))
                 .and_then(|at| Entries::new(story.memory(), &layout, at).ok()?.index()),
         };
-        let native = native.then(|| Native::new(&story)).flatten();
         Program::with(story, Some(cache), native)
     }
 
@@ -299,6 +305,11 @@ impl Program {
             native,
             story,
         })
+    }
+
+    /// The bytes of machine code that have been made for the story.
+    pub fn machine_code(&self) -> usize {
+        self.native.as_ref().map_or(0, Native::size)
     }
 
     pub fn story(&self) -> &Story {

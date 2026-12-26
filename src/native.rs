@@ -1,9 +1,21 @@
-//! What machine code and machines share. All `unsafe` code is here.
+//! Machine code for hot parts of a story, and the state that it shares with machines.
+//!
+//! All `unsafe` code of the crate is here. It relies on what `translate` makes:
+//!
+//! * Code reads and writes only a `Core`, below `WINDOW` bytes of memory and `STACK` words after
+//!   checks, and the tables of its `Native`, which live as long as the code.
+//! * It runs with a call that has as many locals as its addresses are claimed for. The place of the
+//!   locals and the top have 16 bits, and what is written above the top is within `LOCALS` words.
+//! * It pops a call only if its last word is that of a call that compiled code has made or could
+//!   have made. The outermost call has no such word.
+//!
+//! The fields that this depends on are private, so that no other code can break it.
+mod translate;
+
 use crate::{
     Program,
     program::{Header, WINDOW},
     snapshot::PAGE,
-    translate::{Entry, RECORD, Region, Resume, Tables, signature},
 };
 use cranelift::{
     codegen::Context,
@@ -12,14 +24,14 @@ use cranelift::{
     prelude::*,
 };
 use std::{
-    collections::HashMap,
-    mem::offset_of,
+    mem::{MaybeUninit, offset_of},
     ops::Deref,
     sync::{
         Mutex,
-        atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
     },
 };
+use translate::{ADDRESS, RECORD, Region, Tables, signature};
 
 /// More than the locals of a routine.
 pub(crate) const LOCALS: usize = 16;
@@ -83,7 +95,8 @@ pub(crate) const FULL: u8 = 0x80;
 #[repr(C)]
 pub(crate) struct Calls {
     count: u64,
-    items: [Call; WINDOW],
+    /// The first `count` have a value.
+    items: [MaybeUninit<Call>; WINDOW],
 }
 
 /// The place of `Calls::items`.
@@ -91,7 +104,7 @@ pub(crate) const ITEMS: usize = offset_of!(Calls, items);
 
 impl Calls {
     pub fn push(&mut self, call: Call) {
-        self.items[self.count as usize] = call;
+        self.items[self.count as usize].write(call);
         self.count += 1;
     }
 
@@ -106,7 +119,7 @@ impl Calls {
     }
 
     pub fn replace(&mut self, calls: &[Call]) {
-        self.items[..calls.len()].copy_from_slice(calls);
+        self.items[..calls.len()].write_copy_of_slice(calls);
         self.count = calls.len() as u64;
     }
 }
@@ -115,7 +128,9 @@ impl Deref for Calls {
     type Target = [Call];
     #[inline(always)]
     fn deref(&self) -> &[Call] {
-        &self.items[..self.count as usize]
+        // SAFETY: only `push` and `replace` raise the count, after they write the items, and
+        // compiled code, which writes a whole record before it goes on to one.
+        unsafe { self.items[..self.count as usize].assume_init_ref() }
     }
 }
 
@@ -139,9 +154,20 @@ pub(crate) struct Core {
 
 impl Core {
     pub fn new() -> Box<Core> {
-        // SAFETY: 0 is a value of each field. The system gives the memory page by page as it is
-        // touched.
-        unsafe { Box::new_zeroed().assume_init() }
+        let mut core = Box::<Core>::new_uninit();
+        let place = core.as_mut_ptr();
+        // SAFETY: 0 is a value of the bytes before the items and of the fields after them, and the
+        // items need none. All writes are within the allocation.
+        unsafe {
+            place
+                .cast::<u8>()
+                .write_bytes(0, offset_of!(Core, calls) + ITEMS);
+            (&raw mut (*place).top).write(0);
+            (&raw mut (*place).steps).write(0);
+            (&raw mut (*place).call).write(0);
+            (&raw mut (*place).pc).write(0);
+            core.assume_init()
+        }
     }
 }
 
@@ -149,6 +175,7 @@ impl Core {
 /// the window and the table of defaults. The result is negative if the interpreter has to do it.
 pub(crate) type Finder = extern "C" fn(&Core, u64, u64, u64, u64) -> i64;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Find {
     pub address: Finder,
     pub value: Finder,
@@ -214,39 +241,48 @@ extern "C" fn scan(core: &Core, value: u64, table: u64, count: u64, limits: u64)
     0
 }
 
-/// The code that a return goes on with. Machine code reads `expected` first.
+/// Where a return goes on. Machine code reads `expected` first.
 #[repr(C)]
 struct Return {
-    code: AtomicU64,
+    /// Has the form of `Native::entries`
+    entry: AtomicU64,
     /// `Resume::expected`, or 0 if there is no code.
     expected: AtomicU32,
 }
 
 const _: () = assert!(size_of::<Return>() == 16 && offset_of!(Return, expected) == 8);
 
-/// Runs a region: the core, the code, and the parameters of `signature` without the core.
+/// Runs a region: the core, the entry, and the middle parameters of `signature` from the place of the
+/// locals to that of the call.
 type Enter = extern "C" fn(&mut Core, u64, u64, u64, u64, u64);
 
-/// The times that the interpreter comes to an address before a region starts there.
-const HOT: u16 = 200;
+/// The times that the interpreter comes to an address before a region starts there, unless the
+/// program says otherwise. A region should have cost about as much time in the interpreter as it
+/// takes to make.
+pub(crate) const HOT: u16 = 1000;
 
 /// A count for an address where no region can start.
 const NEVER: u16 = u16::MAX;
 
 /// The memory for machine code. When it is used up, no more is made.
-const ROOM: usize = 32 << 20;
+const ROOM: usize = 128 << 20;
 
 /// The machine code of a program.
 pub(crate) struct Native {
-    /// By address in the story, up to and including its length.
+    /// The address of a region and the number of the entry above `ADDRESS` bits, or 0, by address in
+    /// the story up to and including its length.
     entries: Box<[AtomicU64]>,
     returns: Box<[Return]>,
+    /// The times that the interpreter came to an address, up to `hot`, or `NEVER`.
     counts: Box<[AtomicU16]>,
     /// The number of locals plus 1 with which an address runs, or 0 if it is open.
     locals: Box<[AtomicU8]>,
     /// `pack` of the routines that calls by a variable have found, by packed address.
     routines: Box<[AtomicU32]>,
     enter: Enter,
+    hot: u16,
+    /// The bytes of code.
+    size: AtomicUsize,
     maker: Mutex<Maker>,
 }
 
@@ -255,8 +291,11 @@ struct Maker {
     context: Context,
     builder: FunctionBuilderContext,
     tables: Tables,
-    resumes: HashMap<u32, Resume>,
     count: usize,
+    /// Whether there is no room for more, or the translator has failed.
+    full: bool,
+    /// The bytes of code.
+    size: usize,
 }
 
 fn zeroed<T>(count: usize) -> Box<[T]> {
@@ -266,7 +305,7 @@ fn zeroed<T>(count: usize) -> Box<[T]> {
 
 impl Native {
     /// None if there is no translator for this platform.
-    pub fn new(program: &crate::Story) -> Option<Native> {
+    pub fn new(story: &crate::Story, hot: u16) -> Option<Native> {
         if cfg!(target_endian = "big") || cfg!(not(target_pointer_width = "64")) {
             return None;
         }
@@ -296,10 +335,10 @@ impl Native {
         let room = ArenaMemoryProvider::new_with_size(ROOM).ok()?;
         builder.memory_provider(Box::new(room));
         let module = JITModule::new(builder);
-        let count = program.layout().length as usize + 1;
+        let count = story.layout().length as usize + 1;
         let (entries, returns) = (zeroed::<AtomicU64>(count), zeroed::<Return>(count));
         let routines = zeroed::<AtomicU32>(WINDOW);
-        let find = match program.layout().version {
+        let find = match story.layout().version {
             3 => Find {
                 address: find::<true, false>,
                 value: find::<true, true>,
@@ -321,8 +360,9 @@ impl Native {
                 routines: routines.as_ptr() as i64,
                 find,
             },
-            resumes: HashMap::new(),
             count: 0,
+            full: false,
+            size: 0,
         };
         let enter = maker.enter()?;
         Some(Native {
@@ -333,40 +373,52 @@ impl Native {
             routines,
             counts: zeroed(count),
             locals: zeroed(count),
+            hot: hot.min(NEVER - 1),
+            size: AtomicUsize::new(0),
             maker: Mutex::new(maker),
         })
     }
 
-    /// The code for an address and a number of locals.
+    /// Run compiled code from an address, if there is any, for the last call. The top is that of the
+    /// stack. False if there is none.
     #[inline(always)]
-    pub fn entry(&self, pc: u32, locals: u16) -> Option<u64> {
-        let pc = pc as usize;
-        let code = self.entries.get(pc)?.load(Acquire);
-        (code != 0 && u16::from(self.locals[pc].load(Relaxed)) == locals + 1).then_some(code)
-    }
-
-    /// Run a region and those that follow it. The top is that of the stack.
-    #[inline(always)]
-    pub fn run(&self, code: u64, core: &mut Core, top: u16, steps: u64) {
+    pub fn run(&self, core: &mut Core, pc: u32, top: u16, steps: u64) -> bool {
+        let Some(entry) = self.entries.get(pc as usize).map(|e| e.load(Acquire)) else {
+            return false;
+        };
+        let [first, ..] = core.calls[..] else {
+            return false;
+        };
         let last = core.calls.len() - 1;
-        let frame = 2 * u64::from(core.calls[last].locals);
-        let call = last as u64 * RECORD as u64;
-        (self.enter)(core, code, frame, 2 * u64::from(top), steps, call);
+        let Call { locals, base, .. } = core.calls[last];
+        let claim = u16::from(self.locals[pc as usize].load(Relaxed));
+        // Code returns from each call but one that has no caller.
+        if entry == 0 || claim != base.wrapping_sub(locals).wrapping_add(1) || first.caller != 0 {
+            return false;
+        }
+        let place = last as u64 * RECORD as u64;
+        let (frame, top) = (2 * u64::from(locals), 2 * u64::from(top));
+        (self.enter)(core, entry, frame, top, steps, place);
         core.calls.count = core.call / RECORD as u64 + 1;
+        true
     }
 
     /// Count that the interpreter comes to an address, and make a region when that is often.
     #[inline(always)]
-    pub fn visit(&self, program: &Program, pc: u32, locals: u16) {
+    pub fn visit(&self, program: &Program, pc: u32, call: &Call) {
         let Some(place) = self.counts.get(pc as usize) else {
             return;
         };
         let count = place.load(Relaxed);
-        if count < HOT {
+        if count < self.hot {
             place.store(count + 1, Relaxed);
-        } else if count == HOT {
-            self.make(program, pc, locals as u8);
+        } else if count == self.hot {
+            self.make(program, pc, call);
         }
+    }
+
+    pub fn size(&self) -> usize {
+        self.size.load(Relaxed)
     }
 
     /// Let calls by a variable go to a routine.
@@ -377,45 +429,55 @@ impl Native {
         }
     }
 
+    /// Whether an address is only used with this number of locals.
     fn claim(&self, pc: u32, locals: u8) -> bool {
-        let place = &self.locals[pc as usize];
-        let old = place.compare_exchange(0, locals + 1, Relaxed, Relaxed);
-        old.is_ok() || old == Err(locals + 1)
+        self.locals.get(pc as usize).is_some_and(|place| {
+            let old = place.compare_exchange(0, locals + 1, Relaxed, Relaxed);
+            old.is_ok() || old == Err(locals + 1)
+        })
     }
 
     #[cold]
-    fn make(&self, program: &Program, pc: u32, locals: u8) {
+    fn make(&self, program: &Program, pc: u32, call: &Call) {
+        let locals = call.base.wrapping_sub(call.locals) as u8;
         // Another thread makes a region, and this one goes on without.
         let Ok(mut maker) = self.maker.try_lock() else {
             return;
         };
         self.counts[pc as usize].store(NEVER, Relaxed);
-        if !self.claim(pc, locals) || self.entries[pc as usize].load(Relaxed) != 0 {
+        if maker.full || !self.claim(pc, locals) || self.entries[pc as usize].load(Relaxed) != 0 {
             return;
         }
-        let Some((code, resumes)) = maker.region(self, program, Entry::Plain, pc, locals) else {
+        // Code that has not run is not worth the time, and some of it is not code.
+        let wanted = |pc: u32| {
+            let place = pc as usize;
+            let run = self.counts.get(place).is_some_and(|c| c.load(Relaxed) > 0);
+            run && self.entries[place].load(Relaxed) == 0 && self.claim(pc, locals)
+        };
+        let values = match program.story().layout().version {
+            ..5 => 2 * u32::from(locals),
+            _ => 0,
+        };
+        let starts = [call.routine + 1 + values, pc];
+        let region = Region::new(program, maker.tables, starts, locals, wanted);
+        if !region.has(pc) {
+            return;
+        }
+        let Some(code) = maker.region(&region, &|pc, locals| self.claim(pc, locals)) else {
+            maker.full = true;
             return;
         };
-        let mut found = Vec::new();
-        for (next, resume) in resumes {
-            if let std::collections::hash_map::Entry::Vacant(place) = maker.resumes.entry(next) {
-                place.insert(resume);
-                found.push((next, resume));
-            }
-        }
-        self.entries[pc as usize].store(code, Release);
-        while let Some((next, resume)) = found.pop() {
-            let entry = Entry::Return(resume);
-            let made = maker.region(self, program, entry, next, resume.locals);
-            let Some((code, resumes)) = made else { break };
-            let place = &self.returns[next as usize];
-            place.code.store(code, Release);
-            place.expected.store(resume.expected, Release);
-            for (next, resume) in resumes {
-                if let std::collections::hash_map::Entry::Vacant(place) = maker.resumes.entry(next)
-                {
-                    place.insert(resume);
-                    found.push((next, resume));
+        self.size.store(maker.size, Relaxed);
+        for (number, (pc, resume)) in (0..1 << (64 - ADDRESS)).zip(region.entries()) {
+            let entry = code | number << ADDRESS;
+            match resume {
+                None => self.entries[pc as usize].store(entry, Release),
+                Some(resume) => {
+                    let place = &self.returns[pc as usize];
+                    if place.expected.load(Relaxed) == 0 {
+                        place.entry.store(entry, Release);
+                        place.expected.store(resume.expected, Release);
+                    }
                 }
             }
         }
@@ -442,6 +504,8 @@ impl Maker {
             .declare_function(&name, Linkage::Local, signature)
             .ok()?;
         let made = module.define_function(id, &mut self.context);
+        let code = self.context.compiled_code();
+        self.size += code.map_or(0, |code| code.code_buffer().len());
         module.clear_context(&mut self.context);
         made.ok()?;
         module.finalize_definitions().ok()?;
@@ -458,11 +522,14 @@ impl Maker {
         let block = b.create_block();
         b.append_block_params_for_function_params(block);
         b.switch_to_block(block);
-        let &[core, code, frame, top, steps, call] = b.block_params(block) else {
+        let &[core, entry, frame, top, steps, call] = b.block_params(block) else {
             return None;
         };
         let regions = b.import_signature(signature());
-        let arguments = [core, frame, top, steps, call];
+        let code = b.ins().band_imm_s(entry, (1 << ADDRESS) - 1);
+        let number = b.ins().ushr_imm_s(entry, i64::from(ADDRESS));
+        let number = b.ins().ishl_imm_s(number, 16);
+        let arguments = [core, frame, top, steps, call, number];
         b.ins().call_indirect(regions, code, &arguments);
         b.ins().return_(&[]);
         b.seal_all_blocks();
@@ -470,24 +537,12 @@ impl Maker {
         self.finish()
     }
 
-    fn region(
-        &mut self,
-        native: &Native,
-        program: &Program,
-        entry: Entry,
-        pc: u32,
-        locals: u8,
-    ) -> Option<(u64, Vec<(u32, Resume)>)> {
-        let known = |pc: u32| native.entry(pc, locals.into()).is_some();
-        let region = Region::new(program, &self.tables, pc, locals, known);
-        if region.is_empty() && matches!(entry, Entry::Plain) {
-            return None;
-        }
+    fn region(&mut self, region: &Region, claim: &dyn Fn(u32, u8) -> bool) -> Option<u64> {
+        region.entries().next()?;
         let target = self.module.as_ref()?.target_config();
         self.context.func.signature = signature();
         let b = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
-        let claim = |pc, locals| native.claim(pc, locals);
-        let resumes = region.build(entry, pc, b, target, &claim);
-        Some((self.finish()?, resumes))
+        region.build(b, target, claim);
+        self.finish()
     }
 }

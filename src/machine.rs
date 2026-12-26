@@ -138,7 +138,7 @@ pub enum FaultKind {
 }
 
 /// What a story printed.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     /// The text of the lower window.
     pub text: String,
@@ -430,10 +430,8 @@ impl Machine {
                 break Stop::Budget;
             }
             if let Some(native) = native {
-                let locals = self.base - self.locals;
-                if let Some(code) = native.entry(self.pc, locals) {
-                    let left = (end - steps).min(i64::MAX as u64);
-                    native.run(code, &mut self.core, self.top, left);
+                let left = (end - steps).min(i64::MAX as u64);
+                if native.run(&mut self.core, self.pc, self.top, left) {
                     steps += left - self.core.steps;
                     self.pc = self.core.pc as u32;
                     self.top = (self.core.top / 2) as u16;
@@ -442,7 +440,9 @@ impl Machine {
                         continue;
                     }
                 }
-                native.visit(&program, self.pc, self.base - self.locals);
+                if let Some(call) = self.core.calls.last() {
+                    native.visit(&program, self.pc, call);
+                }
             }
             let pc = self.pc;
             if O::STEPS {

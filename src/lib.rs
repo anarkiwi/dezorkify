@@ -1,6 +1,8 @@
 //! Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8.
 //!
 //! `S` in comments cites the Z-Machine Standards Document 1.1.
+#![deny(unsafe_code)]
+
 mod audit;
 mod batch;
 mod claims;
@@ -14,6 +16,7 @@ mod input;
 mod layout;
 mod machine;
 mod map;
+#[allow(unsafe_code)]
 mod native;
 mod object;
 mod observer;
@@ -27,7 +30,6 @@ mod seen;
 mod snapshot;
 mod states;
 mod text;
-mod translate;
 mod turns;
 
 pub use audit::{Audit, Clash, Conflict, Finding, Names, audit, audit_with};
