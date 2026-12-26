@@ -1,0 +1,280 @@
+//! What no run of a story changes, shared by all machines.
+use crate::{
+    Insn, Op, Operand, Story, Target,
+    layout::{Error, Layout, Memory},
+    opcode::number,
+    snapshot::{Pages, pages},
+};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
+use xxhash_rust::xxh3::xxh3_128;
+
+/// The addresses that 16 bits reach.
+pub(crate) const WINDOW: usize = 1 << 16;
+
+/// Where an operand comes from.
+pub(crate) mod kind {
+    pub const CONSTANT: u16 = 0;
+    pub const LOCAL: u16 = 1;
+    pub const GLOBAL: u16 = 2;
+    pub const STACK: u16 = 3;
+}
+
+/// The combinations of the kinds of two operands.
+pub(crate) const SHAPES: usize = 16;
+
+/// Targets of branches that return.
+pub(crate) const RETURN: Range<u32> = u32::MAX - 1..u32::MAX;
+
+/// An instruction with its operands resolved.
+#[derive(Clone, Copy)]
+pub(crate) struct Code {
+    pub next: u32,
+    /// Where the branch leads, `RETURN.start` plus the value that it returns, or the inline text.
+    pub target: u32,
+    /// Constants, numbers of locals from 0 and addresses of globals. 0 when absent.
+    pub operands: [u16; 8],
+    /// Two bits of `kind` for each operand, from the lowest.
+    pub kinds: u16,
+    pub count: u8,
+    /// The place in `Handlers::TABLE`.
+    pub handler: u16,
+    pub op: Op,
+    pub store: Option<u8>,
+    pub when: bool,
+}
+
+/// The address of a global variable. One beyond the window becomes its last byte, where no word is.
+pub(crate) fn global(layout: &Layout, variable: u8) -> u16 {
+    let address = layout.globals + 2 * (u32::from(variable) - 16);
+    address.try_into().unwrap_or(u16::MAX)
+}
+
+impl Code {
+    pub fn new(insn: &Insn, layout: &Layout) -> Code {
+        let mut operands = [0; 8];
+        let mut kinds = 0;
+        for (n, operand) in insn.operands().iter().enumerate() {
+            let (kind, value) = match *operand {
+                Operand::Large(value) => (kind::CONSTANT, value),
+                Operand::Small(value) => (kind::CONSTANT, value.into()),
+                Operand::Variable(0) => (kind::STACK, 0),
+                Operand::Variable(v @ 1..16) => (kind::LOCAL, u16::from(v) - 1),
+                Operand::Variable(v) => (kind::GLOBAL, global(layout, v)),
+            };
+            operands[n] = value;
+            kinds |= kind << (2 * n);
+        }
+        let target = insn.branch.map(|b| match b.to {
+            Target::Return(value) => RETURN.start + u32::from(value),
+            Target::Address(to) => to,
+        });
+        // What can return after it has written goes the way on which writes can be taken back.
+        let twice = matches!(
+            insn.op,
+            Op::IncChk | Op::DecChk | Op::GetSibling | Op::GetChild
+        ) && target.is_some_and(|t| t >= RETURN.start);
+        let number = if twice {
+            number::COUNT
+        } else {
+            insn.op as usize
+        };
+        Code {
+            next: insn.next,
+            target: target.or(insn.text).unwrap_or(0),
+            operands,
+            kinds,
+            count: insn.operands().len() as u8,
+            handler: (number * SHAPES) as u16 + kinds % SHAPES as u16,
+            op: insn.op,
+            store: insn.store,
+            when: insn.branch.is_some_and(|b| b.when),
+        }
+    }
+}
+
+/// Values by address from `base`, each made once and read without locks.
+pub(crate) struct Lazy<T> {
+    base: u32,
+    items: Vec<OnceLock<T>>,
+}
+
+/// The instructions that are known of a program without a cache.
+pub(crate) static NONE: Lazy<Code> = Lazy {
+    base: 0,
+    items: Vec::new(),
+};
+
+impl<T> Lazy<T> {
+    fn new(range: Range<u32>) -> Self {
+        Lazy {
+            base: range.start,
+            items: range.map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    #[inline(always)]
+    fn place(&self, address: u32) -> Option<&OnceLock<T>> {
+        self.items.get(address.wrapping_sub(self.base) as usize)
+    }
+
+    #[inline(always)]
+    pub fn get(&self, address: u32) -> Option<&T> {
+        self.place(address)?.get()
+    }
+
+    /// The value of an address, made if it is not there. None if the address cannot have one.
+    pub fn or_make(&self, address: u32, make: impl FnOnce() -> T) -> Option<&T> {
+        Some(self.place(address)?.get_or_init(make))
+    }
+
+    /// Whether the address is one that can have a value.
+    pub fn covers(&self, address: u32) -> bool {
+        self.place(address).is_some()
+    }
+}
+
+/// What is decoded once. All addresses are those of static and high memory.
+pub(crate) struct Cache {
+    pub code: Lazy<Code>,
+    /// Texts, valid while `tables` are as in the story.
+    pub texts: Lazy<Box<str>>,
+    /// The parts of dynamic memory that give text its meaning.
+    pub tables: Vec<Range<usize>>,
+    /// The words of the dictionary of the header by their encoded text, if it is not in dynamic
+    /// memory.
+    pub words: Option<HashMap<u64, u16>>,
+}
+
+/// A story in the form in which machines run it.
+pub struct Program {
+    story: Story,
+    pub(crate) cache: Option<Cache>,
+    /// The hash of the story, which tells whether a snapshot is of the same one.
+    pub(crate) hash: u128,
+    /// Dynamic memory before the start.
+    pub(crate) pages: Pages,
+    /// Whether the checksum of the header is right.
+    pub(crate) genuine: bool,
+}
+
+impl Program {
+    pub fn new(story: Story) -> Arc<Program> {
+        let layout = *story.layout();
+        let range = layout.static_base.min(layout.length)..layout.length;
+        let text = story.texts();
+        let changing = |(at, size): (u32, u32)| {
+            let end = (at + size).min(range.start);
+            (at < end).then_some(at as usize..end as usize)
+        };
+        let cache = Cache {
+            code: Lazy::new(range.clone()),
+            texts: Lazy::new(range.clone()),
+            tables: merge(text.tables().filter_map(changing).collect()),
+            words: Some(layout.dictionary)
+                .filter(|at| range.contains(at))
+                .and_then(|at| Entries::new(story.memory(), &layout, at).ok()?.index()),
+        };
+        Program::with(story, Some(cache))
+    }
+
+    /// A program that decodes every instruction and text each time it runs.
+    pub fn uncached(story: Story) -> Arc<Program> {
+        Program::with(story, None)
+    }
+
+    fn with(story: Story, cache: Option<Cache>) -> Arc<Program> {
+        let checksum = story.checksum();
+        let layout = story.layout();
+        let length = layout.length as usize;
+        let window = &story.bytes()[..length.min(WINDOW)];
+        Arc::new(Program {
+            pages: pages(window, length.min(layout.static_base as usize)),
+            genuine: checksum.header == checksum.computed,
+            hash: xxh3_128(story.bytes()),
+            cache,
+            story,
+        })
+    }
+
+    pub fn story(&self) -> &Story {
+        &self.story
+    }
+
+    /// The ZSCII code of a character, for `Input::Key`.
+    pub fn zscii(&self, c: char) -> Option<u8> {
+        self.story.texts().zscii(c)
+    }
+}
+
+/// The same bytes in as few ranges as possible.
+fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// The entries of a dictionary (S 13).
+pub(crate) struct Entries<'a> {
+    memory: Memory<'a>,
+    first: u32,
+    size: u32,
+    count: u32,
+    encoded: u32,
+}
+
+impl<'a> Entries<'a> {
+    pub fn new(memory: Memory<'a>, layout: &Layout, dictionary: u32) -> Result<Self, Error> {
+        let at = dictionary + 1 + u32::from(memory.byte(dictionary)?);
+        Ok(Entries {
+            memory,
+            first: at + 3,
+            size: memory.byte(at)?.into(),
+            count: u32::from((memory.word(at + 1)? as i16).unsigned_abs()),
+            encoded: if layout.version == 3 { 4 } else { 6 },
+        })
+    }
+
+    /// The addresses and the encoded texts.
+    fn iter(&self) -> impl Iterator<Item = Result<(u64, u16), Error>> {
+        (0..self.count).map(|n| {
+            let address = self.first + n * self.size;
+            let text = (0..self.encoded).try_fold(0, |text, n| {
+                Ok(text << 8 | u64::from(self.memory.byte(address + n)?))
+            })?;
+            Ok((text, address as u16))
+        })
+    }
+
+    /// The first address of each text, if the whole dictionary can be read.
+    fn index(&self) -> Option<HashMap<u64, u16>> {
+        let mut index = HashMap::new();
+        for entry in self.iter() {
+            let (text, address) = entry.ok()?;
+            index.entry(text).or_insert(address);
+        }
+        Some(index)
+    }
+
+    /// The address of the first entry, the size of each and their number.
+    pub fn parts(&self) -> (u32, u32, u32) {
+        (self.first, self.size, self.count)
+    }
+
+    /// The first entry with an encoded text, or 0.
+    pub fn find(&self, text: u64) -> Result<u16, Error> {
+        let found = self
+            .iter()
+            .find(|e| !matches!(e, Ok((other, _)) if *other != text));
+        Ok(found.transpose()?.map_or(0, |(_, address)| address))
+    }
+}

@@ -1,5 +1,5 @@
 //! The object table (S 12).
-use crate::{Story, layout::Error};
+use crate::{FaultKind, Machine, Observer, Story, layout::Error, machine::Step};
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -90,5 +90,259 @@ impl Story {
             properties.push(Property { id, address, data });
             at = address + u32::from(size);
         }
+    }
+}
+
+/// The places of relatives in an object entry.
+#[derive(Clone, Copy)]
+pub(crate) enum Relative {
+    Parent,
+    Sibling,
+    Child,
+}
+
+/// Objects as instructions use them. The relatives of object 0 are 0, and it has no attributes and
+/// no properties. Attributes out of range are never set.
+impl Machine {
+    /// The address of an object entry.
+    #[inline(always)]
+    fn entry(&self, object: u16) -> u32 {
+        let (defaults, size) = match self.layout.version {
+            3 => (62, 9),
+            _ => (126, 14),
+        };
+        self.layout.objects + defaults + (u32::from(object) - 1) * size
+    }
+
+    /// The address of a relative of an object.
+    #[inline(always)]
+    fn relative_place(&mut self, object: u16, which: Relative) -> Step<u16> {
+        self.address(match self.layout.version {
+            3 => self.entry(object) + 4 + which as u32,
+            _ => self.entry(object) + 6 + 2 * which as u32,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn relative<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        which: Relative,
+    ) -> Step<u16> {
+        if object == 0 {
+            return Ok(0);
+        }
+        let at = self.relative_place(object, which)?;
+        match self.layout.version {
+            3 => Ok(self.byte(o, at)?.into()),
+            _ => self.word(o, at),
+        }
+    }
+
+    pub(crate) fn relate<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        which: Relative,
+        other: u16,
+    ) -> Step<()> {
+        let at = self.relative_place(object, which)?;
+        match self.layout.version {
+            3 => self.set_byte(o, at, other as u8),
+            _ => self.set_word(o, at, other),
+        }
+    }
+
+    /// Take an object from its parent.
+    pub(crate) fn remove<O: Observer>(&mut self, o: &mut O, object: u16) -> Step<()> {
+        let parent = self.relative(o, object, Relative::Parent)?;
+        if parent == 0 {
+            return Ok(());
+        }
+        let next = self.relative(o, object, Relative::Sibling)?;
+        let mut other = self.relative(o, parent, Relative::Child)?;
+        if other == object {
+            self.relate(o, parent, Relative::Child, next)?;
+        } else {
+            // There are fewer objects than numbers, so a longer list is a loop.
+            for _ in 0..=u16::MAX {
+                let after = self.relative(o, other, Relative::Sibling)?;
+                if after == object {
+                    self.relate(o, other, Relative::Sibling, next)?;
+                }
+                other = after;
+                if other == object || other == 0 {
+                    break;
+                }
+            }
+            if other != object && other != 0 {
+                return Err(self.fault(FaultKind::Tree));
+            }
+        }
+        self.relate(o, object, Relative::Parent, 0)?;
+        self.relate(o, object, Relative::Sibling, 0)
+    }
+
+    /// Whether there is such an object and such an attribute.
+    #[inline(always)]
+    fn has_attributes(&self, object: u16, attribute: u16) -> bool {
+        object != 0 && attribute < if self.layout.version == 3 { 32 } else { 48 }
+    }
+
+    /// The address and the bit of an attribute.
+    #[inline(always)]
+    fn attribute_place(&mut self, object: u16, attribute: u16) -> Step<(u16, u8)> {
+        let at = self.address(self.entry(object) + u32::from(attribute / 8))?;
+        Ok((at, 0x80 >> (attribute % 8)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn attribute<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        number: u16,
+    ) -> Step<bool> {
+        if !self.has_attributes(object, number) {
+            return Ok(false);
+        }
+        let (at, bit) = self.attribute_place(object, number)?;
+        Ok(self.byte(o, at)? & bit != 0)
+    }
+
+    pub(crate) fn set_attribute<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        number: u16,
+        on: bool,
+    ) -> Step<()> {
+        if !self.has_attributes(object, number) {
+            return Ok(());
+        }
+        let (at, bit) = self.attribute_place(object, number)?;
+        let old = self.byte(o, at)?;
+        self.set_byte(o, at, if on { old | bit } else { old & !bit })
+    }
+
+    /// The address of the property table of an object.
+    #[inline(always)]
+    pub(crate) fn properties_of<O: Observer>(&mut self, o: &mut O, object: u16) -> Step<u16> {
+        let place = if self.layout.version == 3 { 7 } else { 12 };
+        let at = self.address(self.entry(object) + place)?;
+        self.word(o, at)
+    }
+
+    /// The number of the property at an address, the address of its data and their size.
+    #[inline(always)]
+    fn property_at<O: Observer>(&mut self, o: &mut O, at: u16) -> Step<(u16, u16, u16)> {
+        let first = u16::from(self.byte(o, at)?);
+        let data = at.wrapping_add(1);
+        Ok(match self.layout.version {
+            3 => (first & 31, data, (first >> 5) + 1),
+            _ if first & 0x80 == 0 => (first & 63, data, (first >> 6) + 1),
+            _ => {
+                let size = long_size(self.byte(o, data)?);
+                (first & 63, at.wrapping_add(2), size)
+            }
+        })
+    }
+
+    /// The address and the size of the data of a property, or the number that is in its place.
+    #[inline(always)]
+    fn search<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        number: u16,
+    ) -> Step<Result<(u16, u16), u16>> {
+        let table = self.properties_of(o, object)?;
+        let name = u32::from(self.byte(o, table)?);
+        let mut at = self.address(u32::from(table) + 1 + 2 * name)?;
+        loop {
+            let (found, data, size) = self.property_at(o, at)?;
+            // Numbers descend and 0 ends the list.
+            if found <= number {
+                return Ok(match found == number && found != 0 {
+                    true => Ok((data, size)),
+                    false => Err(found),
+                });
+            }
+            at = self.address(u32::from(data) + u32::from(size))?;
+        }
+    }
+
+    /// The address and the size of the data of a property.
+    #[inline(always)]
+    pub(crate) fn property<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        number: u16,
+    ) -> Step<Option<(u16, u16)>> {
+        match object {
+            0 => Ok(None),
+            _ => Ok(self.search(o, object, number)?.ok()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn property_value<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        number: u16,
+    ) -> Step<u16> {
+        match self.property(o, object, number)? {
+            Some((at, 1)) => Ok(self.byte(o, at)?.into()),
+            Some((at, _)) => self.word(o, at),
+            None if object == 0 => Ok(0),
+            None => {
+                let end = self.layout.objects + 2 * u32::from(number);
+                let at = self.address(end.wrapping_sub(2))?;
+                self.word(o, at)
+            }
+        }
+    }
+
+    pub(crate) fn next_property<O: Observer>(
+        &mut self,
+        o: &mut O,
+        object: u16,
+        number: u16,
+    ) -> Step<u16> {
+        match (object, number) {
+            (0, _) => Ok(0),
+            // No number is as large, so the first is in its place.
+            (_, 0) => Ok(self.search(o, object, u16::MAX)?.err().unwrap_or(0)),
+            _ => {
+                let found = self.search(o, object, number)?;
+                let (at, size) = self.check(found.ok(), FaultKind::Property)?;
+                let next = self.address(u32::from(at) + u32::from(size))?;
+                Ok(self.property_at(o, next)?.0)
+            }
+        }
+    }
+
+    /// The size of the property with its data at an address, and 0 for address 0.
+    pub(crate) fn property_size<O: Observer>(&mut self, o: &mut O, data: u16) -> Step<u16> {
+        if data == 0 {
+            return Ok(0);
+        }
+        let before = self.byte(o, data - 1)?;
+        Ok(match self.layout.version {
+            3 => u16::from(before >> 5) + 1,
+            _ if before & 0x80 == 0 => u16::from(before >> 6) + 1,
+            _ => long_size(before),
+        })
+    }
+}
+
+/// The size in the second byte before a property (S 12.4.2.1).
+fn long_size(byte: u8) -> u16 {
+    match byte & 63 {
+        0 => 64,
+        size => size.into(),
     }
 }

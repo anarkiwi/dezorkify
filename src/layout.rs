@@ -9,7 +9,7 @@ pub struct Error {
     pub kind: ErrorKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ThisError)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ThisError)]
 pub enum ErrorKind {
     #[error("the story ends here")]
     End,
@@ -44,24 +44,37 @@ impl ErrorKind {
     }
 }
 
-/// Bytes that every read checks.
+/// Bytes that every read checks. The first of them can have a copy that is read in their place.
 #[derive(Clone, Copy)]
-pub(crate) struct Memory<'a>(&'a [u8]);
+pub(crate) struct Memory<'a> {
+    copy: &'a [u8],
+    bytes: &'a [u8],
+}
 
 impl<'a> Memory<'a> {
     pub fn new(bytes: &'a [u8], layout: &Layout) -> Self {
-        Memory(bytes).until(layout.length)
+        Memory { copy: &[], bytes }.until(layout.length)
+    }
+
+    /// The same bytes with a copy of the first.
+    pub fn with(self, copy: &'a [u8]) -> Self {
+        Memory { copy, ..self }
     }
 
     /// The same addresses with an earlier end.
     pub fn until(self, end: u32) -> Self {
-        Memory(self.0.get(..end as usize).unwrap_or(self.0))
+        let until = |part: &'a [u8]| part.get(..end as usize).unwrap_or(part);
+        Memory {
+            copy: until(self.copy),
+            bytes: until(self.bytes),
+        }
     }
 
     #[inline]
     pub fn byte(self, at: u32) -> Result<u8, Error> {
-        let byte = self.0.get(at as usize).copied();
-        byte.ok_or(ErrorKind::End.at(at))
+        let byte = self.copy.get(at as usize);
+        let byte = byte.or_else(|| self.bytes.get(at as usize));
+        byte.copied().ok_or(ErrorKind::End.at(at))
     }
 
     #[inline]
@@ -69,12 +82,14 @@ impl<'a> Memory<'a> {
         Ok(u16::from_be_bytes([self.byte(at)?, self.byte(at + 1)?]))
     }
 
+    /// Consecutive bytes, all of them either copied or not.
     pub fn slice(self, at: u32, size: u32) -> Result<&'a [u8], Error> {
-        let bytes = self
-            .0
-            .get(at as usize..)
-            .and_then(|b| b.get(..size as usize));
-        bytes.ok_or(ErrorKind::End.at(at.max(self.0.len() as u32)))
+        let part = match (at as usize) < self.copy.len() {
+            true => self.copy,
+            false => self.bytes,
+        };
+        let bytes = part.get(at as usize..).and_then(|b| b.get(..size as usize));
+        bytes.ok_or(ErrorKind::End.at(at.max(part.len() as u32)))
     }
 }
 
@@ -106,7 +121,7 @@ pub(crate) const HEADER: u32 = 64;
 
 impl Layout {
     pub(crate) fn new(bytes: &[u8]) -> Result<Layout, Error> {
-        let file = Memory(bytes);
+        let file = Memory { copy: &[], bytes };
         let version = file.byte(0)?;
         // The units of packed addresses (S 1.2.3) and of the length (S 11.1.6).
         let (scale, unit) = match version {

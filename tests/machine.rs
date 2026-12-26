@@ -2,8 +2,8 @@
 #[path = "common/play.rs"]
 mod play;
 use dezorkify::{
-    Config, Coverage, FaultKind, Input, Job, Machine, Observer, Program, Snapshot, Stop, Story,
-    run_batch,
+    Config, Coverage, FaultKind, Input, InputError, Job, Machine, Observer, Program, Snapshot,
+    Stop, Story, run_batch,
 };
 use play::{BUDGET, compile, program, seeded, turn, turn_with};
 use proptest::prelude::*;
@@ -156,7 +156,7 @@ fn snapshots_restore_and_share_pages() {
         let pages = first.memory().len().div_ceil(256);
         let shared = first.shared_pages(&second);
         assert!(shared < pages && shared + 8 >= pages, "{shared} of {pages}");
-        m.restore(&first);
+        m.restore(&first).unwrap();
         assert!(m.snapshot() == first);
         assert_eq!(m.snapshot().shared_pages(&first), pages);
         assert_eq!(answer(&mut m, "r"), one);
@@ -164,10 +164,48 @@ fn snapshots_restore_and_share_pages() {
         let again = m.snapshot();
         assert!(again == second && again.hash() == second.hash());
         let mut other = Machine::new(p.clone(), seeded(77));
-        other.restore(&second);
+        other.restore(&second).unwrap();
         assert_eq!(answer(&mut other, "c"), "2");
-        m.restore(&second);
+        m.restore(&second).unwrap();
         assert_eq!(answer(&mut m, "c"), "2");
+    }
+}
+
+#[test]
+fn snapshots_of_another_story_are_refused() {
+    let other = start(&STORIES[1], 5).snapshot();
+    let mut m = start(&STORIES[0], 5);
+    let before = m.snapshot();
+    assert_eq!(m.restore(&other), Err(InputError::Story));
+    assert!(m.snapshot() == before);
+    let job = Job {
+        from: &other,
+        input: None,
+        seed: None,
+    };
+    let run = run_batch::<()>(&STORIES[0], &Config::default(), &[job], BUDGET);
+    assert!(matches!(run[..], [Err(InputError::Story)]));
+    let slow = Program::uncached(Story::new(compile("play", 3)).unwrap());
+    assert!(m.restore(&start(&slow, 5).snapshot()).is_ok());
+}
+
+#[test]
+fn a_seed_can_replace_the_first() {
+    for p in STORIES.iter() {
+        let mut m = start(p, 1);
+        answer(&mut m, "r");
+        let from = m.snapshot();
+        m.reseed(9);
+        assert_eq!(answer(&mut m, "r"), "117");
+        assert_eq!(answer(&mut m, "r"), "174");
+        let job = Job {
+            from: &from,
+            input: Some(Input::Line("r".into())),
+            seed: Some(9),
+        };
+        let run = run_batch::<()>(p, &Config::default(), &[job], BUDGET);
+        let text = &run[0].as_ref().unwrap().output.text;
+        assert!(text.contains("\n117\n"), "{text}");
     }
 }
 
@@ -184,7 +222,7 @@ fn snapshots_in_any_order() {
         let mut saved: Vec<(Vec<&str>, Snapshot)> = vec![(vec![], m.snapshot())];
         for (line, from) in moves {
             let (path, from) = saved[from.index(saved.len())].clone();
-            m.restore(&from);
+            m.restore(&from).unwrap();
             turn(&mut m, lines[line]);
             saved.push(([path, vec![lines[line]]].concat(), m.snapshot()));
         }
@@ -206,8 +244,9 @@ fn snapshots_in_any_order() {
 struct Log {
     steps: Vec<u32>,
     writes: Vec<(u32, u32, u8, u16, u16)>,
-    calls: usize,
-    leaves: usize,
+    reads: Vec<(u32, u8, u16)>,
+    calls: Vec<Vec<u16>>,
+    leaves: Vec<Option<u16>>,
     randoms: Vec<(i16, u16)>,
 }
 
@@ -223,11 +262,14 @@ impl Observer for Log {
     fn write(&mut self, pc: u32, address: u32, size: u8, old: u16, new: u16) {
         self.writes.push((pc, address, size, old, new));
     }
-    fn call(&mut self, _: u32, _: u32) {
-        self.calls += 1;
+    fn read(&mut self, _: u32, address: u32, size: u8, value: u16) {
+        self.reads.push((address, size, value));
     }
-    fn leave(&mut self, _: u32, _: u32) {
-        self.leaves += 1;
+    fn call(&mut self, _: u32, _: u32, arguments: &[u16]) {
+        self.calls.push(arguments.to_vec());
+    }
+    fn leave(&mut self, _: u32, _: u32, value: Option<u16>) {
+        self.leaves.push(value);
     }
     fn random(&mut self, _: u32, range: i16, value: u16) {
         self.randoms.push((range, value));
@@ -263,10 +305,25 @@ fn observers_see_everything_and_change_nothing() {
                     _ => before[at] = new as u8,
                 }
             }
+            let dynamic = p.story().layout().static_base as usize;
+            assert!(
+                before[..dynamic] == seen.memory()[..dynamic],
+                "a write is missing"
+            );
             match line {
-                "f" => assert!(log.calls > 100 && log.calls.abs_diff(log.leaves) <= 1),
+                "f" => {
+                    let down: Vec<_> = (0..=100).rev().map(|n| vec![n]).collect();
+                    let up: Vec<_> = (1..=101).map(Some).collect();
+                    assert!(log.calls.windows(101).any(|c| c == down));
+                    assert!(log.leaves.windows(101).any(|l| l == up));
+                }
                 "r" => assert_eq!(log.randoms, [(1000, 117)]),
-                "c" => assert!(log.writes.iter().any(|w| (w.3, w.4) == (0, 1))),
+                "c" => {
+                    let count = log.writes.iter().find(|w| (w.2, w.3, w.4) == (2, 0, 1));
+                    let address = count.unwrap().1;
+                    assert!(log.reads.contains(&(address, 2, 0)));
+                    assert!(log.reads.contains(&(address, 2, 1)));
+                }
                 _ => {}
             }
         }
@@ -361,6 +418,7 @@ fn batches_are_the_same_on_any_number_of_threads() {
                 } else {
                     Input::Line(lines[i % lines.len()].into())
                 }),
+                seed: None,
             })
             .collect();
         let run = |threads| {
@@ -382,7 +440,7 @@ fn batches_are_the_same_on_any_number_of_threads() {
             assert!(a.snapshot == b.snapshot);
             assert!(a.observer.executed().eq(b.observer.executed()));
             let mut m = Machine::new(p.clone(), Config::default());
-            m.restore(jobs[i].from);
+            m.restore(jobs[i].from).unwrap();
             assert_eq!(
                 turn(&mut m, lines[i % lines.len()]),
                 (a.stop, a.output.text.clone())
@@ -430,7 +488,7 @@ proptest! {
                 }
             }
             let s = m.snapshot();
-            m.restore(&s);
+            m.restore(&s).unwrap();
         }
     }
 }

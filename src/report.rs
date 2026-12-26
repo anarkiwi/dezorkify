@@ -55,10 +55,20 @@ pub struct Unread {
     pub error: Error,
 }
 
+impl Story {
+    /// The checksum in the header and that of the bytes after the header.
+    pub(crate) fn checksum(&self) -> Checksum {
+        let body = &self.bytes()[HEADER as usize..self.layout().length as usize];
+        Checksum {
+            header: u16::from_be_bytes([self.bytes()[0x1c], self.bytes()[0x1d]]),
+            computed: body.iter().map(|&b| u32::from(b)).sum::<u32>() as u16,
+        }
+    }
+}
+
 impl Info {
     pub fn new(story: &Story) -> Result<Info, Error> {
         let (layout, memory) = (story.layout(), story.memory());
-        let body = memory.slice(HEADER, layout.length - HEADER)?;
         let mut errors = Vec::new();
         Ok(Info {
             schema: SCHEMA,
@@ -70,10 +80,7 @@ impl Info {
                 .map(|&b| char::from(b))
                 .collect(),
             length: layout.length,
-            checksum: Checksum {
-                header: memory.word(0x1c)?,
-                computed: body.iter().map(|&b| u32::from(b)).sum::<u32>() as u16,
-            },
+            checksum: story.checksum(),
             initial_pc: layout.initial_pc,
             map: Map {
                 high: layout.high,

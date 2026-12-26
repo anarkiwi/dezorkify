@@ -68,6 +68,13 @@ macro_rules! opcodes {
             }
         }
 
+        /// The operations as numbers, for constant parameters.
+        #[allow(non_upper_case_globals)]
+        pub(crate) mod number {
+            $(pub const $op: u8 = super::Op::$op as u8;)*
+            pub const COUNT: usize = [$($op),*].len();
+        }
+
         static FORMS: [[Option<Form>; SLOTS]; 6] = {
             let mut forms = [[None; SLOTS]; 6];
             $($(
