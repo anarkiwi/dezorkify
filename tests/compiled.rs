@@ -19,7 +19,7 @@ fn story(bytes: &[u8]) -> Option<Story> {
     Story::new(bytes.to_vec()).ok()
 }
 
-/// Two machines that must agree.
+/// Two machines that must agree. They show text if the seed is even.
 struct Pair {
     program: Arc<Program>,
     /// Whether to wait for machine code before each run, and not to run while it is made.
@@ -32,7 +32,11 @@ impl Pair {
     fn new(bytes: &[u8], after: u16, seed: u32) -> Option<Pair> {
         let fast = Program::compiled(story(bytes)?, after);
         let slow = Program::interpreted(story(bytes)?);
-        let machine = |p| Machine::new(p, seeded(seed));
+        let config = Config {
+            text: seed.is_multiple_of(2),
+            ..seeded(seed)
+        };
+        let machine = |p| Machine::new(p, config.clone());
         Some(Pair {
             fast: machine(fast.clone()),
             program: fast,
@@ -275,6 +279,70 @@ fn in_steps(bytes: &[u8], steps: u64) -> (Stop, usize) {
     (stop, pair.program.machine_code())
 }
 
+/// A routine that calls another one in all ways, in a loop. The other one does all that can end a call
+/// or stop within it.
+#[test]
+fn calls_of_short_routines() {
+    let place = ROUTINE + 0x40;
+    let [high, low] = ((place / 4) as u16).to_be_bytes();
+    let calls = [
+        // A routine with three locals: call l1 5 -> sp; call l2 l1 -> l3; call -> g02; call sp 1
+        &[3, 0xe0, 0x27, high, low, 1, 5, 0][..],
+        &[0xe0, 0x2b, high, low, 2, 1, 3, 0x88, high, low, 18],
+        &[0xf9, 0x27, high, low, 0, 1],
+        // inc l1; add l3 l1 -> l2; jump to the first call
+        &[0x95, 1, 0x74, 3, 1, 2, 0x8c, 0xff, 0xe1],
+    ];
+    let called: [&[u8]; 12] = [
+        // jz l1 ?rtrue; ret l2
+        &[2, 0xa0, 1, 0xc1, 0xab, 2],
+        // inc_chk l1 3 ?rfalse; ret l1
+        &[1, 0x05, 1, 3, 0xc0, 0xab, 1],
+        // push l1; ret_popped
+        &[2, 0xe8, 0xbf, 1, 0xb8],
+        // check_arg_count 2 ?~rfalse; ret l2
+        &[3, 0xff, 0x7f, 2, 0x40, 0xab, 2],
+        // dec_chk l2 0 ?rtrue; inc l1; jump to the start
+        &[2, 0x04, 2, 0, 0xc1, 0x95, 1, 0x8c, 0xff, 0xf9],
+        // sub l1 20 -> l1; mod 100 l1 -> sp; ret_popped
+        &[1, 0x55, 1, 20, 1, 0x38, 100, 1, 0, 0xb8],
+        // jz l1 ?rtrue; dec l1; call itself l1; ret l1
+        &[1, 0xa0, 1, 0xc1, 0x96, 1, 0xda, 0x2f, high, low, 1, 0xab, 1],
+        // jg l1 9 ?~rtrue; pull g01; rtrue
+        &[1, 0x43, 1, 9, 0x41, 0xe9, 0x7f, 17, 0xb0],
+        // push l1; push 3; rtrue
+        &[1, 0xe8, 0xbf, 1, 0xe8, 0x7f, 3, 0xb0],
+        // store g02 l1; storew 0x40 l2 l1; inc g02; ret g02
+        &[2, 0x2d, 18, 1, 0xe1, 0x6b, 0x40, 2, 1, 0x95, 18, 0xab, 18],
+        // print "" and a new line, and return; print_char l1; new_line; print_num l1; ret l1
+        &[
+            1, 0xa0, 1, 0x45, 0xb3, 0x94, 0xa5, 0xe5, 0xbf, 1, 0xbb, 0xe6, 0xbf, 1, 0xab, 1,
+        ],
+        // print_obj l1; get_parent l1 -> sp; test_attr l1 3 ?rtrue; ret_popped
+        &[1, 0xaa, 1, 0xa3, 1, 0, 0x4a, 1, 3, 0xc1, 0xb8],
+    ];
+    let [first, second] = PACKED;
+    for (number, routine) in called.iter().enumerate() {
+        let mut code = calls.concat();
+        code.resize(place - ROUTINE, 0);
+        code.extend(*routine);
+        // call_1n
+        let bytes = small(0, &[0x8f, first, second], &code);
+        for seed in [1, 2] {
+            let mut pair = Pair::new(&bytes, 1, seed).unwrap();
+            for budget in (1..100).chain([3000]).cycle().take(300) {
+                let stop = pair.run(budget);
+                pair.same();
+                if stop != Stop::Budget {
+                    assert!(matches!(stop, Stop::Fault(_)), "routine {number}: {stop:?}");
+                    break;
+                }
+            }
+            assert!(pair.program.machine_code() > 0);
+        }
+    }
+}
+
 /// Whatever the ways between instructions are, the code for twice as many is about twice as long.
 #[test]
 fn code_is_as_long_as_the_story() {
@@ -422,8 +490,9 @@ fn published_stories() {
     ];
     for id in ids {
         let bytes = std::fs::read(cached(id)).unwrap();
-        for (after, settled) in [(1, true), (100, true), (1, false), (100, false)] {
-            let mut pair = Pair::new(&bytes, after, 1).unwrap();
+        let kinds = [(1, true, 1), (100, true, 2), (1, false, 2), (100, false, 1)];
+        for (after, settled, seed) in kinds {
+            let mut pair = Pair::new(&bytes, after, seed).unwrap();
             pair.settled = settled;
             let mut rng = StdRng::seed_from_u64(after.into());
             let mut line = words.iter().cycle();

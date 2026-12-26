@@ -16,17 +16,19 @@
 use super::{Call, Core, FULL, Find, Finder, Reply};
 use crate::{
     Layout, Op, Story,
-    program::{Code, Known, Lazy, RETURN, WINDOW, kind},
+    program::{Code, Header, Known, Lazy, RETURN, WINDOW, kind},
     snapshot::PAGE,
 };
 use cranelift::{
-    codegen::ir::{BlockArg, SigRef},
-    frontend::Switch,
+    codegen::ir::{BlockArg, JumpTableData, SigRef},
     prelude::*,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
+    iter::successors,
     mem::{offset_of, take},
+    sync::atomic::Ordering::Relaxed,
 };
 
 /// The most instructions of a region.
@@ -88,6 +90,8 @@ struct State {
     globals: Vec<(u16, Value)>,
     /// Pages that are marked as changed.
     marked: Vec<u8>,
+    /// The most that a value is, where that is known.
+    bounds: Vec<(Value, i64)>,
 }
 
 impl State {
@@ -101,8 +105,43 @@ impl State {
             locals: [None; 15],
             globals: Vec::new(),
             marked: Vec::new(),
+            bounds: Vec::new(),
         }
     }
+}
+
+/// An instruction and the frame that it runs in. Frame 0 is that of the region, and each other one that
+/// of a call that the region does itself.
+type At = (usize, u32);
+
+/// A frame of a region.
+struct Frame {
+    /// The caller, and what the call needs when it comes back.
+    parent: Option<usize>,
+    next: u32,
+    store: Option<u8>,
+    /// The first instruction and the number of locals.
+    entry: u32,
+    locals: u8,
+    arguments: u8,
+}
+
+/// What the instructions from one on can need, along any way to the next check.
+#[derive(Clone, Copy, Default)]
+struct Need {
+    steps: i64,
+    /// Words of the stack.
+    words: i64,
+    calls: i64,
+}
+
+struct Node {
+    code: Code,
+    need: Need,
+    /// Locals of the frame that can be read before they are written, a bit each.
+    live: u16,
+    /// Locals of the frame that some way here has in a register.
+    held: u16,
 }
 
 /// The parts of a story that do not change while it runs.
@@ -111,17 +150,28 @@ pub(crate) struct Region<'a> {
     known: &'a Lazy<Known>,
     layout: Layout,
     tables: Tables,
-    /// The number of locals.
-    locals: u8,
     /// The end of the story in the window, and that of dynamic memory.
     limit: i64,
     dynamic: i64,
-    insns: BTreeMap<u32, Code>,
-    /// The instructions that start with nothing in registers but the top and the steps.
-    joins: Vec<u32>,
+    frames: Vec<Frame>,
+    /// The frames of the calls that the region does itself.
+    inside: HashMap<At, usize>,
+    nodes: BTreeMap<At, Node>,
+    /// The instructions that have more than one way to them. Those of frame 0 have an entry.
+    joins: BTreeSet<At>,
+    /// The joins that end a loop, which check what the next round needs.
+    loops: HashSet<At>,
     /// Where calls come back to.
-    pub resumes: Vec<(u32, Resume)>,
-    pushes: bool,
+    resumes: Vec<(u32, Resume)>,
+}
+
+/// The search for the instructions of a region.
+struct Search {
+    queue: VecDeque<At>,
+    seen: HashSet<At>,
+    /// Calls by how often they run for each instruction that doing them in the region would add.
+    calls: BinaryHeap<(u32, Reverse<At>)>,
+    sizes: HashMap<u32, usize>,
 }
 
 impl<'a> Region<'a> {
@@ -141,111 +191,215 @@ impl<'a> Region<'a> {
             known,
             layout,
             tables,
-            locals,
             limit,
             dynamic: limit.min(layout.static_base.into()),
-            insns: BTreeMap::new(),
-            joins: Vec::new(),
+            frames: vec![Frame {
+                parent: None,
+                next: 0,
+                store: None,
+                entry: starts[0],
+                locals,
+                arguments: 0,
+            }],
+            inside: HashMap::new(),
+            nodes: BTreeMap::new(),
+            joins: starts.map(|pc| (0, pc)).into(),
+            loops: HashSet::new(),
             resumes: Vec::new(),
-            pushes: false,
         };
-        region.find(starts, wanted, made);
+        region.find(wanted, made);
+        region.measure();
+        region.trace_locals();
         region
     }
 
     /// The entries by number.
     pub fn entries(&self) -> impl Iterator<Item = (u32, Option<Resume>)> {
-        let joins = self.joins.iter().map(|&pc| (pc, None));
+        let joins = self.joins.range(..(1, 0)).map(|&(_, pc)| (pc, None));
         joins.chain(self.resumes.iter().map(|&(pc, resume)| (pc, Some(resume))))
     }
 
-    /// The instructions that the region has.
+    /// The instructions of the routine that the region has.
     pub fn addresses(&self) -> impl Iterator<Item = u32> {
-        self.insns.keys().copied()
+        self.nodes.range(..(1, 0)).map(|(&(_, pc), _)| pc)
     }
 
-    /// Follow the code, breadth first, to what is wanted. What is made already becomes a join.
-    fn find(&mut self, starts: [u32; 2], wanted: impl Fn(u32) -> bool, made: impl Fn(u32) -> bool) {
-        let mut joins = BTreeSet::from(starts);
-        let mut queue: VecDeque<_> = joins.iter().copied().filter(|&pc| wanted(pc)).collect();
-        let mut seen: HashSet<_> = queue.iter().copied().collect();
-        while let Some(pc) = queue.pop_front() {
-            let Some(code) = self.known.get(pc).map(|known| known.code) else {
+    /// Follow the code, breadth first, to what is wanted. What is made already becomes a join. Then
+    /// follow calls, until the region is twice as long.
+    fn find(&mut self, wanted: impl Fn(u32) -> bool, made: impl Fn(u32) -> bool) {
+        let mut search = Search {
+            queue: VecDeque::new(),
+            seen: HashSet::new(),
+            calls: BinaryHeap::new(),
+            sizes: HashMap::new(),
+        };
+        for at in self.joins.clone() {
+            if wanted(at.1) && search.seen.insert(at) {
+                search.queue.push_back(at);
+            }
+        }
+        self.follow(&mut search, &|_, pc| wanted(pc), LARGEST);
+        for pc in self.addresses().filter(|&pc| made(pc)).collect::<Vec<_>>() {
+            self.joins.insert((0, pc));
+        }
+        let most = 2 * self.nodes.len();
+        while let Some((_, Reverse(site))) = search.calls.pop() {
+            let code = self.nodes[&site].code;
+            let Some(header) = code.callee() else {
                 continue;
             };
-            let plain = self.plain(&code);
-            for to in self.follows(&code) {
-                if !plain {
-                    joins.insert(to);
+            let size = search.sizes[&header.entry];
+            if self.nodes.len() + size > most || self.runs(site.0, header.entry) {
+                continue;
+            }
+            let child = self.frames.len();
+            self.frames.push(Frame {
+                parent: Some(site.0),
+                next: code.next,
+                store: code.store,
+                entry: header.entry,
+                locals: header.locals,
+                arguments: code.count - 1,
+            });
+            self.inside.insert(site, child);
+            let known = |_, pc| self.known.get(pc).is_some();
+            let first = (child, header.entry);
+            search.seen.insert(first);
+            search.queue.push_back(first);
+            self.follow(&mut search, &known, most);
+        }
+        self.joins.retain(|at| self.nodes.contains_key(at));
+    }
+
+    /// Whether a routine runs in a frame or its callers.
+    fn runs(&self, frame: usize, entry: u32) -> bool {
+        let up = |&frame: &usize| self.frames[frame].parent;
+        successors(Some(frame), up).any(|frame| self.frames[frame].entry == entry)
+    }
+
+    /// Take in what is in the queue and all that is wanted after it, up to a number of instructions.
+    fn follow(&mut self, search: &mut Search, wanted: &dyn Fn(usize, u32) -> bool, most: usize) {
+        while let Some(at) = search.queue.pop_front() {
+            let (frame, pc) = at;
+            let Some(known) = self.known.get(pc) else {
+                continue;
+            };
+            let code = known.code;
+            let plain = self.plain(&code, self.frames[frame].locals);
+            if !plain && frame > 0 {
+                continue;
+            }
+            let mut ways = self.ways(at, &code);
+            if plain && code.calls() && frame == 0 {
+                ways.push((0, code.next));
+                if !self.resumes.iter().any(|(pc, _)| *pc == code.next) {
+                    self.resumes
+                        .push((code.next, self.resume(&code, self.frames[0].locals)));
                 }
-                if !seen.insert(to) {
-                    joins.insert(to);
-                } else if wanted(to) && seen.len() < LARGEST {
-                    queue.push_back(to);
+            }
+            for to in ways {
+                if !plain {
+                    self.joins.insert(to);
+                }
+                if !search.seen.insert(to) {
+                    self.joins.insert(to);
+                } else if wanted(to.0, to.1) && self.nodes.len() + search.queue.len() < most {
+                    search.queue.push_back(to);
                 }
             }
             if !plain {
                 continue;
             }
-            if code.calls() && !self.resumes.iter().any(|(pc, _)| *pc == code.next) {
-                self.resumes.push((code.next, self.resume(&code)));
+            if let Some(header) = code.callee() {
+                let size = (search.sizes.entry(header.entry)).or_insert_with(|| self.size(&header));
+                let count = u32::from(known.count.load(Relaxed));
+                if *size > 0 && count > 0 {
+                    let gain = (count << 8) / *size as u32;
+                    search.calls.push((gain, Reverse(at)));
+                }
             }
-            self.pushes |= code.store == Some(0) || code.op == Op::Push;
-            if made(pc) {
-                joins.insert(pc);
-            }
-            self.insns.insert(pc, code);
+            let node = Node {
+                code,
+                need: Need::default(),
+                live: 0,
+                held: 0,
+            };
+            self.nodes.insert(at, node);
         }
-        joins.retain(|pc| self.insns.contains_key(pc));
-        self.joins = joins.into_iter().collect();
     }
 
-    fn resume(&self, code: &Code) -> Resume {
+    /// The instructions that a call of a routine would add, as far as they have run. 0 if there are none.
+    fn size(&self, header: &Header) -> usize {
+        let mut queue = vec![header.entry];
+        let mut seen = HashSet::from([header.entry]);
+        let mut count = 0;
+        while let Some(pc) = queue.pop() {
+            let code = match self.known.get(pc) {
+                Some(known) if self.plain(&known.code, header.locals) => known.code,
+                _ => continue,
+            };
+            count += 1;
+            if count > LARGEST {
+                break;
+            }
+            let ways = self.ways((0, pc), &code);
+            let ways = ways
+                .into_iter()
+                .chain(code.callee().map(|_| (0, code.next)));
+            queue.extend(ways.map(|(_, pc)| pc).filter(|&pc| seen.insert(pc)));
+        }
+        count
+    }
+
+    fn resume(&self, code: &Code, locals: u8) -> Resume {
         let reply = u32::from(Reply::from(code.store).pack());
         Resume {
-            expected: u32::from(code.count - 1) | u32::from(self.locals + 1) << 8 | reply << 16,
+            expected: u32::from(code.count - 1) | u32::from(locals + 1) << 8 | reply << 16,
             store: code.store,
         }
     }
 
-    /// The ways on in the routine after an instruction and what it calls. An address with two ways to
-    /// it is there twice.
-    fn follows(&self, code: &Code) -> Vec<u32> {
+    /// The ways on from an instruction, apart from those through another region or the interpreter. An
+    /// address with two ways to it is there twice.
+    fn ways(&self, at: At, code: &Code) -> Vec<At> {
+        let (frame, _) = at;
+        let own = |pc| (frame, pc);
+        let Frame { parent, next, .. } = self.frames[frame];
+        let back = parent.map(|parent| (parent, next));
         match code.op {
-            Op::Jump => vec![jump(code)],
-            Op::Ret | Op::Rtrue | Op::Rfalse | Op::RetPopped => vec![],
+            Op::Jump => vec![own(jump(code))],
+            Op::Ret | Op::Rtrue | Op::Rfalse | Op::RetPopped => back.into_iter().collect(),
             _ if branches(code.op) => {
-                let mut to = vec![code.next];
-                to.extend(Some(code.target).filter(|&t| t < RETURN.start));
-                to
+                let taken = match code.target {
+                    to if to >= RETURN.start => back,
+                    to => Some(own(to)),
+                };
+                [own(code.next)].into_iter().chain(taken).collect()
             }
-            // After a return, and after a call of routine 0.
-            _ if code.calls() && code.callee().is_none() => vec![code.next; 2],
-            _ => vec![code.next],
+            _ if code.calls() => match (self.inside.get(&at), code.callee()) {
+                (Some(&child), _) => vec![(child, self.frames[child].entry)],
+                (_, Some(_)) => vec![],
+                // After a call of routine 0.
+                _ => vec![own(code.next)],
+            },
+            _ => vec![own(code.next)],
         }
     }
 
-    /// Where the code for an instruction goes on by itself.
-    fn successors(&self, code: &Code) -> Vec<u32> {
-        match code.callee() {
-            Some(_) => vec![],
-            None => self.follows(code),
-        }
-    }
-
-    /// Whether there is code for an instruction. Without, the interpreter always runs it.
+    /// Whether there is code for an instruction of the routine. Without, the interpreter always runs it.
     pub fn has(&self, pc: u32) -> bool {
-        self.insns.contains_key(&pc)
+        self.nodes.contains_key(&(0, pc))
     }
 
     /// Whether the code for an instruction can be made: all operands and places are legal.
-    fn plain(&self, code: &Code) -> bool {
+    fn plain(&self, code: &Code, locals: u8) -> bool {
         let operands = (0..usize::from(code.count)).all(|n| match code.kinds >> (2 * n) & 3 {
-            kind::LOCAL => code.operands[n] < self.locals.into(),
+            kind::LOCAL => code.operands[n] < locals.into(),
             kind::GLOBAL => i64::from(code.operands[n]) + 1 < self.limit,
             _ => true,
         });
-        let store = code.store.is_none_or(|v| self.writable(v));
+        let writable = |variable| self.writable(variable, locals);
+        let store = code.store.is_none_or(writable);
         let constant = code.kinds & 3 == kind::CONSTANT;
         let known = match code.op {
             Op::Je | Op::Jl | Op::Jg | Op::Jz | Op::Test | Op::Jin | Op::TestAttr => true,
@@ -259,19 +413,19 @@ impl<'a> Region<'a> {
             Op::SetAttr | Op::ClearAttr => true,
             Op::Jump => constant,
             Op::Inc | Op::Dec | Op::IncChk | Op::DecChk | Op::Store | Op::Load => {
-                constant && self.writable(code.operands[0] as u8)
+                constant && writable(code.operands[0] as u8)
             }
-            Op::Pull => constant && code.store.is_none() && self.writable(code.operands[0] as u8),
+            Op::Pull => constant && code.store.is_none() && writable(code.operands[0] as u8),
             Op::ScanTable => true,
             _ => code.calls() && (!constant || code.callee().is_some()),
         };
         operands && store && known
     }
 
-    fn writable(&self, variable: u8) -> bool {
+    fn writable(&self, variable: u8, locals: u8) -> bool {
         match variable {
             0 => true,
-            1..16 => variable <= self.locals,
+            1..16 => variable <= locals,
             _ => {
                 let at = i64::from(crate::program::global(&self.layout, variable));
                 (HEADER..self.dynamic - 1).contains(&at)
@@ -279,19 +433,109 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// The most instructions from one to the end of its tree.
-    fn longest(&self, pc: u32, known: &mut HashMap<u32, i64>) -> i64 {
-        if let Some(&length) = known.get(&pc) {
-            return length;
+    /// Find the loops, and what each instruction needs until the next check, which is at the start of
+    /// a round of a loop or at an entry.
+    fn measure(&mut self) {
+        let mut done = HashSet::new();
+        let mut open = HashSet::new();
+        let entries = self.entries().map(|(pc, _)| (0, pc)).collect::<Vec<_>>();
+        for entry in entries {
+            let mut stack = vec![(entry, false)];
+            while let Some((at, all)) = stack.pop() {
+                let Some(node) = self.nodes.get(&at) else {
+                    continue;
+                };
+                let ways = self.ways(at, &node.code);
+                if !all {
+                    if done.contains(&at) {
+                        continue;
+                    }
+                    if !open.insert(at) {
+                        self.loops.insert(at);
+                        continue;
+                    }
+                    stack.push((at, true));
+                    stack.extend(ways.into_iter().map(|to| (to, false)));
+                    continue;
+                }
+                open.remove(&at);
+                done.insert(at);
+                let mut need = Need::default();
+                for to in ways.iter().filter(|to| !self.loops.contains(to)) {
+                    let more = self.nodes.get(to).map_or(need, |node| node.need);
+                    need.steps = need.steps.max(more.steps);
+                    need.words = need.words.max(more.words);
+                    need.calls = need.calls.max(more.calls);
+                }
+                need.steps += 1;
+                need.words += i64::from(node.code.store == Some(0) || node.code.op == Op::Push);
+                if let Some(&child) = self.inside.get(&at) {
+                    need.words += i64::from(self.frames[child].locals);
+                    need.calls += 1;
+                }
+                if let Some(node) = self.nodes.get_mut(&at) {
+                    node.need = need;
+                }
+            }
         }
-        let Some(code) = self.insns.get(&pc) else {
-            return 0;
+    }
+
+    /// Find for all instructions which locals they and what comes after them read, and which are in
+    /// registers on some way to them.
+    fn trace_locals(&mut self) {
+        // Within a frame a call goes on to what comes after it.
+        let ways = |region: &Region, at: At, code: &Code| match region.inside.get(&at) {
+            Some(_) => vec![(at.0, code.next)],
+            None => {
+                let mut ways = region.ways(at, code);
+                ways.retain(|to| to.0 == at.0);
+                ways
+            }
         };
-        let next = self.successors(code).into_iter();
-        let next = next.filter(|to| !self.joins.contains(to));
-        let length = 1 + next.map(|to| self.longest(to, known)).max().unwrap_or(0);
-        known.insert(pc, length);
-        length
+        let order: Vec<At> = self.nodes.keys().copied().collect();
+        let mut again = true;
+        while again {
+            again = false;
+            for &at in order.iter().rev() {
+                let node = &self.nodes[&at];
+                let (reads, writes) = locals(&node.code);
+                let after = ways(self, at, &node.code).into_iter();
+                let after = after.filter_map(|to| self.nodes.get(&to));
+                let live = reads | after.fold(0, |all, to| all | to.live) & !writes;
+                again |= live != node.live;
+                if let Some(node) = self.nodes.get_mut(&at) {
+                    node.live = live;
+                }
+            }
+        }
+        for frame in 1..self.frames.len() {
+            let Frame { entry, locals, .. } = self.frames[frame];
+            if let Some(node) = self.nodes.get_mut(&(frame, entry)) {
+                node.held = ((1 << locals) - 1) as u16;
+            }
+        }
+        again = true;
+        while again {
+            again = false;
+            for &at in &order {
+                let node = &self.nodes[&at];
+                let (reads, writes) = locals(&node.code);
+                let held = node.held | reads | writes;
+                for to in ways(self, at, &node.code) {
+                    if let Some(node) = self.nodes.get_mut(&to) {
+                        again |= held & !node.held != 0;
+                        node.held |= held;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The locals that a join gets in registers: those that it needs and that some way to it has.
+    fn carried(&self, at: At) -> impl Iterator<Item = usize> + use<> {
+        let node = &self.nodes[&at];
+        let carried = node.live & node.held;
+        (0..15).filter(move |n| carried >> n & 1 != 0)
     }
 
     /// Fill a function. `claim` tells whether an address is only used with a number of locals.
@@ -309,17 +553,16 @@ impl<'a> Region<'a> {
         };
         let regions = b.import_signature(signature());
         let leave = b.create_block();
-        for _ in 0..3 {
+        for _ in 0..4 {
             b.append_block_param(leave, types::I64);
         }
         b.set_cold_block(leave);
-        let joins = self.joins.iter().map(|&pc| {
-            let block = b.create_block();
-            b.append_block_param(block, types::I64);
-            b.append_block_param(block, types::I64);
-            (pc, block)
+        let mut places = vec![None; self.frames.len()];
+        places[0] = Some(Place {
+            frame,
+            call,
+            caller: State::new(top, steps),
         });
-        let joins = joins.collect();
         let mut build = Build {
             region: self,
             b,
@@ -328,19 +571,42 @@ impl<'a> Region<'a> {
             core,
             frame,
             call,
+            locals: self.frames[0].locals,
+            here: 0,
+            places,
             leave,
-            joins,
+            joins: HashMap::new(),
+            open: Vec::new(),
             work: Vec::new(),
             exits: Vec::new(),
-            before: (0, State::new(top, steps)),
+            before: ((0, 0), State::new(top, steps)),
             exit: None,
-            lengths: HashMap::new(),
             claim,
         };
         build.all(entry, State::new(top, steps));
         build.b.seal_all_blocks();
         build.b.finalize(target);
     }
+}
+
+/// The locals that an instruction reads and those that it writes, a bit each.
+fn locals(code: &Code) -> (u16, u16) {
+    let bit = |variable: u16| match variable {
+        1..16 => 1 << (variable - 1),
+        _ => 0,
+    };
+    let operands = (0..usize::from(code.count))
+        .filter(|n| code.kinds >> (2 * n) & 3 == kind::LOCAL)
+        .fold(0, |all, n| all | bit(code.operands[n] + 1));
+    let named = bit(code.operands[0]);
+    let (reads, writes) = match code.op {
+        Op::Inc | Op::Dec | Op::IncChk | Op::DecChk => (named, named),
+        Op::Load => (named, 0),
+        Op::Store | Op::Pull => (0, named),
+        _ => (0, 0),
+    };
+    let stored = code.store.map_or(0, |variable| bit(variable.into()));
+    (operands | reads, writes | stored)
 }
 
 fn jump(code: &Code) -> u32 {
@@ -368,8 +634,19 @@ fn branches(op: Op) -> bool {
 }
 
 /// What a return needs, found before the instruction changes anything.
-struct Leaving {
-    entry: Value,
+#[derive(Clone, Copy)]
+enum Leaving {
+    /// The caller is in the region.
+    Inside,
+    Entry(Value),
+}
+
+/// Where the locals of a frame and its `Call` are, and the state that its caller goes on with.
+#[derive(Clone)]
+struct Place {
+    frame: Value,
+    call: Value,
+    caller: State,
 }
 
 struct Build<'a, 'b> {
@@ -379,38 +656,54 @@ struct Build<'a, 'b> {
     /// The calling convention of the interpreter.
     native: isa::CallConv,
     core: Value,
+    /// The frame that is being translated: the places of its locals and its call, the number of its
+    /// locals, and which it is.
     frame: Value,
     call: Value,
-    /// Takes the top, the steps and the address, and goes to the interpreter.
+    locals: u8,
+    here: usize,
+    /// Those of all frames whose call has been translated.
+    places: Vec<Option<Place>>,
+    /// Takes the top, the steps, the place of the call and the address, and goes to the interpreter.
     leave: Block,
-    joins: HashMap<u32, Block>,
-    work: Vec<(Block, u32, State)>,
-    exits: Vec<(Block, u32, State)>,
+    joins: HashMap<At, Block>,
+    /// The joins that some code goes to and that have none yet.
+    open: Vec<At>,
+    work: Vec<(Block, At, State)>,
+    exits: Vec<(Block, At, State)>,
     /// The instruction that is being translated.
-    before: (u32, State),
+    before: (At, State),
     /// Its exit.
     exit: Option<Block>,
-    lengths: HashMap<u32, i64>,
     claim: &'a dyn Fn(u32, u8) -> bool,
 }
 
 /// Places that are always there. They need not be aligned.
 const TRUSTED: MemFlagsData = MemFlagsData::new().with_notrap();
 
+/// The most that a value of the story can be.
+const MOST: i64 = 0xffff;
+
 impl Build<'_, '_> {
     fn all(&mut self, entry: Value, state: State) {
-        let mut entries = Switch::new();
-        let mut last = self.b.create_block();
-        let mut blocks = Vec::new();
-        for (n, (pc, resume)) in self.region.entries().enumerate() {
-            last = self.b.create_block();
-            entries.set_entry(n as u128, last);
-            blocks.push((last, pc, resume));
-        }
+        let entries: Vec<_> = self.region.entries().collect();
+        let blocks: Vec<_> = entries.iter().map(|_| self.b.create_block()).collect();
         let number = self.b.ins().ushr_imm_s(entry, 16);
-        entries.emit(&mut self.b, number, last);
-        for (block, pc, resume) in blocks {
+        let number = self.b.ins().ireduce(types::I32, number);
+        // Most come to the start of the routine, which is the first of them.
+        let others = self.b.create_block();
+        self.b.ins().brif(number, others, &[], blocks[0], &[]);
+        self.b.switch_to_block(others);
+        let calls: Vec<_> = blocks
+            .iter()
+            .map(|&block| self.b.func.dfg.block_call(block, &[]))
+            .collect();
+        let table = JumpTableData::new(calls[0], &calls);
+        let table = self.b.create_jump_table(table);
+        self.b.ins().br_table(number, table);
+        for (block, (pc, resume)) in blocks.into_iter().zip(entries) {
             self.b.switch_to_block(block);
+            self.turn(0);
             let mut state = state.clone();
             if let Some(Resume {
                 store: Some(variable),
@@ -420,70 +713,102 @@ impl Build<'_, '_> {
                 let value = self.cut(entry);
                 self.store(&mut state, variable, value);
             }
-            match self.joins.get(&pc) {
-                Some(&join) => self.join(join, &mut state),
-                None => self.tree(pc, state),
+            let at = (0, pc);
+            if !self.region.loops.contains(&at) {
+                self.check(at, &state);
             }
+            self.reach(at, state);
+            self.finish();
         }
-        for &pc in &self.region.joins {
-            let block = self.joins[&pc];
+        while let Some(at) = self.open.pop() {
+            let block = self.joins[&at];
             self.b.switch_to_block(block);
-            let &[top, steps] = self.b.block_params(block) else {
+            self.turn(at.0);
+            let mut values = self.b.block_params(block).to_vec().into_iter();
+            let (Some(top), Some(steps)) = (values.next(), values.next()) else {
                 unreachable!()
             };
-            self.tree(pc, State::new(top, steps));
+            let mut state = State::new(top, steps);
+            for (number, value) in self.region.carried(at).zip(values) {
+                state.locals[number] = Some(value);
+            }
+            if self.region.loops.contains(&at) {
+                self.check(at, &state);
+            }
+            self.straight(at.1, state);
+            self.finish();
         }
-        for (block, pc, mut state) in take(&mut self.exits) {
+        for (block, (frame, pc), mut state) in take(&mut self.exits) {
             self.b.switch_to_block(block);
+            self.turn(frame);
             self.flush(&mut state);
             let steps = self.steps(&state);
             let pc = self.b.ins().iconst(types::I64, i64::from(pc));
-            let arguments = [state.top, steps, pc].map(BlockArg::Value);
+            let arguments = [state.top, steps, self.call, pc].map(BlockArg::Value);
             self.b.ins().jump(self.leave, &arguments);
         }
         self.b.switch_to_block(self.leave);
-        let &[top, steps, pc] = self.b.block_params(self.leave) else {
-            unreachable!()
-        };
-        for (value, place) in [
-            (top, offset_of!(Core, top)),
-            (steps, offset_of!(Core, steps)),
-            (pc, offset_of!(Core, pc)),
-            (self.call, offset_of!(Core, call)),
-        ] {
+        let places = [
+            offset_of!(Core, top),
+            offset_of!(Core, steps),
+            offset_of!(Core, call),
+            offset_of!(Core, pc),
+        ];
+        let values = self.b.block_params(self.leave).to_vec();
+        for (value, place) in values.into_iter().zip(places) {
             self.b.ins().store(TRUSTED, value, self.core, place as i32);
         }
         self.b.ins().return_(&[]);
     }
 
-    /// Translate from an instruction to all ends of its tree.
-    fn tree(&mut self, start: u32, state: State) {
-        let length = self.region.longest(start, &mut self.lengths);
-        if length == 0 {
-            return self.link(start, state);
+    /// Go on in another frame.
+    fn turn(&mut self, frame: usize) {
+        if let Some(place) = &self.places[frame] {
+            (self.frame, self.call) = (place.frame, place.call);
         }
-        self.before = (start, state.clone());
+        self.locals = self.region.frames[frame].locals;
+        self.here = frame;
+    }
+
+    /// Translate all that the code so far goes to on its own.
+    fn finish(&mut self) {
+        while let Some((block, at, state)) = self.work.pop() {
+            self.b.switch_to_block(block);
+            self.turn(at.0);
+            self.straight(at.1, state);
+        }
+    }
+
+    /// Check that there is enough of all that the instructions from one to the next check need.
+    fn check(&mut self, at: At, state: &State) {
+        let Some(Node { need, .. }) = self.region.nodes.get(&at) else {
+            return;
+        };
+        self.before = (at, state.clone());
         self.exit = None;
-        let short = (self.b.ins()).icmp_imm_s(IntCC::UnsignedLessThan, state.steps, length);
+        let short = (self.b.ins()).icmp_imm_s(IntCC::UnsignedLessThan, state.steps, need.steps);
         self.fail(short);
-        if self.region.pushes {
-            let most = 2 * (i64::from(u16::MAX) - length - state.values.len() as i64);
+        if need.words + need.calls > 0 {
+            // A call needs room for one word more, which its value can take.
+            let more = need.words + state.values.len() as i64 + need.calls.min(1);
+            let most = 2 * (i64::from(u16::MAX) - more);
             let full = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThan, state.top, most);
             self.fail(full);
         }
-        self.straight(start, state);
-        while let Some((block, pc, state)) = self.work.pop() {
-            self.b.switch_to_block(block);
-            self.straight(pc, state);
+        if need.calls > 0 {
+            let last = RECORD * (WINDOW as i64 - 1 - need.calls);
+            let many = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThan, self.call, last);
+            self.fail(many);
         }
     }
 
     fn straight(&mut self, mut pc: u32, mut state: State) {
         loop {
-            let Some(&code) = self.region.insns.get(&pc) else {
+            let at = (self.here, pc);
+            let Some(&Node { code, .. }) = self.region.nodes.get(&at) else {
                 return self.link(pc, state);
             };
-            self.before = (pc, state.clone());
+            self.before = (at, state.clone());
             self.exit = None;
             if !self.instruction(&code, &mut state) {
                 return;
@@ -493,22 +818,52 @@ impl Build<'_, '_> {
             } else {
                 code.next
             };
-            if let Some(&join) = self.joins.get(&pc) {
-                return self.join(join, &mut state);
+            if self.region.joins.contains(&(self.here, pc)) {
+                return self.join((self.here, pc), &mut state);
             }
         }
     }
 
-    fn join(&mut self, join: Block, state: &mut State) {
+    /// Go on at an instruction, in the block that is being filled or in that of a join.
+    fn reach(&mut self, at: At, mut state: State) {
+        if self.region.joins.contains(&at) {
+            return self.join(at, &mut state);
+        }
+        let block = self.b.create_block();
+        self.b.ins().jump(block, &[]);
+        self.work.push((block, at, state));
+    }
+
+    /// Go to a join. What it has in registers is loaded here if it is in none.
+    fn join(&mut self, at: At, state: &mut State) {
         self.flush(state);
         let steps = self.steps(state);
-        self.b
-            .ins()
-            .jump(join, &[state.top, steps].map(BlockArg::Value));
+        let mut arguments = vec![state.top, steps];
+        for number in self.region.carried(at) {
+            arguments.push(self.local(state, number));
+        }
+        let block = match self.joins.get(&at) {
+            Some(&block) => block,
+            None => {
+                let block = self.b.create_block();
+                for _ in &arguments {
+                    self.b.append_block_param(block, types::I64);
+                }
+                self.joins.insert(at, block);
+                self.open.push(at);
+                block
+            }
+        };
+        let arguments: Vec<_> = arguments.into_iter().map(BlockArg::Value).collect();
+        self.b.ins().jump(block, &arguments);
     }
 
     fn number(&mut self, value: i64) -> Value {
         self.b.ins().iconst(types::I64, value)
+    }
+
+    fn truth(&mut self, value: bool) -> Value {
+        self.b.ins().iconst(types::I8, i64::from(value))
     }
 
     fn constant(&self, value: Value) -> Option<i64> {
@@ -561,9 +916,9 @@ impl Build<'_, '_> {
 
     /// Go on with another region.
     fn link(&mut self, pc: u32, mut state: State) {
-        self.before = (pc, state.clone());
+        self.before = ((self.here, pc), state.clone());
         self.exit = None;
-        if pc > self.region.layout.length || !(self.claim)(pc, self.region.locals) {
+        if pc > self.region.layout.length || !(self.claim)(pc, self.locals) {
             let exit = self.exit();
             self.b.ins().jump(exit, &[]);
             return;
@@ -603,7 +958,7 @@ impl Build<'_, '_> {
         let base = self
             .b
             .ins()
-            .iadd_imm_s(self.frame, 2 * i64::from(self.region.locals));
+            .iadd_imm_s(self.frame, 2 * i64::from(self.locals));
         let top = self.b.ins().iadd_imm_s(state.top, -2 * state.sunk);
         let empty = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, top, base);
         self.fail(empty);
@@ -706,6 +1061,13 @@ impl Build<'_, '_> {
         }
     }
 
+    /// The most that a value of the story is, as far as it is known.
+    fn most(&self, state: &State, value: Value) -> i64 {
+        let known = state.bounds.iter().rev().find(|(of, _)| *of == value);
+        let known = known.map(|&(_, most)| most);
+        known.or_else(|| self.constant(value)).unwrap_or(MOST)
+    }
+
     fn cut(&mut self, value: Value) -> Value {
         self.b.ins().band_imm_s(value, 0xffff)
     }
@@ -730,6 +1092,11 @@ impl Build<'_, '_> {
 
     fn word(&mut self, address: Value) -> Value {
         let place = self.readable(address, 2);
+        self.word_at(place)
+    }
+
+    /// The word at a place in the core.
+    fn word_at(&mut self, place: Value) -> Value {
         let value = self.b.ins().load(types::I16, TRUSTED, place, 0);
         let value = self.b.ins().bswap(value);
         self.b.ins().uextend(types::I64, value)
@@ -774,64 +1141,79 @@ impl Build<'_, '_> {
         state.globals.clear();
     }
 
-    /// The address of a byte or a word in the entry of an object. That of object 0 is before the
-    /// first entry.
-    fn object(&mut self, object: Value, place: i64) -> Value {
+    /// The address of a byte or a word in the entry of an object, after a check that all of it is in
+    /// the window. That of object 0 is before the first entry.
+    fn object(&mut self, state: &mut State, object: Value, place: i64) -> Value {
         let (defaults, size) = match self.region.layout.version {
             3 => (62, 9),
             _ => (126, 14),
         };
-        let first = i64::from(self.region.layout.objects) + defaults - size + place;
+        let first = i64::from(self.region.layout.objects) + defaults - size;
+        let last = ((self.region.limit - first) / size - 1).max(-1);
+        if self.most(state, object) > last {
+            let beyond =
+                (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, object, last + 1);
+            self.fail(beyond);
+            state.bounds.push((object, last));
+        }
         let entry = self.b.ins().imul_imm_s(object, size);
-        self.b.ins().iadd_imm_s(entry, first)
+        let entry = self.b.ins().iadd(self.core, entry);
+        self.b.ins().iadd_imm_s(entry, first + place)
     }
 
     /// 0 for object 0, or else the value.
     fn unless_none(&mut self, object: Value, value: Value) -> Value {
-        let zero = self.number(0);
         let none = self.b.ins().icmp_imm_s(IntCC::Equal, object, 0);
-        self.b.ins().select(none, zero, value)
+        self.b.ins().select(none, object, value)
     }
 
     /// The parent, the sibling or the child, by number.
-    fn relative(&mut self, object: Value, which: i64) -> Value {
+    fn relative(&mut self, state: &mut State, object: Value, which: i64) -> Value {
         let value = match self.region.layout.version {
             3 => {
-                let at = self.object(object, 4 + which);
-                self.byte(at)
+                let place = self.object(state, object, 4 + which);
+                let value = self.b.ins().uload8(types::I64, TRUSTED, place, 0);
+                state.bounds.push((value, 0xff));
+                value
             }
             _ => {
-                let at = self.object(object, 6 + 2 * which);
-                self.word(at)
+                let place = self.object(state, object, 6 + 2 * which);
+                self.word_at(place)
             }
         };
-        self.unless_none(object, value)
+        let value = self.unless_none(object, value);
+        if self.region.layout.version == 3 {
+            state.bounds.push((value, 0xff));
+        }
+        value
     }
 
-    /// The address of the byte with an attribute and its bit. An attribute out of range and object
-    /// 0 are left to the interpreter.
-    fn attribute(&mut self, object: Value, number: Value) -> (Value, Value) {
+    /// The place of the byte with an attribute and its bit. An attribute out of range is left to the
+    /// interpreter.
+    fn attribute(&mut self, state: &mut State, object: Value, number: Value) -> (Value, Value) {
         let count = if self.region.layout.version == 3 {
             32
         } else {
             48
         };
-        let over = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, number, count);
-        self.fail(over);
+        if self.most(state, number) >= count {
+            let over = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, number, count);
+            self.fail(over);
+        }
+        let place = self.object(state, object, 0);
         let byte = self.b.ins().ushr_imm_s(number, 3);
-        let at = self.object(object, 0);
-        let at = self.b.ins().iadd(at, byte);
+        let place = self.b.ins().iadd(place, byte);
         let bit = self.b.ins().band_imm_s(number, 7);
         let first = self.number(0x80);
-        (at, self.b.ins().ushr(first, bit))
+        (place, self.b.ins().ushr(first, bit))
     }
 
-    fn property(&mut self, object: Value, number: Value, value: bool) -> Value {
+    fn property(&mut self, state: &mut State, object: Value, number: Value, value: bool) -> Value {
         let none = self.b.ins().icmp_imm_s(IntCC::Equal, object, 0);
         self.fail(none);
         let version = self.region.layout.version;
-        let at = self.object(object, if version == 3 { 7 } else { 12 });
-        let table = self.word(at);
+        let place = self.object(state, object, if version == 3 { 7 } else { 12 });
+        let table = self.word_at(place);
         let find = &self.region.tables.find;
         let find = if value { find.value } else { find.address };
         let limit = self.number(self.region.limit);
@@ -856,6 +1238,9 @@ impl Build<'_, '_> {
 
     /// Check that the return from the routine goes to code that is there.
     fn leaving(&mut self) -> Leaving {
+        if self.region.frames[self.here].parent.is_some() {
+            return Leaving::Inside;
+        }
         let record = self.b.ins().iadd(self.core, self.call);
         let resume = CALLS + offset_of!(Call, resume) as i32;
         let resume = self.b.ins().uload32(TRUSTED, record, resume);
@@ -871,61 +1256,83 @@ impl Build<'_, '_> {
         let other = self.b.ins().icmp(IntCC::NotEqual, expected, word);
         self.fail(other);
         let entry = self.b.ins().load(types::I64, TRUSTED, slot, 0);
-        Leaving { entry }
+        Leaving::Entry(entry)
     }
 
-    fn give_back(&mut self, state: &State, leaving: Leaving, value: Value) {
-        let mut state = state.clone();
+    fn give_back(&mut self, mut state: State, leaving: Leaving, value: Value) {
         state.done += 1;
+        let entry = match (leaving, &self.places[self.here]) {
+            (Leaving::Entry(entry), _) => entry,
+            (Leaving::Inside, Some(place)) => {
+                let here = self.here;
+                let Frame {
+                    parent,
+                    next,
+                    store,
+                    ..
+                } = self.region.frames[here];
+                let mut after = State {
+                    top: place.frame,
+                    sunk: 0,
+                    values: Vec::new(),
+                    locals: place.caller.locals,
+                    ..state
+                };
+                let parent = parent.unwrap_or(0);
+                self.turn(parent);
+                if let Some(variable) = store {
+                    self.store(&mut after, variable, value);
+                }
+                self.reach((parent, next), after);
+                return self.turn(here);
+            }
+            (Leaving::Inside, None) => unreachable!(),
+        };
         let steps = self.steps(&state);
         let call = self.b.ins().iadd_imm_s(self.call, -RECORD);
         let record = self.b.ins().iadd(self.core, call);
         let place = CALLS + offset_of!(Call, locals) as i32;
         let locals = self.b.ins().uload16(types::I64, TRUSTED, record, place);
         let frame = self.b.ins().ishl_imm_s(locals, 1);
-        self.go(leaving.entry, [frame, self.frame, steps, call], Some(value));
+        self.go(entry, [frame, self.frame, steps, call], Some(value));
     }
 
     fn branch(&mut self, state: &State, code: &Code, on: Value, leaving: Option<Leaving>) {
+        if let Some(on) = self.constant(on) {
+            return self.follow(code, (on != 0) == code.when, state, leaving);
+        }
         let (taken, other) = (self.b.create_block(), self.b.create_block());
         let (yes, no) = match code.when {
             true => (taken, other),
             false => (other, taken),
         };
         self.b.ins().brif(on, yes, &[], no, &[]);
-        if code.target >= RETURN.start {
-            self.b.switch_to_block(taken);
-            let leaving = match leaving {
-                Some(leaving) => leaving,
-                None => {
+        for (block, taken) in [(taken, true), (other, false)] {
+            self.b.switch_to_block(block);
+            self.follow(code, taken, state, leaving);
+        }
+    }
+
+    /// Go on after a branch that is taken or not.
+    fn follow(&mut self, code: &Code, taken: bool, state: &State, leaving: Option<Leaving>) {
+        match code.target {
+            _ if !taken => self.next(code.next, state.clone()),
+            to if to >= RETURN.start => {
+                let leaving = leaving.unwrap_or_else(|| {
                     self.exit = None;
                     self.leaving()
-                }
-            };
-            let value = self.number((code.target - RETURN.start).into());
-            self.give_back(state, leaving, value);
-        } else {
-            self.follow(taken, code.target, state);
+                });
+                let value = self.number((to - RETURN.start).into());
+                self.give_back(state.clone(), leaving, value);
+            }
+            to => self.next(to, state.clone()),
         }
-        self.follow(other, code.next, state);
     }
 
-    fn follow(&mut self, block: Block, pc: u32, state: &State) {
-        self.b.switch_to_block(block);
-        self.next(pc, state.clone());
-    }
-
-    /// Go on after an instruction in the block that is being filled, now or later.
+    /// Go on after an instruction.
     fn next(&mut self, pc: u32, mut state: State) {
         state.done += 1;
-        match self.joins.get(&pc) {
-            Some(&join) => self.join(join, &mut state),
-            None => {
-                let block = self.b.create_block();
-                self.b.ins().jump(block, &[]);
-                self.work.push((block, pc, state));
-            }
-        }
+        self.reach((self.here, pc), state);
     }
 
     /// Translate an instruction. False if it has gone on by itself.
@@ -954,7 +1361,10 @@ impl Build<'_, '_> {
             }
             Op::Jz => {
                 let value = operand!(0);
-                let on = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
+                let on = match self.constant(value) {
+                    Some(value) => self.truth(value == 0),
+                    None => self.b.ins().icmp_imm_s(IntCC::Equal, value, 0),
+                };
                 self.branch(state, code, on, None);
                 return false;
             }
@@ -978,15 +1388,15 @@ impl Build<'_, '_> {
             }
             Op::Jin => {
                 let (a, b) = (operand!(0), operand!(1));
-                let parent = self.relative(a, 0);
+                let parent = self.relative(state, a, 0);
                 let on = self.b.ins().icmp(IntCC::Equal, parent, b);
                 self.branch(state, code, on, None);
                 return false;
             }
             Op::TestAttr => {
                 let (object, number) = (operand!(0), operand!(1));
-                let (at, bit) = self.attribute(object, number);
-                let byte = self.byte(at);
+                let (place, bit) = self.attribute(state, object, number);
+                let byte = self.b.ins().uload8(types::I64, TRUSTED, place, 0);
                 let on = self.b.ins().band(byte, bit);
                 let on = self.unless_none(object, on);
                 self.branch(state, code, on, None);
@@ -994,18 +1404,30 @@ impl Build<'_, '_> {
             }
             Op::CheckArgCount => {
                 let number = operand!(0);
-                let record = self.b.ins().iadd(self.core, self.call);
-                let place = CALLS + offset_of!(Call, arguments) as i32;
-                let count = self.b.ins().uload8(types::I64, TRUSTED, record, place);
-                let on = (self.b.ins()).icmp(IntCC::UnsignedLessThanOrEqual, number, count);
+                let on = if self.here > 0 {
+                    let count = self.region.frames[self.here].arguments.into();
+                    match self.constant(number) {
+                        Some(number) => self.truth(number <= count),
+                        None => {
+                            self.b
+                                .ins()
+                                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, number, count)
+                        }
+                    }
+                } else {
+                    let record = self.b.ins().iadd(self.core, self.call);
+                    let place = CALLS + offset_of!(Call, arguments) as i32;
+                    let count = self.b.ins().uload8(types::I64, TRUSTED, record, place);
+                    (self.b.ins()).icmp(IntCC::UnsignedLessThanOrEqual, number, count)
+                };
                 self.branch(state, code, on, None);
                 return false;
             }
             Op::GetSibling | Op::GetChild | Op::ScanTable => {
                 let first = operand!(0);
                 let found = match code.op {
-                    Op::GetSibling => self.relative(first, 1),
-                    Op::GetChild => self.relative(first, 2),
+                    Op::GetSibling => self.relative(state, first, 1),
+                    Op::GetChild => self.relative(state, first, 2),
                     _ => {
                         let (table, count) = (operand!(1), operand!(2));
                         let form = match code.count {
@@ -1057,7 +1479,7 @@ impl Build<'_, '_> {
                     _ => self.pop(state),
                 };
                 let leaving = self.leaving();
-                self.give_back(state, leaving, value);
+                self.give_back(state.clone(), leaving, value);
                 return false;
             }
             Op::Jump => {
@@ -1114,7 +1536,9 @@ impl Build<'_, '_> {
             Op::Loadb => {
                 let (a, b) = (operand!(0), operand!(1));
                 let at = self.element(a, b, 0);
-                self.near_byte(at)
+                let value = self.near_byte(at);
+                state.bounds.push((value, 0xff));
+                value
             }
             Op::Storew | Op::Storeb => {
                 let (a, b, value) = (operand!(0), operand!(1), operand!(2));
@@ -1128,23 +1552,24 @@ impl Build<'_, '_> {
                 let (object, number) = (operand!(0), operand!(1));
                 let none = self.b.ins().icmp_imm_s(IntCC::Equal, object, 0);
                 self.fail(none);
-                let (at, bit) = self.attribute(object, number);
-                let old = self.byte(at);
+                let (place, bit) = self.attribute(state, object, number);
+                let old = self.b.ins().uload8(types::I64, TRUSTED, place, 0);
                 let new = match code.op {
                     Op::SetAttr => self.b.ins().bor(old, bit),
                     _ => self.b.ins().band_not(old, bit),
                 };
+                let at = self.b.ins().isub(place, self.core);
                 self.write(state, at, 1, new);
                 state.done += 1;
                 return true;
             }
             Op::GetParent => {
                 let object = operand!(0);
-                self.relative(object, 0)
+                self.relative(state, object, 0)
             }
             Op::GetPropAddr | Op::GetProp => {
                 let (object, number) = (operand!(0), operand!(1));
-                self.property(object, number, code.op == Op::GetProp)
+                self.property(state, object, number, code.op == Op::GetProp)
             }
             Op::GetPropLen => {
                 let data = operand!(0);
@@ -1221,7 +1646,13 @@ impl Build<'_, '_> {
             values.push(self.operand(state, code, n));
         }
         let header = code.callee();
+        let child = self.region.inside.get(&self.before.0).copied();
         let (target, locals, routine) = match header {
+            Some(header) if child.is_some() => {
+                let routine = self.region.layout.routine(code.operands[0]);
+                let locals = self.number(header.locals.into());
+                (None, locals, self.number(routine.into()))
+            }
             Some(header) => {
                 if !(self.claim)(header.entry, header.locals) {
                     let exit = self.exit();
@@ -1231,7 +1662,7 @@ impl Build<'_, '_> {
                 let routine = self.region.layout.routine(code.operands[0]);
                 let target = self.entry(header.entry);
                 let locals = self.number(header.locals.into());
-                (target, locals, self.number(routine.into()))
+                (Some(target), locals, self.number(routine.into()))
             }
             None => {
                 // A call of routine 0 gives 0.
@@ -1262,22 +1693,26 @@ impl Build<'_, '_> {
                 let (scale, first) = self.region.layout.routine_terms();
                 let routine = self.b.ins().imul_imm_s(values[0], i64::from(scale));
                 (
-                    target,
+                    Some(target),
                     locals,
                     self.b.ins().iadd_imm_s(routine, i64::from(first)),
                 )
             }
         };
-        let last = RECORD * (WINDOW as i64 - 1);
-        let many = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, self.call, last);
-        self.fail(many);
         let more = 2 * (state.values.len() as i64 - state.sunk);
         let base = self.b.ins().iadd_imm_s(state.top, more);
         let size = self.b.ins().ishl_imm_s(locals, 1);
         let base = self.b.ins().iadd(base, size);
-        let most = 2 * i64::from(u16::MAX);
-        let full = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, base, most);
-        self.fail(full);
+        // The last check has made sure of the room for a call in the region.
+        if target.is_some() {
+            let last = RECORD * (WINDOW as i64 - 1);
+            let many =
+                (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, self.call, last);
+            self.fail(many);
+            let most = 2 * i64::from(u16::MAX);
+            let full = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, base, most);
+            self.fail(full);
+        }
         self.flush(state);
         // The locals: arguments, then initial values. What is written beyond them is free.
         let place = self.b.ins().iadd(self.core, state.top);
@@ -1289,11 +1724,11 @@ impl Build<'_, '_> {
             self.b.ins().istore16(TRUSTED, value, place, offset);
             at += 1;
         }
+        let initial = |n| match header {
+            Some(h) if n < most && !h.zero => self.region.initial(h.entry, h.locals, n),
+            _ => 0,
+        };
         while at < most {
-            let initial = |n| match header {
-                Some(h) if n < most && !h.zero => self.region.initial(h.entry, h.locals, n),
-                _ => 0,
-            };
             let four = (at..at + 4)
                 .rev()
                 .fold(0, |all, n| all << 16 | u64::from(initial(n)));
@@ -1302,7 +1737,7 @@ impl Build<'_, '_> {
             self.b.ins().store(TRUSTED, four, place, offset);
             at += 4;
         }
-        let resume = self.region.resume(code);
+        let resume = self.region.resume(code, self.locals);
         let call = self.b.ins().iadd_imm_s(self.call, RECORD);
         let record = self.b.ins().iadd(self.core, call);
         let word = self.number(i64::from(code.next) << 32);
@@ -1317,6 +1752,26 @@ impl Build<'_, '_> {
         let word = self.b.ins().iadd(both, rest);
         self.b.ins().store(TRUSTED, word, record, CALLS + 8);
         state.done += 1;
+        if let (Some(child), Some(header)) = (child, header) {
+            let mut inner = State {
+                top: base,
+                locals: [None; 15],
+                ..state.clone()
+            };
+            for (n, local) in inner.locals[..most].iter_mut().enumerate() {
+                *local = Some(match n < given {
+                    true => values[1 + n],
+                    false => self.b.ins().iconst(types::I64, i64::from(initial(n))),
+                });
+            }
+            self.places[child] = Some(Place {
+                frame: state.top,
+                call,
+                caller: state.clone(),
+            });
+            return self.reach((child, header.entry), inner);
+        }
+        let Some(target) = target else { unreachable!() };
         let steps = self.steps(state);
         self.go(target, [state.top, base, steps, call], None);
     }
