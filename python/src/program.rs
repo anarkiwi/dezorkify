@@ -1,11 +1,15 @@
 //! Stories, and what a batch is told about them.
 use crate::{
     arrays::{ranges, row, wrong},
+    explored::Explored,
     states::States,
     turns::Turns,
     work::cancellable,
 };
-use dezorkify::{Config, Info, Job, Machine, Pcs, Plan, Story, audit, disassemble_with, run_turns};
+use dezorkify::{
+    Config, Exploration, Info, Job, Machine, Pcs, Plan, Story, audit, disassemble_with, explore,
+    run_turns,
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::Serialize;
 use std::{
@@ -17,7 +21,7 @@ use std::{
 pub struct Program(pub Arc<dezorkify::Program>);
 
 /// What the module `json` makes of a value.
-fn objects<'py>(py: Python<'py>, value: &impl Serialize) -> PyResult<Bound<'py, PyAny>> {
+pub fn objects<'py>(py: Python<'py>, value: &impl Serialize) -> PyResult<Bound<'py, PyAny>> {
     let text = serde_json::to_string(value).map_err(|e| PyValueError::new_err(e.to_string()))?;
     py.import("json")?.call_method1("loads", (text,))
 }
@@ -123,6 +127,46 @@ impl Program {
         };
         let none = vec![-1; count];
         Turns::new(py, &states, turns.rows, none.clone(), none, true, false)
+    }
+
+    #[pyo3(signature = (inputs = None, *, seed = 1, players = 100, turns = 60, rounds = 4, budget = 1_000_000, threads = 0))]
+    #[expect(clippy::too_many_arguments, reason = "all but one have names")]
+    fn explore(
+        &self,
+        py: Python<'_>,
+        inputs: Option<Vec<String>>,
+        seed: u32,
+        players: usize,
+        turns: usize,
+        rounds: usize,
+        budget: u64,
+        threads: usize,
+    ) -> PyResult<Explored> {
+        let config = Config {
+            seed,
+            ..Config::default()
+        };
+        let inputs = inputs.unwrap_or_default();
+        let found = cancellable(py, threads, |cancel| {
+            let plan = Exploration {
+                config: &config,
+                budget,
+                players,
+                turns,
+                rounds,
+                inputs: &inputs,
+                cancel,
+            };
+            explore(&self.0, &plan, |_, _, _| ())
+        })?;
+        let found = found.ok_or_else(|| PyValueError::new_err("the exploration was cancelled"))?;
+        let all: Vec<_> = found.sides.iter().map(|side| side.state.clone()).collect();
+        let states = States {
+            program: self.0.clone(),
+            config,
+            all: Arc::new(all.into()),
+        };
+        Explored::new(py, states, &found)
     }
 }
 

@@ -9,6 +9,7 @@ use crate::{
     screen::{Cells, Screen},
     snapshot::{Levels, PAGE, Page, Pages},
 };
+use serde::Serialize;
 use std::{borrow::Cow, mem::take, sync::Arc};
 use thiserror::Error as ThisError;
 
@@ -39,7 +40,8 @@ impl Default for Config {
 }
 
 /// What the player does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Input {
     /// A line that the return key ends.
     Line(String),

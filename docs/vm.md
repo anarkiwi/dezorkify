@@ -199,9 +199,33 @@ These rules let an observer keep the last writer of each address and the stack o
 * Only code in memory that cannot change is compiled.
 * Observers that ask for events run in the interpreter. An observer that asks for none runs compiled code.
 * All `unsafe` code is in one module. It states what it relies on, and nothing outside can break that.
-* Where the platform has no translator, or it fails, the program is interpreted.
-* No thread that runs a story waits for the translator. One thread for each program translates, started when code first gets hot, and the others interpret until the code is there. It has a low priority and gives way after each region. While it has work it still takes time from players if all processors are busy, which only long runs earn back. `Program::interpreted` suits a program for a short run. It ends with the program, and dropping a program does not wait for more than the region in work.
+* Only x86-64 has a translator. Elsewhere, or if it fails, the program is interpreted.
+* No thread that runs a story waits for the translator. One thread for each program translates, started when code first gets hot, and the others interpret until the code is there. It has a low priority. While it has work it still takes time from players if all processors are busy, which only long runs earn back. `Program::interpreted` suits a program for a short run. It ends with the program, and dropping a program does not wait for more than the region in work.
 * `Program::compiled(story, after)` sets how often an instruction runs before it is hot, and `Program::machine_code` tells how many bytes there are. `bench --interpreted` measures without the translator.
+
+## Exploration
+
+```rust
+pub struct Exploration<'a> { pub config: &'a Config, pub budget: u64, pub players: usize, pub turns: usize, pub rounds: usize,
+                             pub inputs: &'a [String], pub cancel: &'a AtomicBool }
+pub fn explore(program: &Arc<Program>, plan: &Exploration, step: impl Fn(usize, usize, usize) + Sync) -> Option<Explored>;
+pub struct Explored { pub sides: Vec<Reached>, pub left: Vec<Side>, pub faults: Vec<Broken> }
+pub struct Side { pub pc: u32, pub taken: bool }                            // one way that a branch can go
+pub struct Reached { pub side: Side, pub way: Way, pub state: Snapshot }    // after the turn that took it
+pub struct Broken { pub fault: Fault, pub way: Way }
+pub struct Way { pub seed: u32, pub inputs: Vec<Input>, pub changes: Vec<Change> }
+pub struct Change { pub turn: usize, pub step: u64, pub address: u32, pub old: Vec<u8>, pub new: Vec<u8> }
+```
+
+`explore` takes sides of branches that play does not, by changes of the live state.
+
+1. Players start at the beginning, each with a seed of its own. They give `inputs`, then random lines made of words of the dictionary. A turn is kept for each side that they take.
+2. In each round, a kept turn that comes to a branch runs again for the side that nothing took. It is traced from which cells of memory the test comes, through locals, the stack, arguments and results. One cell is changed just before the instruction that reads it, to values near the constants that it is compared with, until the branch goes the other way.
+3. Play goes on from there for a few turns, and the sides that it takes first are kept for the next round.
+
+A way gives all that leads to a state: `Change::step` instructions of the turn after `Change::turn` inputs run before the change. The result is the same for each number of threads. `step` gets the number of the round, 0 for the players, the jobs of it that are done, and all of them.
+
+**A way without changes is one that a player can go. A way with changes is only a lead**, as the state may be one that no player can come to. A global that no known instruction names as its result is never changed, but other memory that the story never writes can be. A fault with changes is a fault of the story only if inputs alone lead to it too.
 
 ## Command
 
@@ -209,12 +233,15 @@ These rules let an observer keep the last writer of each address and the stack o
 
 `dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` measures the turns of a search. It plays the inputs once, then goes on breadth first from the states of the session with each of its lines, until there are enough states. `run_batch` runs every line from every state, the lines of a state next to each other, and the time includes the drop of the outcomes. It reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 
+`dezorkify explore STORY [--inputs=FILE] [--seed=N] [--players=N] [--turns=N] [--rounds=N] [--budget=N] [--json]` explores. It prints how many sides play took, how many needed changes, those that are left, and the faults. JSON output is `Explored` without the states.
+
 ## Checks
 
 | Check | Source of truth |
 | --- | --- |
 | `tests/compiled.rs` | The interpreter, on random, damaged and published stories, for state, text and steps at each stop |
 | `tests/conformance.rs` | The CZECH and Praxix test stories |
+| `tests/explore.rs` | A machine of its own that goes each way from the start and compares the side and the state |
 | `tests/frotz.rs` | `dfrotz` on random commands made of words of each story |
 | `tests/machine.rs` | Fixtures for faults, inputs, snapshots, observers and batches |
 | `tests/seen.rs` | Every pair of states, with good and with weak hashes |

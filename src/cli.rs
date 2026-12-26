@@ -44,6 +44,8 @@ enum Command {
     Repeat(play::Repeat),
     /// Measure how fast the turns of a session run.
     Bench(play::Bench),
+    /// Change memory to take the sides of branches that random play does not.
+    Explore(play::Explore),
 }
 
 #[derive(Args)]
@@ -119,6 +121,7 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
         Command::Run(options) => play::run(options, open(&options.story)?, &mut out)?,
         Command::Repeat(options) => play::repeat(options, open(&options.story)?, &mut out)?,
         Command::Bench(options) => play::bench(options, open(&options.story)?, &mut out)?,
+        Command::Explore(options) => play::explore(options, open(&options.story)?, &mut out)?,
     }
     out.flush()?;
     Ok(good)

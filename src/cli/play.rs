@@ -1,7 +1,7 @@
 //! The commands that run a story.
 use crate::{
-    Config, Coverage, End, Input, InputError, Job, Machine, Mask, Observer, Program, Repeated,
-    Seen, Snapshot, Stop, Story, batch::each, run_batch,
+    Config, Coverage, End, Exploration, InputError, Job, Machine, Mask, Observer, Program,
+    Repeated, Seen, Snapshot, Stop, Story, batch::each, explore::answer, run_batch,
 };
 use clap::Args;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -79,6 +79,32 @@ pub struct Bench {
     json: bool,
 }
 
+#[derive(Args)]
+pub struct Explore {
+    pub story: PathBuf,
+    /// What each player gives first.
+    #[arg(long, value_name = "FILE")]
+    inputs: Option<PathBuf>,
+    /// The seed of the first player. Each other one has the next.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    seed: u32,
+    /// The number of players who start at the beginning.
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    players: usize,
+    /// The number of inputs of each player.
+    #[arg(long, value_name = "N", default_value_t = 60)]
+    turns: usize,
+    /// How often to look for sides that are left.
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    rounds: usize,
+    /// The most instructions to run for an input.
+    #[arg(long, value_name = "N", default_value_t = 1_000_000)]
+    budget: u64,
+    /// Print JSON, with the way to each side.
+    #[arg(long)]
+    json: bool,
+}
+
 /// What `run` prints for a stop.
 #[derive(Serialize)]
 struct Report {
@@ -132,18 +158,6 @@ fn name(stop: Stop) -> &'static str {
         Stop::Quit => "quit",
         Stop::Budget | Stop::Observer => "budget",
         Stop::Fault(_) => "fault",
-    }
-}
-
-/// What a line of the inputs means at a stop, if the story waits.
-fn answer(program: &Program, stop: Stop, line: &str) -> Option<Input> {
-    match stop {
-        Stop::Line { .. } => Some(Input::Line(line.into())),
-        Stop::Key { .. } => Some(Input::Key(match line.chars().next() {
-            Some(c) => program.zscii(c).unwrap_or(b'?'),
-            None => 13,
-        })),
-        _ => None,
     }
 }
 
@@ -516,4 +530,62 @@ fn batch<O: Observer + Default + Send>(
     // The threads drop the outcomes too.
     let steps = outcomes.into_par_iter().flatten().map(|o| o.steps);
     steps.sum()
+}
+
+pub fn explore(
+    options: &Explore,
+    story: Story,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let inputs = options.inputs.as_deref().map(open).transpose()?;
+    let inputs: Vec<String> = inputs.map_or(Ok(vec![]), |lines| lines.lines().collect())?;
+    let config = Config {
+        seed: options.seed,
+        ..Config::default()
+    };
+    let plan = Exploration {
+        config: &config,
+        budget: options.budget,
+        players: options.players,
+        turns: options.turns,
+        rounds: options.rounds,
+        inputs: &inputs,
+        cancel: &AtomicBool::new(false),
+    };
+    let style = ProgressStyle::with_template("{msg} {bar:40} {pos}/{len} {per_sec} {eta}")?;
+    let bar = ProgressBar::new(0).with_style(style);
+    let found = crate::explore(&Program::new(story), &plan, |round, done, count| {
+        if done == 1 {
+            bar.reset();
+            bar.set_message(format!("round {round}"));
+            bar.set_length(count as u64);
+        }
+        bar.inc(1);
+    });
+    bar.finish_and_clear();
+    let found = found.ok_or("the exploration was cancelled")?;
+    if options.json {
+        serde_json::to_writer(&mut *out, &found)?;
+        return Ok(writeln!(out)?);
+    }
+    let played = found.sides.iter().filter(|s| s.way.changes.is_empty());
+    let (played, left) = (played.count(), found.left.len());
+    let changed = found.sides.len() - played;
+    writeln!(
+        out,
+        "{played} sides of branches by play, {changed} with changes of memory, {left} left"
+    )?;
+    for side in &found.left {
+        let how = if side.taken { "taken" } else { "passed" };
+        writeln!(out, "left  {:x} {how}", side.pc)?;
+    }
+    for broken in &found.faults {
+        let by = match broken.way.changes.len() {
+            0 => "by play".into(),
+            1 => "with 1 change of memory".into(),
+            count => format!("with {count} changes of memory"),
+        };
+        writeln!(out, "fault {}, {by}", broken.fault)?;
+    }
+    Ok(())
 }

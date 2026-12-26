@@ -37,6 +37,27 @@ print(turns.text(0))
 
 `Mask(ranges=(), random=False)` is what a comparison leaves out. `ranges` is an array with a start and an end in each row. States of another program or screen cannot be added or compared.
 
+## Explore
+
+`program.explore(inputs=None, *, seed=1, players=100, turns=60, rounds=4, budget=1_000_000, threads=0) -> Explored` changes memory to take the sides of branches that random play does not. [vm.md](vm.md#exploration) says how.
+
+| Member | Result |
+| --- | --- |
+| `states` | `States` after the turn that took each side, to go on from |
+| `sides` | a list of `{"pc", "taken", "way"}` in the same order |
+| `left` | a list of `{"pc", "taken"}` that nothing took |
+| `faults` | a list of `{"pc", "error", "way"}` |
+
+A `way` is `{"seed", "inputs", "changes"}` from the start of the story. An input is `{"line": text}` or `{"key": code}`. A change has `turn`, the inputs before it, `step`, the instructions of that turn before it, `address`, `old` and `new`. A way with changes can lead to a state that no player can come to, so take what it shows as a lead.
+
+```python
+import dezorkify as dz
+
+found = dz.Program.open("story.z3").explore()
+leads = [side for side in found.sides if side["way"]["changes"]]
+real = [fault for fault in found.faults if not fault["way"]["changes"]]
+```
+
 ## Seen
 
 `Seen(mask=None)` is the set of states that a search has met. `add(states)` returns `bool[n]`: whether each state is new, where of equal ones in the batch the first is new. Hashes find candidates and equality decides, so a collision never loses a state. It works on all threads, and gives the same result for each number of them. `len(seen)` is its size. It keeps the states, which share their equal pages. All states are of one program and screen.

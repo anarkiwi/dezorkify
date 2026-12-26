@@ -291,3 +291,26 @@ fn repeat_goes_on_from_the_inputs() {
         );
     }
 }
+
+#[test]
+fn explore_prints_sides_and_faults() {
+    let files = Files::new("look\n");
+    let story = play::compile("explore", 5);
+    std::fs::write(files.path("explore"), story).unwrap();
+    let options = ["--players=4", "--turns=12"];
+    let run = files.run("explore", "explore", &options);
+    assert!(run.status.success() && run.stderr.is_empty());
+    let text = String::from_utf8(run.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains(" by play, ") && lines[0].ends_with(" left"));
+    assert!(lines[1].starts_with("left  "));
+    let fault = lines.last().unwrap();
+    assert!(fault.ends_with("division by zero, with 1 change of memory"));
+    let run = files.run("explore", "explore", &[&options[..], &["--json"]].concat());
+    let [found] = &self::lines(&run)[..] else {
+        panic!("one line")
+    };
+    let first = &found["sides"][0]["way"];
+    assert_eq!(first["seed"], 1);
+    assert!(found["faults"][0]["way"]["changes"][0]["step"].is_u64());
+}

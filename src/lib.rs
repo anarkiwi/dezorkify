@@ -11,6 +11,7 @@ mod decode;
 mod descend;
 mod dictionary;
 mod events;
+mod explore;
 mod handlers;
 mod input;
 mod layout;
@@ -38,6 +39,7 @@ pub use claims::Ground;
 pub use decode::{Branch, Insn, Operand, Operands, Target, decode};
 pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disassemble_with};
 pub use dictionary::Word;
+pub use explore::{Broken, Change, Exploration, Explored, Reached, Side, Way, explore};
 pub use layout::{Error, ErrorKind, Layout};
 pub use machine::{
     Config, Fault, FaultKind, Frame, Input, InputError, Machine, Output, Stop, Timer,
