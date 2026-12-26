@@ -14,7 +14,7 @@ print(turns.text(0))
 
 ## Program
 
-`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. The text before the first prompt is not kept. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1.
+`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1.
 
 ## States
 
@@ -50,7 +50,7 @@ print(turns.text(0))
 * A key prompt takes `key`, a number or an array for each job. With `lines` and `key`, a job gets the one that its prompt takes. `timeout=True` gives the timer in place of input.
 * With neither, a job goes on from a goal or a budget that stopped it.
 * `seeds` and `draws` are arrays with a row for each job. `draws` is `uint16[jobs, k]`, with a random generator in use after them.
-* `goal` stops a job when it is met: `Goal.word(address, value)`, `Goal.changed(ranges)`, `Goal.at(pc)`. It is checked in Rust after each instruction that can meet it. `word` is met when the word becomes the value, and not when the same value is written again. A job that starts with the value goes on until the word has had another one and becomes it again.
+* `goal` stops a job when it is met: `Goal.word(address, value)`, `Goal.changed(ranges)`, `Goal.at(pc)`. It is checked in Rust after each instruction that can meet it. `word` is met when the word becomes the value, and not when the same value is written again. A job that starts with the value goes on until the word has had another one and becomes it again. `at` stops before the instruction runs, and a job that goes on from there passes it once.
 * `coverage` is a `Coverage`, which collects the instructions of all batches that get it.
 * A job whose input does not fit its prompt does not run. It has the stop `REFUSED` and the state of its parent, and the batch goes on.
 * An array with a wrong shape, type or place raises before any job runs.
