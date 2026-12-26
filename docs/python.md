@@ -6,7 +6,7 @@ The package `dezorkify` gives Python the decoder and the [virtual machine](vm.md
 import dezorkify as dz
 
 program = dz.Program.open("story.z3")
-start = program.start(seeds=[1])            # States, one for each seed, at the first prompt
+start = program.start(seeds=[1]).states     # States, one for each seed, at the first prompt
 turns = start.run(["look", "take key"])     # every line in every state
 kept = turns.states[turns.states.unique()]  # States that differ
 print(turns.text(0))
@@ -14,7 +14,7 @@ print(turns.text(0))
 
 ## Program
 
-`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. The text before the first prompt is not kept.
+`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. The text before the first prompt is not kept. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1.
 
 ## States
 
@@ -37,6 +37,10 @@ print(turns.text(0))
 
 `Mask(ranges=(), random=False)` is what a comparison leaves out. `ranges` is an array with a start and an end in each row. States of another program or screen cannot be added or compared.
 
+## Seen
+
+`Seen(mask=None)` is the set of states that a search has met. `add(states)` returns `bool[n]`: whether each state is new, where of equal ones in the batch the first is new. Hashes find candidates and equality decides, so a collision never loses a state. It works on all threads, and gives the same result for each number of them. `len(seen)` is its size. It keeps the states, which share their equal pages.
+
 ## Run
 
 `run(lines=None, parents=None, which=None, *, key=None, timeout=False, seeds=None, draws=None, goal=None, coverage=None, text=True, budget=10_000_000, threads=0) -> Turns`
@@ -46,7 +50,7 @@ print(turns.text(0))
 * A key prompt takes `key`, a number or an array for each job. With `lines` and `key`, a job gets the one that its prompt takes. `timeout=True` gives the timer in place of input.
 * With neither, a job goes on from a goal or a budget that stopped it.
 * `seeds` and `draws` are arrays with a row for each job. `draws` is `uint16[jobs, k]`, with a random generator in use after them.
-* `goal` stops a job when it is met: `Goal.word(address, value)`, `Goal.changed(ranges)`, `Goal.at(pc)`. It is checked in Rust after each instruction that can meet it, so `word` stops when the word is written and has the value, also when it had it before. `at` stops before the instruction runs, and a job that goes on from there passes it once.
+* `goal` stops a job when it is met: `Goal.word(address, value)`, `Goal.changed(ranges)`, `Goal.at(pc)`. It is checked in Rust after each instruction that can meet it. `word` is met when the word becomes the value, and not when the same value is written again. A job that starts with the value goes on until the word has had another one and becomes it again.
 * `coverage` is a `Coverage`, which collects the instructions of all batches that get it.
 * A job whose input does not fit its prompt does not run. It has the stop `REFUSED` and the state of its parent, and the batch goes on.
 * An array with a wrong shape, type or place raises before any job runs.
@@ -82,7 +86,7 @@ import numpy as np
 
 program = dz.Program.open("story.z3")
 lines = ["n", "s", "e", "w", "take key", "open door", "jump"]
-start = program.start()
+start = program.start().states
 
 probe = start.run(lines)
 idle = np.array(probe.texts()) == "Nothing happens.\n>"
