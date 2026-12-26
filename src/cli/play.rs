@@ -464,7 +464,8 @@ pub fn bench(options: &Bench, story: Story, out: &mut impl Write) -> Result<(), 
         let machine = || Machine::new(program.clone(), config.clone());
         let restore = |m: &mut Machine, place: usize| m.restore(jobs[place].from);
         let restored: Result<(), InputError> = each(jobs.len(), machine, restore);
-        restored.map_or(0, |()| 0)
+        restored.expect("a state of the same program");
+        0
     };
     let measure = |name, run: &(dyn Fn(&[Job]) -> u64 + Sync)| {
         measure(name, &jobs, options.turns, BATCH * threads, |jobs| {

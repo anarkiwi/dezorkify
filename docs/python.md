@@ -54,7 +54,7 @@ print(turns.text(0))
 * `coverage` is a `Coverage`, which collects the instructions of all batches that get it.
 * A job whose input does not fit its prompt does not run. It has the stop `REFUSED` and the state of its parent, and the batch goes on.
 * An array with a wrong shape, type or place raises before any job runs.
-* `threads=0` uses all. A batch gives the same result for each number of threads. Ctrl-C ends a batch within a second.
+* `threads=0` uses all, or as many as `RAYON_NUM_THREADS` says. `threads` is for the jobs alone: the columns of the results, their drop and all other calls use as many as `threads=0` does. A batch gives the same result for each number of threads. Ctrl-C ends a batch within a second.
 
 `Turns` has these columns, one row for each job:
 

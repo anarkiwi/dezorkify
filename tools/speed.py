@@ -1,7 +1,8 @@
 """Compare the million instructions in a second of one batch from Python with `dezorkify bench`.
 
 The two alternate, with the turns of the same search, and every run is printed. The time is that of
-the batch until its results are dropped.
+the batch until its results are dropped. For a fair comparison set RAYON_NUM_THREADS to the one
+value of --threads, as Python collects and drops results on that many threads.
 """
 
 import argparse
