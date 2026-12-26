@@ -187,6 +187,17 @@ These rules let an observer keep the last writer of each address and the stack o
 | An instruction that names variable 0 when the stack is empty | a fault, also when it only replaces the top |
 | `push_stack` | stores at the word whose number is the count of free places, then lowers the count |
 
+## Compiled code
+
+`Program::new` may translate hot code to machine code, once for all machines and threads that share the program. `Program::interpreted` never does, and `Program::uncached` stays the reference.
+
+* The interpreter alone defines the meaning of an instruction. Compiled code handles the plain case. For everything else it leaves *before* the instruction, with the state as the interpreter would have it, and the interpreter runs that instruction. Such cases are a fault, input, output, a full stack, a write to the header, and code that can change.
+* Stops, step counts, memory, frames, snapshots, output and draws are the same with and without it, for each budget. A budget that ends within compiled code ends at the same instruction.
+* Only code in memory that cannot change is compiled.
+* Observers that ask for events run in the interpreter. An observer that asks for none runs compiled code.
+* All `unsafe` code is in one module. It states what it relies on, and nothing outside can break that.
+* Where the platform has no translator, or it fails, the program is interpreted.
+
 ## Command
 
 `dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
