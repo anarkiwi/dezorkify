@@ -84,6 +84,21 @@ pub fn run_batch_with<O: Observer + Send>(program: &Arc<Program>, config: &Confi
 
 `Fault` implements `std::error::Error` and shows the address in hexadecimal. `Input::Line` ends with the return key. `Input::Ended` names the ZSCII code of the key that ended the line.
 
+### Repeated input
+
+```rust
+pub fn repeat(program: &Arc<Program>, config: &Config, from: &Snapshot, lines: &[&str], key: u8, turns: usize, budget: u64) -> Repeated;
+pub struct Repeated { pub turns: Vec<Turn>, pub end: End, pub last: Snapshot }
+pub struct Turn { pub changes: Vec<Range<u32>>, pub text: String, pub draws: u32, pub restarts: u32,
+                  pub frames: u32, pub steps: u64, pub stop: Stop }   // changes: against the state before the turn
+pub enum End { Repeats { tail: usize, period: usize }, Quit, Fault(Fault), Budget, Turns, Refused(InputError) }
+impl Machine { pub fn score(&self) -> Option<i16>; }   // version 3 score games, S 8.2.3.1
+```
+
+`repeat` gives a line prompt the next of `lines`, from the start again after the last, and a key prompt `key`. A turn is one input. A state is a snapshot together with the place in `lines`. The machine is deterministic, so the first state that comes again proves all later turns: `tail` turns come before it and `period` turns go round. Hashes only find candidates, and equality decides. Nothing is left out of the comparison. The result holds for this start, these inputs and these draws only. `Quit` and `restarts` are exact, and `last` has the frames at the end, which tell endings apart. What an ending means to a player is not known. `repeat` runs as the job of a batch would, so many can run in parallel.
+
+`dezorkify repeat STORY --line=TEXT ... [--key=N] [--inputs=FILE] [--turns=N] [--json]` plays the inputs first and then repeats. It prints the turns that differ from the one before, and the end.
+
 ### Observers
 
 ```rust
