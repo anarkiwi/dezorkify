@@ -10,7 +10,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{ name = "Josh Bailey", email = "josh@overlyspecific.com" }]
 keywords = ["z-machine", "infocom", "inform", "disassembler", "emulator", "interactive-fiction"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
