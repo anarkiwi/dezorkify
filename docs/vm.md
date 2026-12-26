@@ -197,6 +197,8 @@ These rules let an observer keep the last writer of each address and the stack o
 * Observers that ask for events run in the interpreter. An observer that asks for none runs compiled code.
 * All `unsafe` code is in one module. It states what it relies on, and nothing outside can break that.
 * Where the platform has no translator, or it fails, the program is interpreted.
+* No thread that runs a story waits for the translator. One thread for each program translates, started when code first gets hot, and the others interpret until the code is there. It ends with the program, and dropping a program does not wait for more than the region in work.
+* `Program::compiled(story, after)` sets how often an instruction runs before it is hot, and `Program::machine_code` tells how many bytes there are. `bench --interpreted` measures without the translator.
 
 ## Command
 
