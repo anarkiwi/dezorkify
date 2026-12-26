@@ -1,0 +1,6 @@
+/target/
+/.worktrees/
+/.agent-tmp/
+/.cache/
+/out/
+/.fixturecache/
