@@ -238,6 +238,21 @@ fn repeat_leaves_out_turns_like_the_one_before() {
 }
 
 #[test]
+fn repeat_ends_with_its_budget() {
+    let steps = |budget: &str| {
+        let run = Files::new("").run("repeat", "repeat", &["--line=h", budget, "--json"]);
+        assert!(run.status.success());
+        lines(&run)
+    };
+    let end = |turns: u64| serde_json::json!({"end": "budget", "turns": turns, "tail": null, "period": null, "error": null});
+    assert_eq!(steps("--budget=5"), [end(0)]);
+    // One instruction less than the first turn takes.
+    let first = steps("--budget=1000000")[0]["steps"].as_u64().unwrap();
+    let cut = steps(&format!("--budget={}", first - 1));
+    assert_eq!(cut.last().unwrap()["end"], "budget");
+}
+
+#[test]
 fn repeat_fails_with_a_fault_or_a_refused_line() {
     let long = format!("--line={}", "x".repeat(61));
     for (line, end, turns, cause) in [

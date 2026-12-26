@@ -1,7 +1,8 @@
 //! The commands that run a story.
 use clap::Args;
 use dezorkify::{
-    Config, Coverage, End, Input, Job, Machine, Observer, Program, Snapshot, Stop, Story, run_batch,
+    Config, Coverage, End, Input, Job, Machine, Observer, Program, Repeated, Snapshot, Stop, Story,
+    run_batch,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -47,6 +48,9 @@ pub struct Repeat {
     /// The most inputs to repeat.
     #[arg(long, value_name = "N", default_value_t = 1000)]
     turns: usize,
+    /// The most instructions to run for an input.
+    #[arg(long, value_name = "N", default_value_t = u64::MAX)]
+    budget: u64,
     /// Print a line of JSON for each turn and for the end.
     #[arg(long)]
     json: bool,
@@ -213,21 +217,28 @@ pub fn repeat(options: &Repeat, story: Story, out: &mut impl Write) -> Result<()
     let program = Program::new(story);
     let config = Config::default();
     let mut machine = Machine::new(program.clone(), config.clone());
-    let mut stop = machine.run(&mut (), u64::MAX);
+    let mut stop = machine.run(&mut (), options.budget);
     if let Some(path) = &options.inputs {
         for line in open(path)?.lines() {
             let Some(input) = answer(&program, stop, &line?) else {
                 break;
             };
             machine.give(&input)?;
-            stop = machine.run(&mut (), u64::MAX);
+            stop = machine.run(&mut (), options.budget);
         }
     }
     let lines: Vec<&str> = options.lines.iter().map(String::as_str).collect();
     let (from, key, turns) = (machine.snapshot(), options.key, options.turns);
     let bar = ProgressBar::new_spinner().with_message("repeating");
     bar.enable_steady_tick(Duration::from_millis(100));
-    let found = dezorkify::repeat(&program, &config, &from, &lines, key, turns, u64::MAX);
+    let found = match stop {
+        Stop::Budget => Repeated {
+            turns: Vec::new(),
+            end: End::Budget,
+            last: from,
+        },
+        _ => dezorkify::repeat(&program, &config, &from, &lines, key, turns, options.budget),
+    };
     bar.finish_and_clear();
     for (n, turn) in found.turns.iter().enumerate() {
         if n > 0 && found.turns[n - 1] == *turn {
