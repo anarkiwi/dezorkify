@@ -129,7 +129,7 @@ These rules let an observer keep the last writer of each address and the stack o
 | Check | Source of truth |
 | --- | --- |
 | `tests/conformance.rs` | The CZECH and Praxix test stories |
-| `tests/frotz.rs` | `dfrotz` 2.54 on random commands made of words of each story |
+| `tests/frotz.rs` | `dfrotz` on random commands made of words of each story |
 | `tests/machine.rs` | Fixtures for faults, inputs, snapshots, observers and batches |
 
 `Program::uncached` runs the same handlers on instructions that are decoded anew. Both programs must agree on every step.

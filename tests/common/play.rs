@@ -63,9 +63,12 @@ pub fn dfrotz(story: &Path, inputs: &[String], seed: u32) -> String {
         .into_iter()
         .find(|p| Command::new(p).arg("-v").output().is_ok())
         .expect("dfrotz is required");
+    // Some versions show the status line, which is the top line of the screen in version 3.
+    let status_line = std::fs::read(story).unwrap()[0] == 3;
     let mut child = Command::new(program)
         .args(["-q", "-m", "-p", "-Z0", "-w", "80", "-h", "24"])
         .args(["-s", &seed.to_string()])
+        .args(status_line.then_some(["-r", "ch1"]).into_iter().flatten())
         .arg(story)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -79,7 +82,14 @@ pub fn dfrotz(story: &Path, inputs: &[String], seed: u32) -> String {
     });
     let output = child.wait_with_output().unwrap();
     writer.join().unwrap();
-    output.stdout.iter().map(|&b| char::from(b)).collect()
+    let text: String = output.stdout.iter().map(|&b| char::from(b)).collect();
+    // It confirms the setting on a line of its own, and can count a warning after a prompt.
+    let game = |line: &str| match line.split_once(" (occurrence ") {
+        _ if line.starts_with("Compression mode") => String::new(),
+        Some((before, _)) => before.to_owned(),
+        None => line.to_owned(),
+    };
+    text.split_inclusive('\n').map(game).collect()
 }
 
 /// Text without white space, which depends on the width of the screen.
