@@ -5,7 +5,7 @@ use crate::{
     handlers::{HANDLERS, Handlers},
     layout::Memory,
     native::{Call, Core, FULL, LOCALS, Reply},
-    program::{Code, Header, NONE, RETURN, SHAPES, WINDOW, global, kind},
+    program::{Code, Header, Known, NONE, RETURN, SHAPES, WINDOW, global, kind},
     screen::{Cells, Screen},
     snapshot::{Levels, PAGE, Page, Pages},
 };
@@ -320,6 +320,8 @@ pub struct Machine {
     pub(crate) upper: Cells,
     pub(crate) output: Output,
     steps: u64,
+    /// The instructions that the interpreter is to run until the next sample for `Native`.
+    unsampled: u64,
     pub(crate) counts: Counts,
     /// Whether the observer has been asked about the next instruction.
     pub(crate) asked: bool,
@@ -360,6 +362,7 @@ impl Machine {
             upper: Cells::new(&config),
             output: Output::default(),
             steps: 0,
+            unsampled: 0,
             counts: Counts::default(),
             asked: false,
             held: None,
@@ -424,24 +427,39 @@ impl Machine {
         let native = program.native.as_ref();
         let native = native.filter(|_| !(O::STEPS || O::MEMORY || O::FLOW));
         let mut steps = self.steps;
+        // Where the next sample of what runs is due.
+        let mut sample = native.map_or(u64::MAX, |_| steps + self.unsampled);
+        let mut pause = end.min(sample);
         let stop = loop {
-            if steps >= end {
-                self.asked = asked;
-                break Stop::Budget;
+            if steps >= pause {
+                if steps >= end {
+                    self.asked = asked;
+                    break Stop::Budget;
+                }
+                if let Some(native) = native {
+                    let known = known.get(self.pc);
+                    sample = steps + native.sample(known, &self.core, self.pc);
+                }
+                pause = end.min(sample);
             }
-            if let Some(native) = native {
-                let left = (end - steps).min(i64::MAX as u64);
-                if native.run(&mut self.core, self.pc, self.top, left) {
-                    steps += left - self.core.steps;
+            let mut place = known.get(self.pc);
+            if let Some(native) = native
+                && place.is_some_and(Known::has_code)
+            {
+                let most = (end - steps).min(i64::MAX as u64);
+                if native.run(&mut self.core, self.pc, self.top, most) {
+                    let ran = most - self.core.steps;
+                    steps += ran;
+                    sample += ran;
+                    pause = end.min(sample);
                     self.pc = self.core.pc as u32;
                     self.top = (self.core.top / 2) as u16;
                     self.enter_frame();
                     if steps >= end {
                         continue;
                     }
-                }
-                if let Some(call) = self.core.calls.last() {
-                    native.visit(&program, self.pc, call);
+                    // The interpreter runs what machine code leaves.
+                    place = known.get(self.pc);
                 }
             }
             let pc = self.pc;
@@ -453,10 +471,9 @@ impl Machine {
                 }
                 asked = false;
             }
-            steps += 1;
             let decoded;
-            let code = match known.get(pc) {
-                Some(code) => code,
+            let code = match place {
+                Some(known) => &known.code,
                 None => match self.decode(&program, pc) {
                     Ok(code) => {
                         decoded = code;
@@ -465,12 +482,14 @@ impl Machine {
                     Err(Halt) => break self.stop(),
                 },
             };
+            steps += 1;
             match handlers[usize::from(code.handler) % HANDLERS](self, observer, &program, code) {
                 Ok(next) => self.pc = next,
                 Err(Halt) => break self.stop(),
             }
         };
         self.steps = steps;
+        self.unsampled = native.map_or(self.unsampled, |_| sample - steps);
         stop
     }
 
@@ -484,8 +503,8 @@ impl Machine {
         };
         let code = Code::new(&insn, self.view(), &self.layout);
         let cache = program.cache.as_ref();
-        let kept = cache.and_then(|c| c.code.or_make(pc, || code));
-        Ok(kept.map_or(Cow::Owned(code), Cow::Borrowed))
+        let kept = cache.and_then(|c| c.code.or_make(pc, || Known::new(code)));
+        Ok(kept.map_or(Cow::Owned(code), |known| Cow::Borrowed(&known.code)))
     }
 
     /// End the run because the instruction breaks a rule.

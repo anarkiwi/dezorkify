@@ -299,3 +299,21 @@ def test_repeat_agrees_with_runs(play):
     assert dz.repeat(start, []).end == "refused"
     with pytest.raises(ValueError):
         dz.repeat(start + start, ["c"])
+
+
+def test_results_are_the_same_without_machine_code(story):
+    path = story("play", 5)
+    data = path.read_bytes()
+    batches = []
+    for program in (
+        dz.Program.open(path),
+        dz.Program(data, compiled=True),
+        dz.Program.open(path, compiled=False),
+        dz.Program(data, compiled=False),
+    ):
+        states = program.start(seeds=[1, 2, 3]).states
+        # Enough for code to get hot, and then some that runs it.
+        states.run(LINES * 500)
+        batches.append(states.run(LINES * 50))
+    for batch in batches[1:]:
+        assert same(batches[0], batch)

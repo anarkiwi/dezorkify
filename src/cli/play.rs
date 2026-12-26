@@ -71,6 +71,9 @@ pub struct Bench {
     /// Drop the text that the story prints.
     #[arg(long)]
     no_text: bool,
+    /// Never translate the story to machine code.
+    #[arg(long)]
+    interpreted: bool,
     /// Print JSON.
     #[arg(long)]
     json: bool,
@@ -425,7 +428,10 @@ fn widen(
 }
 
 pub fn bench(options: &Bench, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let program = Program::new(story);
+    let program = match options.interpreted {
+        true => Program::interpreted(story),
+        false => Program::new(story),
+    };
     let config = Config {
         text: !options.no_text,
         ..Config::default()

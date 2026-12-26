@@ -492,6 +492,7 @@ dependencies = [
  "cranelift",
  "hashbrown 0.17.2",
  "indicatif",
+ "libc",
  "mimalloc",
  "proptest",
  "rand 0.9.5",

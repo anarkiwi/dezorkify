@@ -24,11 +24,14 @@ __version__: str
 
 @final
 class Program:
-    """A story, checked and decoded. All threads can share it."""
+    """A story, checked and decoded. All threads can share it.
 
-    def __new__(cls, data: bytes) -> Program: ...
+    Hot code becomes machine code, unless `compiled` is false.
+    """
+
+    def __new__(cls, data: bytes, compiled: bool = True) -> Program: ...
     @staticmethod
-    def open(path: str | PathLike[str]) -> Program: ...
+    def open(path: str | PathLike[str], compiled: bool = True) -> Program: ...
     @property
     def version(self) -> int: ...
     @property

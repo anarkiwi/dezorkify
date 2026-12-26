@@ -29,18 +29,20 @@ fn invalid(error: dezorkify::Error) -> PyErr {
 #[pymethods]
 impl Program {
     #[new]
-    fn new(py: Python<'_>, data: Vec<u8>) -> PyResult<Self> {
-        py.detach(|| {
-            Ok(Program(dezorkify::Program::new(
-                Story::new(data).map_err(invalid)?,
-            )))
-        })
+    #[pyo3(signature = (data, compiled = true))]
+    fn new(py: Python<'_>, data: Vec<u8>, compiled: bool) -> PyResult<Self> {
+        let make = match compiled {
+            true => dezorkify::Program::new,
+            false => dezorkify::Program::interpreted,
+        };
+        py.detach(|| Ok(Program(make(Story::new(data).map_err(invalid)?))))
     }
 
     #[staticmethod]
-    fn open(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+    #[pyo3(signature = (path, compiled = true))]
+    fn open(py: Python<'_>, path: PathBuf, compiled: bool) -> PyResult<Self> {
         let data = std::fs::read(&path)?;
-        Self::new(py, data).map_err(|e| wrong(&path.display().to_string(), e.value(py)))
+        Self::new(py, data, compiled).map_err(|e| wrong(&path.display().to_string(), e.value(py)))
     }
 
     #[getter]

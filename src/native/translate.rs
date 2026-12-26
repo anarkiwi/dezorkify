@@ -11,8 +11,8 @@
 //! the region. An exit restores what the interpreter needs before the instruction that it is for.
 use super::{Call, Core, FULL, Find, Finder, Reply};
 use crate::{
-    Layout, Op, Program,
-    program::{Code, RETURN, WINDOW, kind},
+    Layout, Op, Story,
+    program::{Code, Known, Lazy, RETURN, WINDOW, kind},
     snapshot::PAGE,
 };
 use cranelift::{
@@ -103,7 +103,8 @@ impl State {
 
 /// The parts of a story that do not change while it runs.
 pub(crate) struct Region<'a> {
-    program: &'a Program,
+    story: &'a Story,
+    known: &'a Lazy<Known>,
     layout: Layout,
     tables: Tables,
     /// The number of locals.
@@ -121,16 +122,18 @@ pub(crate) struct Region<'a> {
 
 impl<'a> Region<'a> {
     pub fn new(
-        program: &'a Program,
+        story: &'a Story,
+        known: &'a Lazy<Known>,
         tables: Tables,
         starts: [u32; 2],
         locals: u8,
         wanted: impl Fn(u32) -> bool,
     ) -> Region<'a> {
-        let layout = *program.story().layout();
+        let layout = *story.layout();
         let limit = i64::from(layout.length).min(WINDOW as i64);
         let mut region = Region {
-            program,
+            story,
+            known,
             layout,
             tables,
             locals,
@@ -157,7 +160,7 @@ impl<'a> Region<'a> {
         let mut queue: VecDeque<_> = joins.iter().copied().filter(|&pc| wanted(pc)).collect();
         let mut seen: HashSet<_> = queue.iter().copied().collect();
         while let Some(pc) = queue.pop_front() {
-            let Some(code) = self.program.code(pc) else {
+            let Some(code) = self.known.get(pc).map(|known| known.code) else {
                 continue;
             };
             let plain = self.plain(&code);
@@ -1302,7 +1305,7 @@ impl Region<'_> {
     /// The initial value of a local variable.
     fn initial(&self, entry: u32, locals: u8, n: usize) -> u16 {
         let at = entry - 2 * (u32::from(locals) - n as u32);
-        self.program.story().memory().word(at).unwrap_or(0)
+        self.story.memory().word(at).unwrap_or(0)
     }
 }
 

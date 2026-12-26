@@ -10,11 +10,16 @@
 //!   have made. The outermost call has no such word.
 //!
 //! The fields that this depends on are private, so that no other code can break it.
+//!
+//! A thread of its own makes the code. It shares only atomic values with the threads that run
+//! stories, so that none of them waits for it, also in a process that was forked while it worked and
+//! does not have it. A request for code is a bit for its address, and the count of the address goes on
+//! until the code is there.
 mod translate;
 
 use crate::{
-    Program,
-    program::{Header, WINDOW},
+    Story,
+    program::{Header, Known, Lazy, WINDOW},
     snapshot::PAGE,
 };
 use cranelift::{
@@ -26,10 +31,12 @@ use cranelift::{
 use std::{
     mem::{MaybeUninit, offset_of},
     ops::Deref,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Mutex,
-        atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence},
     },
+    thread::{self, Thread},
 };
 use translate::{ADDRESS, RECORD, Region, Tables, signature};
 
@@ -256,46 +263,63 @@ const _: () = assert!(size_of::<Return>() == 16 && offset_of!(Return, expected) 
 /// locals to that of the call.
 type Enter = extern "C" fn(&mut Core, u64, u64, u64, u64, u64);
 
-/// The times that the interpreter comes to an address before a region starts there, unless the
-/// program says otherwise. A region should have cost about as much time in the interpreter as it
-/// takes to make.
-pub(crate) const HOT: u16 = 1000;
+/// The times that the interpreter comes to an instruction before it is hot, unless the program says
+/// otherwise: the time that it takes to translate an instruction, by the time that machine code then
+/// saves each time that it runs. So no more is spent on code than the interpreter has spent on it,
+/// whatever comes after. Both times are those of the processor, and their ratio is of this order.
+pub(crate) const HOT: u16 = 10_000;
 
-/// A count for an address where no region can start.
-const NEVER: u16 = u16::MAX;
+/// The samples until an instruction is hot, which are enough to tell it from others.
+const SAMPLES: u16 = 32;
+
+/// The count of an instruction that has an entry, which is always hot.
+pub(crate) const READY: u16 = u16::MAX;
 
 /// The memory for machine code. When it is used up, no more is made.
 const ROOM: usize = 128 << 20;
 
-/// The machine code of a program.
-pub(crate) struct Native {
+/// The machine code of a program, which is over when this is dropped.
+pub(crate) struct Native(Arc<Shared>);
+
+/// What the threads that run a program share with the one that makes its code.
+pub(crate) struct Shared {
+    story: Arc<Story>,
+    /// The instructions that have run.
+    known: Arc<Lazy<Known>>,
     /// The address of a region and the number of the entry above `ADDRESS` bits, or 0, by address in
     /// the story up to and including its length.
     entries: Box<[AtomicU64]>,
     returns: Box<[Return]>,
-    /// The times that the interpreter came to an address, up to `hot`, or `NEVER`.
-    counts: Box<[AtomicU16]>,
     /// The number of locals plus 1 with which an address runs, or 0 if it is open.
     locals: Box<[AtomicU8]>,
+    /// The addresses that wait for code, a bit each.
+    asked: Box<[AtomicU64]>,
+    /// The routine that an address was hot in.
+    owners: Box<[AtomicU32]>,
     /// `pack` of the routines that calls by a variable have found, by packed address.
     routines: Box<[AtomicU32]>,
-    enter: Enter,
+    /// The address of an `Enter`, which is there before any entry.
+    enter: AtomicU64,
+    /// The count from which an instruction is hot, and the visits that one stands for.
     hot: u16,
+    stride: u16,
     /// The bytes of code.
     size: AtomicUsize,
-    maker: Mutex<Maker>,
+    /// Whether the thread has been started, or tried to.
+    started: AtomicBool,
+    /// The thread, which sets it itself.
+    thread: OnceLock<Thread>,
+    /// Whether the thread makes nothing more.
+    over: AtomicBool,
+    /// Whether the program is gone.
+    closed: AtomicBool,
 }
 
 struct Maker {
-    module: Option<JITModule>,
+    module: JITModule,
     context: Context,
     builder: FunctionBuilderContext,
-    tables: Tables,
     count: usize,
-    /// Whether there is no room for more, or the translator has failed.
-    full: bool,
-    /// The bytes of code.
-    size: usize,
 }
 
 fn zeroed<T>(count: usize) -> Box<[T]> {
@@ -303,80 +327,163 @@ fn zeroed<T>(count: usize) -> Box<[T]> {
     unsafe { Box::new_zeroed_slice(count).assume_init() }
 }
 
+impl Deref for Native {
+    type Target = Shared;
+    #[inline(always)]
+    fn deref(&self) -> &Shared {
+        &self.0
+    }
+}
+
 impl Native {
-    /// None if there is no translator for this platform.
-    pub fn new(story: &crate::Story, hot: u16) -> Option<Native> {
-        if cfg!(target_endian = "big") || cfg!(not(target_pointer_width = "64")) {
-            return None;
-        }
-        let mut flags = settings::builder();
-        for (name, value) in [
-            ("use_colocated_libcalls", "false"),
-            ("is_pic", "false"),
-            ("opt_level", "speed"),
-            (
-                "enable_verifier",
-                if cfg!(debug_assertions) {
-                    "true"
-                } else {
-                    "false"
-                },
-            ),
-            ("enable_probestack", "false"),
-            ("unwind_info", "false"),
-            // Tail calls rely on them.
-            ("preserve_frame_pointers", "true"),
-        ] {
-            flags.set(name, value).ok()?;
-        }
-        let isa = cranelift::native::builder().ok()?;
-        let isa = isa.finish(settings::Flags::new(flags)).ok()?;
-        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-        let room = ArenaMemoryProvider::new_with_size(ROOM).ok()?;
-        builder.memory_provider(Box::new(room));
-        let module = JITModule::new(builder);
+    pub fn new(story: &Arc<Story>, known: &Arc<Lazy<Known>>, hot: u16) -> Native {
         let count = story.layout().length as usize + 1;
-        let (entries, returns) = (zeroed::<AtomicU64>(count), zeroed::<Return>(count));
-        let routines = zeroed::<AtomicU32>(WINDOW);
-        let find = match story.layout().version {
-            3 => Find {
-                address: find::<true, false>,
-                value: find::<true, true>,
-                scan,
-            },
-            _ => Find {
-                address: find::<false, false>,
-                value: find::<false, true>,
-                scan,
-            },
-        };
-        let mut maker = Maker {
-            context: module.make_context(),
-            module: Some(module),
-            builder: FunctionBuilderContext::new(),
-            tables: Tables {
-                entries: entries.as_ptr() as i64,
-                returns: returns.as_ptr() as i64,
-                routines: routines.as_ptr() as i64,
-                find,
-            },
-            count: 0,
-            full: false,
-            size: 0,
-        };
-        let enter = maker.enter()?;
-        Some(Native {
-            // SAFETY: `Maker::enter` makes a function with these parameters.
-            enter: unsafe { std::mem::transmute::<u64, Enter>(enter) },
-            entries,
-            returns,
-            routines,
-            counts: zeroed(count),
+        let hot = hot.clamp(1, READY - 1);
+        Native(Arc::new(Shared {
+            story: story.clone(),
+            known: known.clone(),
+            entries: zeroed(count),
+            returns: zeroed(count),
             locals: zeroed(count),
-            hot: hot.min(NEVER - 1),
+            asked: zeroed(count.div_ceil(64)),
+            owners: zeroed(count),
+            routines: zeroed(WINDOW),
+            enter: AtomicU64::new(0),
+            hot,
+            // Odd, so that a loop does not keep in step with it.
+            stride: hot / SAMPLES | 1,
             size: AtomicUsize::new(0),
-            maker: Mutex::new(maker),
-        })
+            started: AtomicBool::new(false),
+            thread: OnceLock::new(),
+            over: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Count the instruction at an address for all since the last sample. Threads that wrote counts
+    /// for each instruction would wait for each other's caches. Returns how many to run until the
+    /// next sample.
+    #[cold]
+    pub fn sample(&self, known: Option<&Known>, core: &Core, pc: u32) -> u64 {
+        if let Some(known) = known {
+            let old = known.count.load(Relaxed);
+            // A thread that counts can overwrite the mark of code that has just been made.
+            let new = match self.entries[pc as usize].load(Relaxed) {
+                0 => old.saturating_add(self.stride).min(READY - 1),
+                _ => READY,
+            };
+            known.count.store(new, Relaxed);
+            if old < self.hot && new >= self.hot {
+                self.ask(core, pc);
+            }
+        }
+        self.stride.into()
+    }
+
+    fn ask(&self, core: &Core, pc: u32) {
+        let Some(call) = core.calls.last() else {
+            return;
+        };
+        if !self.claim(pc, call.base.wrapping_sub(call.locals) as u8) {
+            return;
+        }
+        self.owners[pc as usize].store(call.routine, Relaxed);
+        self.asked[pc as usize / 64].fetch_or(1 << (pc % 64), Release);
+        self.wake();
+        if !self.started.load(Relaxed) && !self.started.swap(true, Relaxed) {
+            let shared = self.0.clone();
+            let thread = thread::Builder::new().name("translator".into());
+            // Without a thread the program is interpreted.
+            self.over
+                .fetch_or(thread.spawn(move || shared.work()).is_err(), Relaxed);
+        }
+    }
+
+    /// Wait until the thread has done all requests. For tests.
+    pub fn settle(&self) {
+        while self.started.load(Relaxed) && !self.over.load(Relaxed) && self.hottest().is_some() {
+            self.wake();
+            thread::yield_now();
+        }
+    }
+}
+
+/// Give this thread the priority that `nice` gives by default, about a tenth of a processor that a
+/// player wants too. Then the players keep most of it, and code still gets made.
+fn yield_to_players() {
+    // SAFETY: this only changes the priority, which on Linux is that of the thread. If it fails,
+    // the priority stays.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::nice(10);
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        self.closed.store(true, Release);
+        self.wake();
+    }
+}
+
+impl Shared {
+    /// Tell the thread about what was stored before. It sees that when it looks next, or it is not
+    /// there yet and sees it when it starts.
+    fn wake(&self) {
+        fence(SeqCst);
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+
+    /// The request for the address that the interpreter came to most often, for which it has done
+    /// most and is likely to do most.
+    fn hottest(&self) -> Option<u32> {
+        let bits = (0..)
+            .step_by(64)
+            .zip(&self.asked)
+            .flat_map(|(first, word)| {
+                let word = word.load(Acquire);
+                (0..64 * u32::from(word != 0))
+                    .filter_map(move |n| (word >> n & 1 != 0).then_some(first + n))
+            });
+        let count = |pc: &u32| self.known.get(*pc).map(|known| known.count.load(Relaxed));
+        bits.max_by_key(count)
+    }
+
+    /// Make code for all requests until the program is gone.
+    fn work(&self) {
+        yield_to_players();
+        let _ = self.thread.set(thread::current());
+        fence(SeqCst);
+        let mut maker = None;
+        let run = AssertUnwindSafe(|| {
+            maker = Maker::new();
+            let maker = maker.as_mut()?;
+            self.enter.store(maker.enter()?, Relaxed);
+            while !self.closed.load(Acquire) {
+                match self.hottest() {
+                    Some(pc) => {
+                        self.make(maker, pc)?;
+                        self.asked[pc as usize / 64].fetch_and(!(1 << (pc % 64)), Release);
+                    }
+                    None => thread::park(),
+                }
+            }
+            Some(())
+        });
+        if !matches!(catch_unwind(run), Ok(Some(()))) {
+            self.over.store(true, Relaxed);
+        }
+        while !self.closed.load(Acquire) {
+            thread::park();
+        }
+        if let Some(maker) = maker {
+            // SAFETY: the drop of `Native` has set `closed`, and code only runs in a call that
+            // borrows it. This thread, which alone makes code, makes none now. The tables still
+            // have addresses of code, but nothing reads them without `Native`.
+            unsafe { maker.module.free_memory() };
+        }
     }
 
     /// Run compiled code from an address, if there is any, for the last call. The top is that of the
@@ -398,23 +505,13 @@ impl Native {
         }
         let place = last as u64 * RECORD as u64;
         let (frame, top) = (2 * u64::from(locals), 2 * u64::from(top));
-        (self.enter)(core, entry, frame, top, steps, place);
+        let enter = self.enter.load(Relaxed);
+        // SAFETY: `Maker::enter` made a function with these parameters. It was stored before the
+        // entry that has been read. It is not freed before `Native` is dropped, which this borrows.
+        let enter = unsafe { std::mem::transmute::<u64, Enter>(enter) };
+        enter(core, entry, frame, top, steps, place);
         core.calls.count = core.call / RECORD as u64 + 1;
         true
-    }
-
-    /// Count that the interpreter comes to an address, and make a region when that is often.
-    #[inline(always)]
-    pub fn visit(&self, program: &Program, pc: u32, call: &Call) {
-        let Some(place) = self.counts.get(pc as usize) else {
-            return;
-        };
-        let count = place.load(Relaxed);
-        if count < self.hot {
-            place.store(count + 1, Relaxed);
-        } else if count == self.hot {
-            self.make(program, pc, call);
-        }
     }
 
     pub fn size(&self) -> usize {
@@ -437,41 +534,42 @@ impl Native {
         })
     }
 
-    #[cold]
-    fn make(&self, program: &Program, pc: u32, call: &Call) {
-        let locals = call.base.wrapping_sub(call.locals) as u8;
-        // Another thread makes a region, and this one goes on without.
-        let Ok(mut maker) = self.maker.try_lock() else {
-            return;
-        };
-        self.counts[pc as usize].store(NEVER, Relaxed);
-        if maker.full || !self.claim(pc, locals) || self.entries[pc as usize].load(Relaxed) != 0 {
-            return;
+    /// Make the code for a request. None if no more can be made.
+    fn make(&self, maker: &mut Maker, pc: u32) -> Option<()> {
+        let locals = self.locals[pc as usize].load(Relaxed).wrapping_sub(1);
+        if self.entries[pc as usize].load(Relaxed) != 0 {
+            return Some(());
         }
         // Code that has not run is not worth the time, and some of it is not code.
         let wanted = |pc: u32| {
-            let place = pc as usize;
-            let run = self.counts.get(place).is_some_and(|c| c.load(Relaxed) > 0);
-            run && self.entries[place].load(Relaxed) == 0 && self.claim(pc, locals)
+            let run = self.known.get(pc).is_some();
+            run && self.entries[pc as usize].load(Relaxed) == 0 && self.claim(pc, locals)
         };
-        let values = match program.story().layout().version {
+        let values = match self.story.layout().version {
             ..5 => 2 * u32::from(locals),
             _ => 0,
         };
-        let starts = [call.routine + 1 + values, pc];
-        let region = Region::new(program, maker.tables, starts, locals, wanted);
+        let starts = [self.owners[pc as usize].load(Relaxed) + 1 + values, pc];
+        let region = Region::new(
+            &self.story,
+            &self.known,
+            self.tables(),
+            starts,
+            locals,
+            wanted,
+        );
         if !region.has(pc) {
-            return;
+            return Some(());
         }
-        let Some(code) = maker.region(&region, &|pc, locals| self.claim(pc, locals)) else {
-            maker.full = true;
-            return;
-        };
-        self.size.store(maker.size, Relaxed);
+        let (code, size) = maker.region(&region, &|pc, locals| self.claim(pc, locals))?;
         for (number, (pc, resume)) in (0..1 << (64 - ADDRESS)).zip(region.entries()) {
             let entry = code | number << ADDRESS;
             match resume {
-                None => self.entries[pc as usize].store(entry, Release),
+                None => {
+                    self.entries[pc as usize].store(entry, Release);
+                    let known = self.known.get(pc);
+                    known.inspect(|known| known.count.store(READY, Relaxed));
+                }
                 Some(resume) => {
                     let place = &self.returns[pc as usize];
                     if place.expected.load(Relaxed) == 0 {
@@ -481,40 +579,86 @@ impl Native {
                 }
             }
         }
+        self.size.fetch_add(size, Relaxed);
+        Some(())
     }
-}
 
-impl Drop for Native {
-    fn drop(&mut self) {
-        let maker = self.maker.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(module) = maker.module.take() {
-            // SAFETY: `self` has the only addresses of the code, and nobody runs it now.
-            unsafe { module.free_memory() };
+    /// The addresses in this are good as long as `Native` is there, without which no code runs.
+    fn tables(&self) -> Tables {
+        let find = match self.story.layout().version {
+            3 => Find {
+                address: find::<true, false>,
+                value: find::<true, true>,
+                scan,
+            },
+            _ => Find {
+                address: find::<false, false>,
+                value: find::<false, true>,
+                scan,
+            },
+        };
+        Tables {
+            entries: self.entries.as_ptr() as i64,
+            returns: self.returns.as_ptr() as i64,
+            routines: self.routines.as_ptr() as i64,
+            find,
         }
     }
 }
 
 impl Maker {
-    fn finish(&mut self) -> Option<u64> {
-        let module = self.module.as_mut()?;
+    /// None if there is no translator for this platform.
+    fn new() -> Option<Maker> {
+        if cfg!(target_endian = "big") || cfg!(not(target_pointer_width = "64")) {
+            return None;
+        }
+        let mut flags = settings::builder();
+        let verify = cfg!(debug_assertions).to_string();
+        for (name, value) in [
+            ("use_colocated_libcalls", "false"),
+            ("is_pic", "false"),
+            ("opt_level", "speed"),
+            ("enable_verifier", &verify),
+            ("enable_probestack", "false"),
+            ("unwind_info", "false"),
+            // Tail calls rely on them.
+            ("preserve_frame_pointers", "true"),
+        ] {
+            flags.set(name, value).ok()?;
+        }
+        let isa = cranelift::native::builder().ok()?;
+        let isa = isa.finish(settings::Flags::new(flags)).ok()?;
+        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        let room = ArenaMemoryProvider::new_with_size(ROOM).ok()?;
+        builder.memory_provider(Box::new(room));
+        let module = JITModule::new(builder);
+        Some(Maker {
+            context: module.make_context(),
+            module,
+            builder: FunctionBuilderContext::new(),
+            count: 0,
+        })
+    }
+
+    /// The address and the size of the function in `context`.
+    fn finish(&mut self) -> Option<(u64, usize)> {
+        let module = &mut self.module;
         let signature = &self.context.func.signature;
         let name = format!("{}", self.count);
         self.count += 1;
         let id = module
             .declare_function(&name, Linkage::Local, signature)
             .ok()?;
-        let made = module.define_function(id, &mut self.context);
-        let code = self.context.compiled_code();
-        self.size += code.map_or(0, |code| code.code_buffer().len());
+        module.define_function(id, &mut self.context).ok()?;
+        let size = self.context.compiled_code()?.code_buffer().len();
         module.clear_context(&mut self.context);
-        made.ok()?;
         module.finalize_definitions().ok()?;
-        Some(module.get_finalized_function(id) as u64)
+        Some((module.get_finalized_function(id) as u64, size))
     }
 
     /// The function that takes the native calling convention to that of regions.
     fn enter(&mut self) -> Option<u64> {
-        let target = self.module.as_ref()?.target_config();
+        let target = self.module.target_config();
         let mut own = Signature::new(target.default_call_conv);
         own.params = vec![AbiParam::new(types::I64); 6];
         self.context.func.signature = own;
@@ -534,12 +678,12 @@ impl Maker {
         b.ins().return_(&[]);
         b.seal_all_blocks();
         b.finalize(target);
-        self.finish()
+        self.finish().map(|(address, _)| address)
     }
 
-    fn region(&mut self, region: &Region, claim: &dyn Fn(u32, u8) -> bool) -> Option<u64> {
+    fn region(&mut self, region: &Region, claim: &dyn Fn(u32, u8) -> bool) -> Option<(u64, usize)> {
         region.entries().next()?;
-        let target = self.module.as_ref()?.target_config();
+        let target = self.module.target_config();
         self.context.func.signature = signature();
         let b = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
         region.build(b, target, claim);

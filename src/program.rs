@@ -2,14 +2,17 @@
 use crate::{
     Insn, Op, Operand, Story, Target,
     layout::{Error, Layout, Memory},
-    native::{HOT, Native},
+    native::{HOT, Native, READY},
     opcode::number,
     snapshot::{Page, pages},
 };
 use std::{
     collections::HashMap,
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU16, Ordering::Relaxed},
+    },
 };
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -48,6 +51,25 @@ pub(crate) struct Code {
     pub handler: u16,
     pub op: Op,
     pub store: Option<u8>,
+}
+
+/// An instruction and the times that the interpreter came to it, as far as they matter.
+pub(crate) struct Known {
+    pub code: Code,
+    pub count: AtomicU16,
+}
+
+impl Known {
+    pub fn new(code: Code) -> Known {
+        let count = AtomicU16::new(0);
+        Known { code, count }
+    }
+
+    /// Whether machine code can start here.
+    #[inline(always)]
+    pub fn has_code(&self) -> bool {
+        self.count.load(Relaxed) == READY
+    }
 }
 
 /// The address of a global variable. One beyond the window becomes its last byte, where no word is.
@@ -178,7 +200,7 @@ pub(crate) struct Lazy<T> {
 }
 
 /// The instructions that are known of a program without a cache.
-pub(crate) static NONE: Lazy<Code> = Lazy {
+pub(crate) static NONE: Lazy<Known> = Lazy {
     base: 0,
     items: Vec::new(),
 };
@@ -214,7 +236,7 @@ impl<T> Lazy<T> {
 
 /// What is decoded once. All addresses are those of static and high memory.
 pub(crate) struct Cache {
-    pub code: Lazy<Code>,
+    pub code: Arc<Lazy<Known>>,
     /// Texts, valid while `tables` are as in the story.
     pub texts: Lazy<Box<str>>,
     /// The parts of dynamic memory that give text its meaning.
@@ -226,7 +248,7 @@ pub(crate) struct Cache {
 
 /// A story in the form in which machines run it.
 pub struct Program {
-    story: Story,
+    story: Arc<Story>,
     pub(crate) cache: Option<Cache>,
     pub(crate) native: Option<Native>,
     /// The hash of the story, which tells whether a snapshot is of the same one.
@@ -245,8 +267,7 @@ impl Program {
     /// A program whose code becomes machine code after an instruction has run this many times. Less
     /// is better for many turns and more for few.
     pub fn compiled(story: Story, after: u16) -> Arc<Program> {
-        let native = Native::new(&story, after);
-        Program::cached(story, native)
+        Program::cached(story, Some(after))
     }
 
     /// A program that never becomes machine code.
@@ -254,7 +275,8 @@ impl Program {
         Program::cached(story, None)
     }
 
-    fn cached(story: Story, native: Option<Native>) -> Arc<Program> {
+    fn cached(story: Story, after: Option<u16>) -> Arc<Program> {
+        let story = Arc::new(story);
         let layout = *story.layout();
         let range = layout.static_base.min(layout.length)..layout.length;
         let text = story.texts();
@@ -262,8 +284,10 @@ impl Program {
             let end = (at + size).min(range.start);
             (at < end).then_some(at as usize..end as usize)
         };
+        let code = Arc::new(Lazy::new(range.clone()));
+        let native = after.map(|after| Native::new(&story, &code, after));
         let cache = Cache {
-            code: Lazy::new(range.clone()),
+            code,
             texts: Lazy::new(range.clone()),
             tables: merge(text.tables().filter_map(changing).collect()),
             words: Some(layout.dictionary)
@@ -275,24 +299,10 @@ impl Program {
 
     /// A program that decodes every instruction and text each time it runs.
     pub fn uncached(story: Story) -> Arc<Program> {
-        Program::with(story, None, None)
+        Program::with(Arc::new(story), None, None)
     }
 
-    /// The instruction at an address that cannot change.
-    pub(crate) fn code(&self, pc: u32) -> Option<Code> {
-        let code = &self.cache.as_ref()?.code;
-        if !code.covers(pc) {
-            return None;
-        }
-        let make = || {
-            let (memory, layout) = (self.story.memory(), self.story.layout());
-            let insn = crate::decode::decode_in(memory, layout, pc).ok()?;
-            Some(Code::new(&insn, memory, layout))
-        };
-        code.get(pc).copied().or_else(make)
-    }
-
-    fn with(story: Story, cache: Option<Cache>, native: Option<Native>) -> Arc<Program> {
+    fn with(story: Arc<Story>, cache: Option<Cache>, native: Option<Native>) -> Arc<Program> {
         let checksum = story.checksum();
         let layout = story.layout();
         let length = layout.length as usize;
@@ -309,7 +319,13 @@ impl Program {
 
     /// The bytes of machine code that have been made for the story.
     pub fn machine_code(&self) -> usize {
-        self.native.as_ref().map_or(0, Native::size)
+        self.native.as_ref().map_or(0, |native| native.size())
+    }
+
+    /// Wait until all code that is hot now has become machine code.
+    #[doc(hidden)]
+    pub fn settle(&self) {
+        self.native.iter().for_each(Native::settle);
     }
 
     pub fn story(&self) -> &Story {

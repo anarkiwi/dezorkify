@@ -22,6 +22,8 @@ fn story(bytes: &[u8]) -> Option<Story> {
 /// Two machines that must agree.
 struct Pair {
     program: Arc<Program>,
+    /// Whether to wait for machine code before each run, and not to run while it is made.
+    settled: bool,
     fast: Machine,
     slow: Machine,
 }
@@ -34,6 +36,7 @@ impl Pair {
         Some(Pair {
             fast: machine(fast.clone()),
             program: fast,
+            settled: true,
             slow: machine(slow),
         })
     }
@@ -57,6 +60,9 @@ impl Pair {
 
     #[track_caller]
     fn run(&mut self, budget: u64) -> Stop {
+        if self.settled {
+            self.program.settle();
+        }
         let stop = self.fast.run(&mut (), budget);
         assert_eq!(stop, self.slow.run(&mut (), budget));
         stop
@@ -113,8 +119,11 @@ impl Pair {
 }
 
 fn agree(bytes: &[u8], after: u16, seed: u64, steps: u64) {
-    if let Some(mut pair) = Pair::new(bytes, after, seed as u32) {
-        pair.play(&mut StdRng::seed_from_u64(seed), steps);
+    for settled in [true, false] {
+        if let Some(mut pair) = Pair::new(bytes, after, seed as u32) {
+            pair.settled = settled;
+            pair.play(&mut StdRng::seed_from_u64(seed), steps);
+        }
     }
 }
 
@@ -270,6 +279,8 @@ fn threads_that_compile_at_once() {
         for after in [0, 1, 5, 50, 500].repeat(3) {
             let fast = Program::compiled(story(bytes).unwrap(), after);
             assert!(run(&fast) == expected);
+            fast.settle();
+            assert!(fast.machine_code() > 0);
             assert!(run(&fast) == expected);
         }
     }
@@ -294,8 +305,9 @@ fn published_stories() {
     ];
     for id in ids {
         let bytes = std::fs::read(cached(id)).unwrap();
-        for after in [1, 100] {
+        for (after, settled) in [(1, true), (100, true), (1, false), (100, false)] {
             let mut pair = Pair::new(&bytes, after, 1).unwrap();
+            pair.settled = settled;
             let mut rng = StdRng::seed_from_u64(after.into());
             let mut line = words.iter().cycle();
             for _ in 0..120 {

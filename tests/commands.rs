@@ -164,6 +164,9 @@ fn bench_reports_rates() {
         let steps = rate["instructions_per_second"].as_f64().unwrap();
         assert_eq!(steps > 0.0, rate["name"] != "restore");
     }
+    let interpreted = ["--turns=10", "--threads=2", "--json", "--interpreted"];
+    let run = Files::new("c\nr\nq\nc\n").run("bench", "play", &interpreted);
+    assert_eq!(lines(&run)[0]["rates"].as_array().unwrap().len(), 3);
     // Without inputs the turn before the first is repeated.
     let run = Files::new("").run("bench", "play", &["--turns=3", "--threads=1", "--no-text"]);
     let text = String::from_utf8(run.stdout).unwrap();
