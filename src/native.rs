@@ -251,7 +251,7 @@ extern "C" fn scan(core: &Core, value: u64, table: u64, count: u64, limits: u64)
 /// Where a return goes on. Machine code reads `expected` first.
 #[repr(C)]
 struct Return {
-    /// Has the form of `Native::entries`
+    /// Has the form of `Places::entries`
     entry: AtomicU64,
     /// `Resume::expected`, or 0 if there is no code.
     expected: AtomicU32,
@@ -278,6 +278,17 @@ pub(crate) const READY: u16 = u16::MAX;
 /// The memory for machine code. When it is used up, no more is made.
 const ROOM: usize = 128 << 20;
 
+/// Where the code is. The thread makes these large tables, so that opening a program does not wait
+/// for their memory and a program without hot code has none.
+struct Places {
+    /// The address of an `Enter`.
+    enter: u64,
+    /// The address of a region and the number of the entry above `ADDRESS` bits, or 0, by address in
+    /// the story up to and including its length.
+    entries: Box<[AtomicU64]>,
+    returns: Box<[Return]>,
+}
+
 /// The machine code of a program, which is over when this is dropped.
 pub(crate) struct Native(Arc<Shared>);
 
@@ -286,11 +297,10 @@ pub(crate) struct Shared {
     story: Arc<Story>,
     /// The instructions that have run.
     known: Arc<Lazy<Known>>,
-    /// The address of a region and the number of the entry above `ADDRESS` bits, or 0, by address in
-    /// the story up to and including its length.
-    entries: Box<[AtomicU64]>,
-    returns: Box<[Return]>,
-    /// The number of locals plus 1 with which an address runs, or 0 if it is open.
+    /// None until the thread is ready to make code.
+    places: OnceLock<Places>,
+    /// The number of locals plus 1 with which an address runs, or 0 if it is open. By address in the
+    /// story up to and including its length.
     locals: Box<[AtomicU8]>,
     /// The addresses that wait for code, a bit each.
     asked: Box<[AtomicU64]>,
@@ -298,8 +308,6 @@ pub(crate) struct Shared {
     owners: Box<[AtomicU32]>,
     /// `pack` of the routines that calls by a variable have found, by packed address.
     routines: Box<[AtomicU32]>,
-    /// The address of an `Enter`, which is there before any entry.
-    enter: AtomicU64,
     /// The count from which an instruction is hot, and the visits that one stands for.
     hot: u16,
     stride: u16,
@@ -342,13 +350,11 @@ impl Native {
         Native(Arc::new(Shared {
             story: story.clone(),
             known: known.clone(),
-            entries: zeroed(count),
-            returns: zeroed(count),
+            places: OnceLock::new(),
             locals: zeroed(count),
             asked: zeroed(count.div_ceil(64)),
             owners: zeroed(count),
             routines: zeroed(WINDOW),
-            enter: AtomicU64::new(0),
             hot,
             // Odd, so that a loop does not keep in step with it.
             stride: (hot / SAMPLES) | 1,
@@ -368,9 +374,9 @@ impl Native {
         if let Some(known) = known {
             let old = known.count.load(Relaxed);
             // A thread that counts can overwrite the mark of code that has just been made.
-            let new = match self.entries[pc as usize].load(Relaxed) {
-                0 => old.saturating_add(self.stride).min(READY - 1),
-                _ => READY,
+            let new = match self.has_entry(pc) {
+                false => old.saturating_add(self.stride).min(READY - 1),
+                true => READY,
             };
             // Other threads read what is next to the count.
             if new != old {
@@ -430,6 +436,11 @@ impl Drop for Native {
 }
 
 impl Shared {
+    fn has_entry(&self, pc: u32) -> bool {
+        let places = self.places.get();
+        places.is_some_and(|places| places.entries[pc as usize].load(Relaxed) != 0)
+    }
+
     /// Tell the thread about what was stored before. It sees that when it looks next, or it is not
     /// there yet and sees it when it starts.
     fn wake(&self) {
@@ -463,11 +474,17 @@ impl Shared {
         let run = AssertUnwindSafe(|| {
             maker = Maker::new();
             let maker = maker.as_mut()?;
-            self.enter.store(maker.enter()?, Relaxed);
+            let enter = maker.enter()?;
+            let count = self.locals.len();
+            let places = self.places.get_or_init(|| Places {
+                enter,
+                entries: zeroed(count),
+                returns: zeroed(count),
+            });
             while !self.closed.load(Acquire) {
                 match self.hottest() {
                     Some(pc) => {
-                        self.make(maker, pc)?;
+                        self.make(maker, places, pc)?;
                         self.asked[pc as usize / 64].fetch_and(!(1 << (pc % 64)), Release);
                     }
                     None => thread::park(),
@@ -493,7 +510,10 @@ impl Shared {
     /// stack. False if there is none.
     #[inline(always)]
     pub fn run(&self, core: &mut Core, pc: u32, top: u16, steps: u64) -> bool {
-        let Some(entry) = self.entries.get(pc as usize).map(|e| e.load(Acquire)) else {
+        let Some(places) = self.places.get() else {
+            return false;
+        };
+        let Some(entry) = places.entries.get(pc as usize).map(|e| e.load(Acquire)) else {
             return false;
         };
         let [first, ..] = core.calls[..] else {
@@ -508,10 +528,9 @@ impl Shared {
         }
         let place = last as u64 * RECORD as u64;
         let (frame, top) = (2 * u64::from(locals), 2 * u64::from(top));
-        let enter = self.enter.load(Relaxed);
-        // SAFETY: `Maker::enter` made a function with these parameters. It was stored before the
-        // entry that has been read. It is not freed before `Native` is dropped, which this borrows.
-        let enter = unsafe { std::mem::transmute::<u64, Enter>(enter) };
+        // SAFETY: `Maker::enter` made a function with these parameters. It is not freed before
+        // `Native` is dropped, which this borrows.
+        let enter = unsafe { std::mem::transmute::<u64, Enter>(places.enter) };
         enter(core, entry, frame, top, steps, place);
         core.calls.count = core.call / RECORD as u64 + 1;
         true
@@ -523,7 +542,7 @@ impl Shared {
 
     /// Let calls by a variable go to a routine.
     pub fn know(&self, routine: u16, header: Header) {
-        let there = (header.entry as usize) < self.entries.len();
+        let there = (header.entry as usize) < self.locals.len();
         let (place, packed) = (&self.routines[usize::from(routine)], header.pack());
         if there
             && header.zero
@@ -543,15 +562,15 @@ impl Shared {
     }
 
     /// Make the code for a request. None if no more can be made.
-    fn make(&self, maker: &mut Maker, pc: u32) -> Option<()> {
+    fn make(&self, maker: &mut Maker, places: &Places, pc: u32) -> Option<()> {
         let locals = self.locals[pc as usize].load(Relaxed).wrapping_sub(1);
-        if self.entries[pc as usize].load(Relaxed) != 0 {
+        if self.has_entry(pc) {
             return Some(());
         }
         // Code that has not run is not worth the time, and some of it is not code.
         let wanted = |pc: u32| {
             let run = self.known.get(pc).is_some();
-            run && self.entries[pc as usize].load(Relaxed) == 0 && self.claim(pc, locals)
+            run && !self.has_entry(pc) && self.claim(pc, locals)
         };
         let values = match self.story.layout().version {
             ..5 => 2 * u32::from(locals),
@@ -561,7 +580,7 @@ impl Shared {
         let region = Region::new(
             &self.story,
             &self.known,
-            self.tables(),
+            self.tables(places),
             starts,
             locals,
             wanted,
@@ -574,12 +593,12 @@ impl Shared {
             let entry = code | number << ADDRESS;
             match resume {
                 None => {
-                    self.entries[pc as usize].store(entry, Release);
+                    places.entries[pc as usize].store(entry, Release);
                     let known = self.known.get(pc);
                     known.inspect(|known| known.count.store(READY, Relaxed));
                 }
                 Some(resume) => {
-                    let place = &self.returns[pc as usize];
+                    let place = &places.returns[pc as usize];
                     if place.expected.load(Relaxed) == 0 {
                         place.entry.store(entry, Release);
                         place.expected.store(resume.expected, Release);
@@ -592,7 +611,7 @@ impl Shared {
     }
 
     /// The addresses in this are good as long as `Native` is there, without which no code runs.
-    fn tables(&self) -> Tables {
+    fn tables(&self, places: &Places) -> Tables {
         let find = match self.story.layout().version {
             3 => Find {
                 address: find::<true, false>,
@@ -606,8 +625,8 @@ impl Shared {
             },
         };
         Tables {
-            entries: self.entries.as_ptr() as i64,
-            returns: self.returns.as_ptr() as i64,
+            entries: places.entries.as_ptr() as i64,
+            returns: places.returns.as_ptr() as i64,
             routines: self.routines.as_ptr() as i64,
             find,
         }
