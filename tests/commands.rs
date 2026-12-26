@@ -81,6 +81,9 @@ fn run_prints_each_stop_as_json() {
     assert_eq!(names, ["line", "line", "fault"]);
     assert_eq!(stops[0]["text"], "ready\n>");
     assert_eq!(stops[0]["timer"]["tenths"], 10);
+    let room = |n: usize| (stops[n]["room"].as_u64(), stops[n]["typed"].as_u64());
+    assert_eq!((room(0), room(2)), ((Some(60), Some(0)), (None, None)));
+    assert_eq!(stops[0]["windows"], Value::Array(vec![]));
     assert!(stops[0]["error"].is_null() && stops[0]["upper"] == Value::Array(vec![]));
     assert!(stops[0]["steps"].as_u64() < stops[1]["steps"].as_u64());
     let error = stops[2]["error"].as_str().unwrap();
@@ -118,6 +121,26 @@ fn run_takes_keys_and_a_budget() {
         (stops.len(), &stops[0]["stop"], &stops[0]["steps"]),
         (1, &"budget".into(), &5.into())
     );
+}
+
+#[test]
+fn run_refuses_a_line_that_is_too_long() {
+    let run = Files::new(&"x".repeat(61)).run("run", "play", &[]);
+    assert_eq!(run.status.code(), Some(1));
+    let error = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(
+        error,
+        "error: the line has more letters than there is room for\n"
+    );
+}
+
+#[test]
+fn run_prints_the_windows_of_version_6() {
+    let files = Files::new("w\nq\n");
+    std::fs::write(files.path("keys"), play::compile("keys", 6)).unwrap();
+    let stops = lines(&files.run("run", "keys", &["--json"]));
+    let windows = serde_json::json!([[1, "Hi"], [0, "2 7\n"]]);
+    assert_eq!(stops[1]["windows"], windows);
 }
 
 #[test]

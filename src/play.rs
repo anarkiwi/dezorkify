@@ -57,6 +57,9 @@ struct Report {
     steps: u64,
     text: String,
     upper: Vec<String>,
+    windows: Vec<(u8, String)>,
+    room: Option<u8>,
+    typed: Option<u8>,
     timer: Option<Timer>,
     error: Option<String>,
 }
@@ -100,19 +103,26 @@ pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<
         let stop = machine.run(&mut (), options.budget);
         let output = machine.take_output();
         let (name, timer) = match stop {
-            Stop::Line { timer } => ("line", timer),
+            Stop::Line { timer, .. } => ("line", timer),
             Stop::Key { timer } => ("key", timer),
             Stop::Quit => ("quit", None),
             Stop::Budget | Stop::Observer => ("budget", None),
             Stop::Fault(_) => ("fault", None),
         };
         if options.json {
+            let (room, typed) = match stop {
+                Stop::Line { room, typed, .. } => (Some(room), Some(typed)),
+                _ => (None, None),
+            };
             let report = Report {
                 stop: name,
                 pc: machine.pc(),
                 steps: machine.steps(),
                 text: output.text,
                 upper: output.upper,
+                windows: output.windows,
+                room,
+                typed,
                 timer: timer.map(|t| Timer {
                     tenths: t.tenths,
                     routine: t.routine,
@@ -225,9 +235,8 @@ pub fn bench(options: &Bench, story: Story, out: &mut impl Write) -> Result<(), 
     let jobs: Vec<Job> = turns
         .iter()
         .map(|(from, input)| Job {
-            from,
             input: input.clone(),
-            seed: None,
+            ..Job::new(from)
         })
         .collect();
     let pool = rayon::ThreadPoolBuilder::new()

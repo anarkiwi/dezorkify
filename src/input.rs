@@ -22,6 +22,20 @@ impl Machine {
                     .any(|k| [key, 255].contains(k))
     }
 
+    /// The letters that a text buffer has room for and those that it has. From version 5 a count
+    /// precedes the text, and new text follows what is there. Before, a 0 ends the text and has to
+    /// fit.
+    pub(crate) fn room(&self, text: u16) -> (u8, u8) {
+        let byte = |at: u16| self.memory().get(usize::from(at)).copied().unwrap_or(0);
+        match (self.layout.version, byte(text)) {
+            (..5, size) => (size.saturating_sub(1), 0),
+            (_, size) => {
+                let typed = byte(text.wrapping_add(1));
+                (size.saturating_sub(typed), typed)
+            }
+        }
+    }
+
     /// Keep a line in lower case for the next run.
     pub(crate) fn set_line(&mut self, text: &str) {
         let mut line = take(&mut self.state.line);
@@ -114,16 +128,15 @@ impl Machine {
 
     /// Write a line to the text buffer, or erase what is there.
     fn write_line(&mut self, o: &mut Events, text: u16, line: Option<&Vec<u8>>) -> Step<()> {
-        let size = u16::from(self.byte(o, text)?);
-        // From version 5 a count precedes the text, and new text follows what an earlier input
-        // left. Before, a 0 ends the text and has to fit.
+        self.byte(o, text)?;
         let counted = self.layout.version >= 5;
-        let (start, first, room) = match (counted, line) {
-            (false, _) => (1, 0, size.saturating_sub(1)),
-            (true, None) => (2, 0, 0),
-            (true, _) => (2, self.byte(o, text.wrapping_add(1))?.into(), size),
+        let (start, first) = match (counted, line) {
+            (false, _) => (1, 0),
+            (true, None) => (2, 0),
+            (true, _) => (2, self.byte(o, text.wrapping_add(1))?.into()),
         };
-        let room = usize::from(room.saturating_sub(first));
+        // A change of memory since the line was given can have left less room.
+        let room = self.room(text).0.into();
         let new = line.map_or(&[][..], |line| &line[..line.len().min(room)]);
         let start = text.wrapping_add(start);
         for (n, &c) in (first..).zip(new) {

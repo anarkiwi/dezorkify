@@ -30,7 +30,7 @@ impl Default for Config {
             seed: 1,
             columns: 80,
             rows: 24,
-            interpreter: 1,
+            interpreter: 6,
             interpreter_version: b'F',
             text: true,
         }
@@ -50,13 +50,18 @@ pub enum Input {
     Timeout,
 }
 
-/// Why an input or a snapshot is refused.
+/// Why an input, a snapshot or a change of memory is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ThisError)]
 pub enum InputError {
     #[error("the story does not wait for such an input")]
     Unexpected,
     #[error("the snapshot is of another story")]
     Story,
+    /// See `room` of `Stop::Line`.
+    #[error("the line has more letters than there is room for")]
+    Long,
+    #[error("the address is not in dynamic memory")]
+    Address,
 }
 
 /// Why a run ended.
@@ -65,6 +70,10 @@ pub enum Stop {
     /// The story waits for a line.
     Line {
         timer: Option<Timer>,
+        /// The number of letters that can be added.
+        room: u8,
+        /// The number of letters that are in the text buffer and precede the new ones.
+        typed: u8,
     },
     /// The story waits for a key.
     Key {
@@ -136,6 +145,8 @@ pub struct Output {
     pub upper: Vec<String>,
     /// The text of output stream 2.
     pub transcript: String,
+    /// In version 6 the text of all windows with their numbers, in the order of printing.
+    pub windows: Vec<(u8, String)>,
 }
 
 /// A routine that runs.
@@ -191,6 +202,8 @@ pub(crate) struct Random {
     state: u32,
     /// The length of a sequence that counts, and the next of it.
     sequence: Option<(u16, u16)>,
+    /// What the next draws give instead, the last first.
+    chosen: Vec<u16>,
 }
 
 impl Random {
@@ -200,12 +213,13 @@ impl Random {
             seed,
             state: seed,
             sequence: None,
+            chosen: Vec::new(),
         }
     }
 
     /// Start again from the seed.
     pub fn reset(&mut self) {
-        *self = Random::new(self.seed);
+        (self.state, self.sequence) = (self.seed, None);
     }
 
     /// Seed by a number, of which a small one starts a sequence that counts to it.
@@ -217,6 +231,9 @@ impl Random {
     }
 
     pub fn draw(&mut self, range: u16) -> u16 {
+        if let Some(chosen) = self.chosen.pop() {
+            return chosen.wrapping_sub(1) % range + 1;
+        }
         let value = match &mut self.sequence {
             Some((length, next)) => {
                 let value = *next;
@@ -279,10 +296,9 @@ pub(crate) enum Interrupted {
     Print { text: String, next: u32 },
 }
 
-/// What a run depends on besides the state of play.
+/// What a run depends on besides the state of play and random numbers.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct State {
-    pub random: Random,
     pub status: Status,
     pub pending: Option<Pending>,
     pub interrupted: Vec<Interrupted>,
@@ -318,6 +334,7 @@ pub struct Machine {
     base: u16,
     pub(crate) calls: Vec<Call>,
     pub(crate) pc: u32,
+    pub(crate) random: Random,
     pub(crate) state: State,
     pub(crate) undo: VecDeque<Undo>,
     pub(crate) upper: Cells,
@@ -357,8 +374,8 @@ impl Machine {
             base: 0,
             calls: Vec::new(),
             pc: 0,
+            random: Random::new(config.seed),
             state: State {
-                random: Random::new(config.seed),
                 status: Status::Ready,
                 pending: None,
                 interrupted: Vec::new(),
@@ -500,7 +517,10 @@ impl Machine {
                     routine: self.layout.routine(routine),
                 });
                 match pending.and_then(|p| p.line) {
-                    Some(_) => Stop::Line { timer },
+                    Some((text, _)) => {
+                        let (room, typed) = self.room(text);
+                        Stop::Line { timer, room, typed }
+                    }
                     None => Stop::Key { timer },
                 }
             }
@@ -525,8 +545,12 @@ impl Machine {
             (Input::Timeout, Pending { timer: Some(_), .. }) => Answer::Timeout,
             _ => return Err(InputError::Unexpected),
         };
-        if let Input::Line(text) | Input::Ended(text, _) = input {
-            self.set_line(text);
+        if let (Input::Line(line) | Input::Ended(line, _), Some((text, _))) = (input, pending.line)
+        {
+            if line.chars().count() > self.room(text).0.into() {
+                return Err(InputError::Long);
+            }
+            self.set_line(line);
         }
         self.state.status = Status::Answered(answer);
         Ok(())
@@ -534,7 +558,26 @@ impl Machine {
 
     /// Draw random numbers as if this seed had been given at the start.
     pub fn reseed(&mut self, seed: u32) {
-        self.state.random = Random::new(seed);
+        self.random.seed = seed.max(1);
+        self.random.reset();
+    }
+
+    /// Give the results of the next draws, which leave the generator as it is. Draws that are left
+    /// from an earlier call are dropped. A result out of range is taken modulo the range.
+    pub fn choose(&mut self, draws: &[u16]) {
+        self.random.chosen.clear();
+        self.random.chosen.extend(draws.iter().rev());
+    }
+
+    /// Change dynamic memory. Nothing changes if any of it is outside.
+    pub fn poke(&mut self, address: u32, bytes: &[u8]) -> Result<(), InputError> {
+        let at = address as usize;
+        let place = self.memory[..self.dynamic].get_mut(at..at.saturating_add(bytes.len()));
+        place.ok_or(InputError::Address)?.copy_from_slice(bytes);
+        if !bytes.is_empty() {
+            self.changed[at / PAGE..=(at + bytes.len() - 1) / PAGE].fill(true);
+        }
+        Ok(())
     }
 
     /// What was printed since the last call, and the upper window.

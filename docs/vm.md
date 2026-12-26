@@ -139,7 +139,7 @@ These rules let an observer keep the last writer of each address and the stack o
 
 ## Command
 
-`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. A fault gives exit status 1. The end of the inputs ends the run.
+`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
 
 `dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--json]` plays the inputs once, then repeats each turn from its snapshot by `run_batch` and reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 

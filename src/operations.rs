@@ -160,7 +160,7 @@ impl Machine {
     }
 
     fn random(&mut self, o: &mut Events, range: i16) -> u16 {
-        let random = &mut self.state.random;
+        let random = &mut self.random;
         let mut value = 0;
         match range {
             1.. => value = random.draw(range as u16),
