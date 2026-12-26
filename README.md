@@ -56,11 +56,11 @@ deeper = turns.states[new].run(["n", "s"], goal=dz.Goal.word(program.info()["map
 print(deeper.stop == dz.Stop.GOAL)
 ```
 
-[docs/python.md](docs/python.md) has all of it, with a search as an example.
+[docs/python.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/python.md) has all of it, with a search as an example.
 
 ## Documents
 
-[docs/decoder.md](docs/decoder.md) specifies the decoder, the rules and the JSON, and [docs/vm.md](docs/vm.md) the machine.
+[docs/decoder.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/decoder.md) specifies the decoder, the rules and the JSON, and [docs/vm.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/vm.md) the machine.
 
 ## Tests
 
