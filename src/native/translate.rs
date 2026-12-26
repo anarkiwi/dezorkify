@@ -92,6 +92,8 @@ struct State {
     marked: Vec<u8>,
     /// The most that a value is, where that is known.
     bounds: Vec<(Value, i64)>,
+    /// Whether it is known that printed text has no effect.
+    silent: bool,
 }
 
 impl State {
@@ -106,6 +108,7 @@ impl State {
             globals: Vec::new(),
             marked: Vec::new(),
             bounds: Vec::new(),
+            silent: false,
         }
     }
 }
@@ -298,7 +301,8 @@ impl<'a> Region<'a> {
                 }
             }
             for to in ways {
-                if !plain {
+                // The interpreter comes back here, also after text that has an effect.
+                if !plain || frame == 0 && prints(code.op) {
                     self.joins.insert(to);
                 }
                 if !search.seen.insert(to) {
@@ -368,7 +372,9 @@ impl<'a> Region<'a> {
         let back = parent.map(|parent| (parent, next));
         match code.op {
             Op::Jump => vec![own(jump(code))],
-            Op::Ret | Op::Rtrue | Op::Rfalse | Op::RetPopped => back.into_iter().collect(),
+            Op::Ret | Op::Rtrue | Op::Rfalse | Op::RetPopped | Op::PrintRet => {
+                back.into_iter().collect()
+            }
             _ if branches(code.op) => {
                 let taken = match code.target {
                     to if to >= RETURN.start => back,
@@ -417,6 +423,8 @@ impl<'a> Region<'a> {
             }
             Op::Pull => constant && code.store.is_none() && writable(code.operands[0] as u8),
             Op::ScanTable => true,
+            _ if prints(code.op) => true,
+            Op::SetTextStyle | Op::BufferMode => self.layout.version != 6,
             _ => code.calls() && (!constant || code.callee().is_some()),
         };
         operands && store && known
@@ -630,6 +638,21 @@ fn branches(op: Op) -> bool {
             | Op::GetChild
             | Op::ScanTable
             | Op::CheckArgCount
+    )
+}
+
+/// Whether an instruction only prints, and at most returns then.
+fn prints(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Print
+            | Op::PrintRet
+            | Op::PrintAddr
+            | Op::PrintPaddr
+            | Op::PrintObj
+            | Op::PrintChar
+            | Op::PrintNum
+            | Op::NewLine
     )
 }
 
@@ -1486,6 +1509,25 @@ impl Build<'_, '_> {
                 state.done += 1;
                 return true;
             }
+            _ if prints(code.op) => {
+                self.print(state, code);
+                if code.op == Op::PrintRet {
+                    let leaving = self.leaving();
+                    let value = self.number(1);
+                    self.give_back(state.clone(), leaving, value);
+                    return false;
+                }
+                state.done += 1;
+                return true;
+            }
+            // They only change how text looks.
+            Op::SetTextStyle | Op::BufferMode => {
+                for n in 0..usize::from(code.count) {
+                    self.operand(state, code, n);
+                }
+                state.done += 1;
+                return true;
+            }
             Op::Or => {
                 let (a, b) = (operand!(0), operand!(1));
                 self.b.ins().bor(a, b)
@@ -1624,6 +1666,42 @@ impl Build<'_, '_> {
         }
         state.done += 1;
         true
+    }
+
+    /// Take the operands of an instruction that prints, if nothing comes of the text and it breaks no
+    /// rule.
+    fn print(&mut self, state: &mut State, code: &Code) {
+        let mut values = [None; 8];
+        for (n, value) in values.iter_mut().enumerate().take(code.count.into()) {
+            *value = Some(self.operand(state, code, n));
+        }
+        if !state.silent {
+            let heard = offset_of!(Core, heard) as i32;
+            let heard = (self.b.ins()).load(types::I64, TRUSTED, self.core, heard);
+            self.fail(heard);
+            state.silent = true;
+        }
+        let value = values[0].unwrap_or(self.core);
+        match code.op {
+            // The table of a story for characters beyond ASCII can be broken.
+            Op::PrintChar if self.constant(value).is_none_or(|c| c > 126) => {
+                let ascii = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThan, value, 126);
+                self.fail(ascii);
+            }
+            Op::PrintObj => {
+                let none = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
+                self.fail(none);
+                let place = if self.region.layout.version == 3 {
+                    7
+                } else {
+                    12
+                };
+                let place = self.object(state, value, place);
+                let table = self.word_at(place);
+                self.near_byte(table);
+            }
+            _ => {}
+        }
     }
 
     /// The address of an element of an array.

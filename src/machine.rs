@@ -449,6 +449,7 @@ impl Machine {
                 && place.is_some_and(Known::has_code)
             {
                 let most = (end - steps).min(i64::MAX as u64);
+                self.core.heard = self.listens().into();
                 if native.run(&mut self.core, self.pc, self.top, most) {
                     let ran = most - self.core.steps;
                     steps += ran;

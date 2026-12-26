@@ -158,6 +158,8 @@ pub(crate) struct Core {
     pub steps: u64,
     pub call: u64,
     pub pc: u64,
+    /// Whether printed text has an effect, which only the interpreter changes.
+    pub heard: u64,
 }
 
 impl Core {
@@ -174,6 +176,7 @@ impl Core {
             (&raw mut (*place).steps).write(0);
             (&raw mut (*place).call).write(0);
             (&raw mut (*place).pc).write(0);
+            (&raw mut (*place).heard).write(0);
             core.assume_init()
         }
     }
