@@ -351,7 +351,7 @@ impl Native {
             enter: AtomicU64::new(0),
             hot,
             // Odd, so that a loop does not keep in step with it.
-            stride: hot / SAMPLES | 1,
+            stride: (hot / SAMPLES) | 1,
             size: AtomicUsize::new(0),
             started: AtomicBool::new(false),
             thread: OnceLock::new(),
@@ -372,7 +372,10 @@ impl Native {
                 0 => old.saturating_add(self.stride).min(READY - 1),
                 _ => READY,
             };
-            known.count.store(new, Relaxed);
+            // Other threads read what is next to the count.
+            if new != old {
+                known.count.store(new, Relaxed);
+            }
             if old < self.hot && new >= self.hot {
                 self.ask(core, pc);
             }
@@ -521,8 +524,13 @@ impl Shared {
     /// Let calls by a variable go to a routine.
     pub fn know(&self, routine: u16, header: Header) {
         let there = (header.entry as usize) < self.entries.len();
-        if there && header.zero && self.claim(header.entry, header.locals) {
-            self.routines[usize::from(routine)].store(header.pack(), Relaxed);
+        let (place, packed) = (&self.routines[usize::from(routine)], header.pack());
+        if there
+            && header.zero
+            && place.load(Relaxed) != packed
+            && self.claim(header.entry, header.locals)
+        {
+            place.store(packed, Relaxed);
         }
     }
 
