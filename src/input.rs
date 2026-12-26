@@ -245,7 +245,7 @@ impl Machine {
         let texts = (0..count).map(|n| first + n * size);
         for text in texts.take_while(|&at| at < self.dynamic as u32) {
             self.reads(o, text, encoded_size);
-            if text == found.into() {
+            if text == u32::from(found) {
                 break;
             }
         }

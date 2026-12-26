@@ -1,9 +1,9 @@
 //! The commands that run a story.
-use clap::Args;
-use dezorkify::{
+use crate::{
     Config, Coverage, End, Input, Job, Machine, Observer, Program, Repeated, Snapshot, Stop, Story,
     run_batch,
 };
+use clap::Args;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -237,7 +237,7 @@ pub fn repeat(options: &Repeat, story: Story, out: &mut impl Write) -> Result<()
             end: End::Budget,
             last: from,
         },
-        _ => dezorkify::repeat(&program, &config, &from, &lines, key, turns, options.budget),
+        _ => crate::repeat(&program, &config, &from, &lines, key, turns, options.budget),
     };
     bar.finish_and_clear();
     for (n, turn) in found.turns.iter().enumerate() {

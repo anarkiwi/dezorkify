@@ -4,6 +4,7 @@
 mod audit;
 mod batch;
 mod claims;
+pub mod cli;
 mod decode;
 mod descend;
 mod dictionary;
@@ -22,7 +23,9 @@ mod repeat;
 mod report;
 mod screen;
 mod snapshot;
+mod states;
 mod text;
+mod turns;
 
 pub use audit::{Audit, Clash, Conflict, Finding, Names, audit, audit_with};
 pub use batch::{Job, Outcome, run_batch, run_batch_with};
@@ -36,12 +39,14 @@ pub use machine::{
 };
 pub use map::{Kind, Span};
 pub use object::{Object, Property};
-pub use observer::{Coverage, Observer};
+pub use observer::{Coverage, Observer, Pcs};
 pub use opcode::Op;
 pub use program::Program;
 pub use repeat::{End, Repeated, Turn, repeat};
 pub use report::Info;
 pub use snapshot::{Mask, Snapshot};
+pub use states::{Prompt, unique};
+pub use turns::{Goal, Plan, Row, Turns, run_turns};
 
 use layout::Memory;
 
