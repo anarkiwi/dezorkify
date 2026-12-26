@@ -496,8 +496,6 @@ impl Shared {
                     Some(pc) => {
                         self.make(maker, places, pc)?;
                         self.asked[pc as usize / 64].fetch_and(!(1 << (pc % 64)), Release);
-                        // A player may wait for this processor.
-                        thread::yield_now();
                     }
                     None => thread::park(),
                 }
@@ -647,9 +645,9 @@ impl Shared {
 }
 
 impl Maker {
-    /// None if there is no translator for this platform.
+    /// None if there is no translator for this platform. It is tested on this one alone.
     fn new() -> Option<Maker> {
-        if cfg!(target_endian = "big") || cfg!(not(target_pointer_width = "64")) {
+        if cfg!(not(target_arch = "x86_64")) {
             return None;
         }
         let mut flags = settings::builder();
