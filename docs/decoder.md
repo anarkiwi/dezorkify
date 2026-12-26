@@ -89,7 +89,22 @@ Calls through variables and jumps through variables are listed as `unresolved` a
 
 A sweep then looks for routines in the bytes from the lowest of the high memory mark and the first decoded routine to the end of the file that no decoded instruction covers. A candidate starts at an address that a packed address can name, with at most 15 locals. All paths from it decode, stay in the gap, do not overlap themselves in the middle of an instruction and end properly. The sweep takes the lowest candidate, goes on after its last instruction, and follows its calls. A routine carries its `basis`: `decoded` when it was reached from a root, `candidate` when only the sweep found it or a candidate calls it. A candidate can be data. `--no-sweep` leaves the sweep out.
 
+Text and code cannot share bytes. A string that code prints by a constant address is text from that address to its end, and the sweep finds no routine there. Where two claims meet, the one with the stronger ground stays: code and constants reached from a root, then those of routines that a constant in reached code or a word of data names, then those of other candidates. Two claims with the same ground both stay out of the listing of routines and are listed as a conflict. This repeats until nothing changes.
+
 An instruction that fails to decode on a path from a root ends that path and is listed in `errors`.
+
+## Audit
+
+`dezorkify audit STORY [--json]` and `audit` in the library account for every byte of the file from the header to its stated length. Each byte has one kind: header, a table that the Standard defines, other data, routine, text, padding, or unexplained. Padding is zeros or less than one packed unit before the next thing.
+
+| Finding | Meaning |
+| --- | --- |
+| Conflict | Two claims for the same bytes, a constant call to what is not a routine, a constant print of what is not text, or a jump into the middle of an instruction. The disassembly or the story is wrong there |
+| Stranded routine | Nothing that is used names it: neither code from the roots, nor data, nor a routine that is used. It can be unused code, a routine that is called by a computed address, or data |
+| Stranded text | As above, for a string between other strings |
+| Unexplained | Bytes that are none of these |
+
+Each finding has its address, its length and, for a conflict, the instructions that make the claims. A word that equals a packed address can be a plain number, so the audit gives the number of names of each kind and not a verdict. Conflicts are errors, and the command ends with exit code 1 when there are any. The others are hints.
 
 ## Commands
 
