@@ -94,6 +94,11 @@ pub(crate) fn signature() -> Signature {
     signature
 }
 
+/// The instructions for which a value waits for its place in memory at most. Each way out writes those
+/// that wait, and the translator moves there all that only leads to them. So this limits both the
+/// length of code and the frame.
+const WAIT: i64 = 16;
+
 /// What is known where an instruction starts.
 #[derive(Clone)]
 struct State {
@@ -106,6 +111,8 @@ struct State {
     /// The steps that were left at the start of the tree.
     steps: Value,
     done: i64,
+    /// `done` when `values` was last empty.
+    waits: i64,
     locals: [Option<Value>; 15],
     globals: Vec<(u16, Value)>,
     /// Pages that are marked as changed.
@@ -124,6 +131,7 @@ impl State {
             values: Vec::new(),
             steps,
             done: 0,
+            waits: 0,
             locals: [None; 15],
             globals: Vec::new(),
             marked: Vec::new(),
@@ -853,6 +861,11 @@ impl Build<'_, '_> {
             let Some(&Node { code, .. }) = self.region.nodes.get(&at) else {
                 return self.link(pc, state);
             };
+            if state.values.is_empty() {
+                state.waits = state.done;
+            } else if state.done - state.waits >= WAIT {
+                self.flush(&mut state);
+            }
             self.before = (at, state.clone());
             self.exit = None;
             if !self.instruction(&code, &mut state) {
@@ -925,6 +938,7 @@ impl Build<'_, '_> {
 
     /// Write the values of the evaluation stack.
     fn flush(&mut self, state: &mut State) {
+        state.waits = state.done;
         if state.sunk == 0 && state.values.is_empty() {
             return;
         }

@@ -3,9 +3,13 @@
 //! All `unsafe` code of the crate is here. It relies on what `translate` makes:
 //!
 //! * Code reads and writes only a `Core`, below `WINDOW` bytes of memory and `STACK` words after
-//!   checks, and the tables of its `Native`, which live as long as the code.
-//! * It runs with a call that has as many locals as its addresses are claimed for. The place of the
-//!   locals and the top have 16 bits, and what is written above the top is within `LOCALS` words.
+//!   checks, and the tables of its `Native`, which live as long as the code. What else it writes is
+//!   its frame, of which it touches each page in order, so that a stack that ends stops the process.
+//! * It is entered with a call that has as many locals as its addresses are claimed for. A call that it
+//!   makes has those of the routine header, and a return goes on only where `Return::expected` has
+//!   those of the caller.
+//! * The place of the locals and the top have 16 bits. The check of room covers what is pushed, and a
+//!   call writes fewer than `2 * LOCALS` words from the top.
 //! * It pops a call only if its last word is that of a call that compiled code has made or could
 //!   have made. The outermost call has no such word.
 //!
@@ -657,7 +661,9 @@ impl Maker {
             ("is_pic", "false"),
             ("opt_level", "speed"),
             ("enable_verifier", &verify),
-            ("enable_probestack", "false"),
+            // A frame can be larger than the page that guards the stack of a thread.
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
             ("unwind_info", "false"),
             // Tail calls rely on them.
             ("preserve_frame_pointers", "true"),

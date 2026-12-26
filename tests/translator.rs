@@ -2,9 +2,10 @@
 #[path = "common/play.rs"]
 mod play;
 use dezorkify::{Input, Machine, Program, Stop, Story};
-use play::{compile, seeded};
+use play::{compile, many_values, seeded};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{
+    os::unix::process::ExitStatusExt,
     process::Command,
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     thread,
@@ -162,5 +163,111 @@ fn without_memory_for_code() {
         Some(_) => plays_without_code(),
         // Less than the thread reserves.
         None => again("without_memory_for_code", "ulimit -v 120000"),
+    }
+}
+
+/// A stack of our own: bytes that nothing may change, a page that nobody may touch, and the stack.
+mod stack {
+    use super::*;
+    use std::{ffi::c_void, ptr::null_mut};
+
+    const BELOW: usize = 1 << 16;
+    const GUARD: usize = 1 << 12;
+    const SIZE: usize = 1 << 18;
+    const MARK: u8 = 0xaa;
+
+    struct Task {
+        machine: Machine,
+        end: usize,
+    }
+
+    /// Go down until the stack ends soon, and run.
+    #[inline(never)]
+    fn down(task: &mut Task) {
+        let here = std::hint::black_box([0u8; 64]);
+        match here.as_ptr() as usize > task.end {
+            true => down(task),
+            false => assert_eq!(task.machine.run(&mut (), 20_000), Stop::Budget),
+        }
+        std::hint::black_box(here);
+    }
+
+    extern "C" fn begin(task: *mut c_void) -> *mut c_void {
+        // SAFETY: `untouched` gives a task that lives until this thread has been joined.
+        down(unsafe { &mut *task.cast::<Task>() });
+        null_mut()
+    }
+
+    /// Run a machine with so many bytes of stack left. Whether nothing beyond the page has changed.
+    pub fn untouched(machine: Machine, left: usize) -> bool {
+        // SAFETY: the mapping is as large as all that is used of it and stays until the process ends.
+        unsafe {
+            let (all, access) = (BELOW + GUARD + SIZE, libc::PROT_READ | libc::PROT_WRITE);
+            let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            let first = libc::mmap(null_mut(), all, access, kind, -1, 0).cast::<u8>();
+            assert_ne!(first.cast(), libc::MAP_FAILED);
+            first.write_bytes(MARK, BELOW);
+            let guard = first.add(BELOW);
+            assert_eq!(libc::mprotect(guard.cast(), GUARD, libc::PROT_NONE), 0);
+            let bottom = guard.add(GUARD);
+            let mut task = Task {
+                machine,
+                end: bottom as usize + left,
+            };
+            let mut attributes = std::mem::zeroed();
+            assert_eq!(libc::pthread_attr_init(&mut attributes), 0);
+            let set = libc::pthread_attr_setstack(&mut attributes, bottom.cast(), SIZE);
+            assert_eq!(set, 0);
+            let mut thread = std::mem::zeroed();
+            let given = (&raw mut task).cast();
+            assert_eq!(
+                libc::pthread_create(&mut thread, &attributes, begin, given),
+                0
+            );
+            assert_eq!(libc::pthread_join(thread, null_mut()), 0);
+            let below = std::slice::from_raw_parts(first, BELOW);
+            below.iter().all(|&byte| byte == MARK)
+        }
+    }
+}
+
+/// Where a stack ends within machine code, the process ends and nothing else is written.
+#[test]
+fn a_stack_that_ends() {
+    if let Some(left) = std::env::var_os("LEFT") {
+        let mut bytes = vec![0; 0x400];
+        bytes[0] = 5;
+        for at in [0x06, 0x0e] {
+            bytes[at] = 4;
+        }
+        bytes[0x0d] = 0x40;
+        bytes.extend(many_values(400));
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        let program = Program::compiled(Story::new(bytes).unwrap(), 1);
+        let mut machine = Machine::new(program.clone(), seeded(1));
+        for _ in 0..4 {
+            machine.run(&mut (), 20_000);
+            program.settle();
+        }
+        assert!(program.machine_code() > 0);
+        let left = left.to_str().unwrap().parse().unwrap();
+        assert!(
+            stack::untouched(machine, left),
+            "bytes beyond the stack changed"
+        );
+        return;
+    }
+    for left in [2_500, 5_000, 8_000, 12_000, 20_000, 100_000] {
+        // Without a file of its memory when it ends.
+        let script = "ulimit -c 0; exec \"$0\" --exact a_stack_that_ends --test-threads=1";
+        let run = Command::new("sh")
+            .args(["-c", script])
+            .arg(std::env::current_exe().unwrap())
+            .env("LEFT", left.to_string())
+            .output()
+            .unwrap();
+        let ended = left < 100_000 && run.status.signal() == Some(libc::SIGSEGV);
+        let text = String::from_utf8_lossy(&run.stdout);
+        assert!(ended || run.status.success(), "{left}: {text}");
     }
 }

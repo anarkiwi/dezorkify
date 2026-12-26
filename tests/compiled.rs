@@ -412,6 +412,18 @@ fn code_is_as_long_as_the_story() {
     }
 }
 
+/// Values that wait on the stack are not written again at each way out.
+#[test]
+fn code_for_many_values_is_as_long_as_the_story() {
+    let size = |n: usize| {
+        let (stop, size) = in_steps(&small(0, &play::many_values(n), &[]), 8 * n as u64);
+        assert_eq!(stop, Stop::Budget);
+        size
+    };
+    let [a, b, c] = [50, 100, 200].map(size);
+    assert!(c - b < 3 * (b - a), "{a}, {b}, {c}");
+}
+
 /// Writes that begin in the header and go on beyond dynamic memory, wherever that ends.
 #[test]
 fn writes_at_the_end_of_dynamic_memory() {
