@@ -324,6 +324,13 @@ impl Machine {
         let shown = self.config.text && self.layout.version != 6;
         let screen = &mut self.state.screen;
         if screen.on {
+            if self.config.text && self.layout.version == 6 && !text.is_empty() {
+                let window = screen.window as u8;
+                match self.output.windows.last_mut() {
+                    Some((last, before)) if *last == window => before.push_str(text),
+                    _ => self.output.windows.push((window, text.into())),
+                }
+            }
             match screen.window {
                 0 if self.config.text => self.output.text.push_str(text),
                 0 => {}

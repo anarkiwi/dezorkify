@@ -20,7 +20,7 @@ mod screen;
 mod snapshot;
 mod text;
 
-pub use batch::{Job, Outcome, run_batch};
+pub use batch::{Job, Outcome, run_batch, run_batch_with};
 pub use decode::{Branch, Insn, Operand, Operands, Target, decode};
 pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disassemble_with};
 pub use dictionary::Word;
@@ -33,7 +33,7 @@ pub use observer::{Coverage, Observer};
 pub use opcode::Op;
 pub use program::Program;
 pub use report::Info;
-pub use snapshot::Snapshot;
+pub use snapshot::{Mask, Snapshot};
 
 use layout::Memory;
 

@@ -42,6 +42,8 @@ pub fn program(bytes: Vec<u8>) -> Arc<Program> {
 pub fn seeded(seed: u32) -> Config {
     Config {
         seed,
+        // As dfrotz has it.
+        interpreter: 1,
         ..Config::default()
     }
 }

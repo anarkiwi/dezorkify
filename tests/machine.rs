@@ -98,7 +98,10 @@ fn timers_run_while_a_line_is_pending() {
         }
         for _ in 0..2 {
             m.give(&Input::Timeout).unwrap();
-            let Stop::Line { timer: Some(timer) } = m.run(&mut (), BUDGET) else {
+            let Stop::Line {
+                timer: Some(timer), ..
+            } = m.run(&mut (), BUDGET)
+            else {
                 panic!()
             };
             assert_eq!(timer.tenths, 10);
@@ -178,11 +181,7 @@ fn snapshots_of_another_story_are_refused() {
     let before = m.snapshot();
     assert_eq!(m.restore(&other), Err(InputError::Story));
     assert!(m.snapshot() == before);
-    let job = Job {
-        from: &other,
-        input: None,
-        seed: None,
-    };
+    let job = Job::new(&other);
     let run = run_batch::<()>(&STORIES[0], &Config::default(), &[job], BUDGET);
     assert!(matches!(run[..], [Err(InputError::Story)]));
     let slow = Program::uncached(Story::new(compile("play", 3)).unwrap());
@@ -199,9 +198,9 @@ fn a_seed_can_replace_the_first() {
         assert_eq!(answer(&mut m, "r"), "117");
         assert_eq!(answer(&mut m, "r"), "174");
         let job = Job {
-            from: &from,
             input: Some(Input::Line("r".into())),
             seed: Some(9),
+            ..Job::new(&from)
         };
         let run = run_batch::<()>(p, &Config::default(), &[job], BUDGET);
         let text = &run[0].as_ref().unwrap().output.text;
@@ -411,13 +410,12 @@ fn batches_are_the_same_on_any_number_of_threads() {
         let second = second.snapshot();
         let jobs: Vec<Job> = (0..200)
             .map(|i| Job {
-                from: if i % 3 == 0 { &second } else { &first },
                 input: Some(if i == 50 {
                     Input::Key(1)
                 } else {
                     Input::Line(lines[i % lines.len()].into())
                 }),
-                seed: None,
+                ..Job::new(if i % 3 == 0 { &second } else { &first })
             })
             .collect();
         let run = |threads| {
@@ -481,7 +479,10 @@ proptest! {
             let mut m = Machine::new(Program::new(story), Config::default());
             for line in ["ball foo", "c", "f", "r", "m", "n"] {
                 match m.run(&mut (), 50_000) {
-                    Stop::Line { .. } => m.give(&Input::Line(line.into())).unwrap(),
+                    Stop::Line { room, .. } => {
+                        let fits = line.chars().take(room.into()).collect();
+                        m.give(&Input::Line(fits)).unwrap()
+                    }
                     Stop::Key { .. } => m.give(&Input::Key(13)).unwrap(),
                     _ => break,
                 }

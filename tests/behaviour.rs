@@ -195,6 +195,18 @@ fn modes_of_random() {
         p.0.reseed(0);
         assert_eq!(p.say('D'), dice(1));
         assert_eq!(p.say('0'), dice(1), "the new seed is the seed");
+        // Chosen draws outlast a new seed, a restart and a snapshot, and precede a sequence.
+        p.0.choose(&[9, 100, 101, 0, 8]);
+        assert_eq!(p.say('5'), "9 100 1 36 \n");
+        p.0.reseed(5);
+        p.press('R');
+        let from = p.0.snapshot();
+        p.0.choose(&[]);
+        assert_eq!(p.say('D'), dice(5));
+        p.0.restore(&from).unwrap();
+        let first = dice(5);
+        let rest: Vec<_> = first.split(' ').take(3).collect();
+        assert_eq!(p.say('D'), format!("8 {} \n", rest.join(" ")));
     });
 }
 
@@ -340,7 +352,8 @@ fn timers_call_from_the_input_instruction() {
 
 /// Give an input to a line prompt that the key `L` or `l` made, and return what the story prints.
 fn finish(p: &mut Player, key: char, input: Input) -> Result<(String, Log), InputError> {
-    assert_eq!(p.press(key).0, Stop::Line { timer: None });
+    let stop = p.press(key).0;
+    assert!(matches!(stop, Stop::Line { timer: None, .. }));
     let input = p.0.give(&input);
     input.map(|()| p.follow()).map(|(_, text, log)| (text, log))
 }
@@ -358,13 +371,25 @@ fn keys_that_end_a_line() {
         let written = log.written();
         assert!((line + 1..line + 6).all(|at| written.contains(&at)));
         assert!((parse + 1..parse + 6).all(|at| written.contains(&at)));
+        // The fixture leaves the line in the buffer for `l`.
+        let from_line = p.0.snapshot();
+        let (room, typed) = (16, 4);
+        let waits = Stop::Line {
+            timer: None,
+            room,
+            typed,
+        };
+        assert_eq!(p.press('l').0, waits);
+        let long = Input::Ended("x".repeat(17), 13);
+        assert_eq!(p.0.give(&long), Err(InputError::Long));
+        p.0.restore(&from_line).unwrap();
         let more = Input::Line("s!".into());
         let (text, _) = finish(&mut p, 'l', more).unwrap();
         assert_eq!(text, "13 6\n");
         assert_eq!(p.bytes(line, 8), b"\x14\x06balls!");
         for key in [130, b'a'] {
             p.0.restore(&from).unwrap();
-            assert_eq!(p.press('L').0, Stop::Line { timer: None });
+            p.press('L');
             let before = p.0.snapshot();
             assert_eq!(p.0.give(&ended(key)), Err(InputError::Unexpected));
             assert!(p.0.snapshot() == before);
@@ -375,11 +400,18 @@ fn keys_that_end_a_line() {
         let before = p.0.memory().to_vec();
         p.0.give(&ended(13)).unwrap();
         assert!(p.0.memory() == before, "memory changes in the next run");
-        // Characters that ZSCII lacks still take a place, and a line ends where the buffer does.
+        // Characters that ZSCII lacks still take a place.
         p.0.restore(&from).unwrap();
-        let long = format!("\u{2603}{}", "x".repeat(40));
-        finish(&mut p, 'L', Input::Line(long)).unwrap();
+        let full = format!("\u{2603}{}", "x".repeat(19));
+        finish(&mut p, 'L', Input::Line(full.clone())).unwrap();
         assert_eq!(p.bytes(line, 4), b"\x14\x14?x");
+        // The buffer can shrink before the run that takes the line.
+        p.0.restore(&from).unwrap();
+        p.press('L');
+        p.0.give(&Input::Line(full)).unwrap();
+        p.0.poke(line, &[3]).unwrap();
+        p.follow();
+        assert_eq!(p.bytes(line, 6), b"\x03\x03?xx\0");
     });
 }
 
@@ -435,6 +467,7 @@ fn dropped_text() {
             q.0.run(&mut (), BUDGET);
             let output = q.0.take_output();
             assert_eq!((output.text.as_str(), output.upper.len()), ("", 0));
+            assert!(output.windows.is_empty());
             assert!(p.0.snapshot() == q.0.snapshot(), "{key}");
         }
     });
@@ -482,7 +515,17 @@ fn windows_of_version_6() {
     let mut p = Player::new(&STORIES[1], seeded(7));
     // The stack of the story takes 11 at word 3 and 12 at word 2.
     let expected = "5 6 7 8 1 2 1 2 99 0 0 521 1 257 10 \n11112 11 3 none\n";
-    assert_eq!(p.say('W'), expected);
+    p.0.give(&Input::Key(b'W')).unwrap();
+    p.0.run(&mut (), BUDGET);
+    let output = p.0.take_output();
+    assert_eq!(output.text, expected);
+    let (before, after) = expected.split_at(expected.find('\n').unwrap());
+    let windows = [(0, before), (2, "dropped"), (0, after)];
+    assert_eq!(
+        output.windows,
+        windows.map(|(n, text)| (n, text.to_string()))
+    );
+    assert!(p.0.take_output().windows.is_empty());
     assert_eq!(p.say('P'), "one\ntwo\nthree\n");
 }
 
@@ -677,4 +720,40 @@ fn a_routine_header_across_the_window() {
     let mut m = Machine::new(Program::new(Story::new(s).unwrap()), Config::default());
     assert_eq!(m.run(&mut (), 10), Stop::Quit);
     assert_eq!(m.global(16), 7);
+}
+
+/// Arguments replace initial values, which stay for the other locals, and those that have no local
+/// are dropped but count.
+#[test]
+fn arguments_and_initial_values() {
+    // The routine at 0x380 has locals and jumps to itself.
+    let frame = |version: u8, call: &[u8], header: &[u8]| {
+        let mut story = raw(call);
+        story[0] = version;
+        story[0x380..0x380 + header.len()].copy_from_slice(header);
+        let story = || Story::new(story.clone()).unwrap();
+        let frame = |p| {
+            let mut m = Machine::new(p, Config::default());
+            assert_eq!(m.run(&mut (), 3), Stop::Budget);
+            let frame = m.frames().pop().unwrap();
+            assert!(frame.stack.is_empty());
+            (frame.locals, frame.arguments)
+        };
+        let found = frame(Program::new(story()));
+        assert_eq!(found, frame(Program::uncached(story())));
+        found
+    };
+    let jump = [0x8c, 0xff, 0xff];
+    let values = [&[3, 0, 5, 0, 6, 0, 7][..], &jump].concat();
+    // call 0xe0, call_vs2 0xec, with the packed address 0xe0
+    let one = [0xe0, 0x1f, 0, 0xe0, 9, 16];
+    assert_eq!(frame(4, &one, &values), (vec![9, 6, 7], 1));
+    let none = [0xe0, 0x3f, 0, 0xe0, 16];
+    assert_eq!(frame(4, &none, &values), (vec![5, 6, 7], 0));
+    let seven = [0xec, 0x15, 0x55, 0, 0xe0, 1, 2, 3, 4, 5, 6, 7, 16];
+    assert_eq!(frame(4, &seven, &values), (vec![1, 2, 3], 7));
+    let zeros = |locals| [&[locals][..], &jump].concat();
+    assert_eq!(frame(5, &seven, &zeros(2)), (vec![1, 2], 7));
+    let most = [&[1, 2, 3, 4, 5, 6, 7][..], &[0; 8]].concat();
+    assert_eq!(frame(5, &seven, &zeros(15)), (most, 7));
 }

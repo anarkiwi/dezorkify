@@ -11,6 +11,23 @@ pub struct Job<'a> {
     pub input: Option<Input>,
     /// What to reseed with before the run.
     pub seed: Option<u32>,
+    /// What to choose for the next draws. Without any the draws of the snapshot stay.
+    pub draws: &'a [u16],
+    /// What to change in dynamic memory, by address.
+    pub pokes: &'a [(u32, &'a [u8])],
+}
+
+impl<'a> Job<'a> {
+    /// Go on from a snapshot as it is.
+    pub fn new(from: &'a Snapshot) -> Self {
+        Job {
+            from,
+            input: None,
+            seed: None,
+            draws: &[],
+            pokes: &[],
+        }
+    }
 }
 
 /// What came of a job.
@@ -24,24 +41,42 @@ pub struct Outcome<O> {
     pub observer: O,
 }
 
-/// Run each job for at most `budget` instructions. The outcomes are in the order of the jobs.
+/// Run each job for at most `budget` instructions. The outcomes are in the order of the jobs, and a
+/// job applies its pokes, seed, draws and input in this order.
 pub fn run_batch<O: Observer + Default + Send>(
     program: &Arc<Program>,
     config: &Config,
     jobs: &[Job],
     budget: u64,
 ) -> Vec<Result<Outcome<O>, InputError>> {
+    run_batch_with(program, config, jobs, budget, |_| O::default())
+}
+
+/// `run_batch` with an observer that a function makes for each job by its place.
+pub fn run_batch_with<O: Observer + Send>(
+    program: &Arc<Program>,
+    config: &Config,
+    jobs: &[Job],
+    budget: u64,
+    observer: impl Fn(usize) -> O + Sync,
+) -> Vec<Result<Outcome<O>, InputError>> {
     let machine = || Machine::new(program.clone(), config.clone());
-    let run = |machine: &mut Machine, job: &Job| {
+    let run = |machine: &mut Machine, (place, job): (usize, &Job)| {
         machine.restore(job.from)?;
+        for (address, bytes) in job.pokes {
+            machine.poke(*address, bytes)?;
+        }
         if let Some(seed) = job.seed {
             machine.reseed(seed);
+        }
+        if !job.draws.is_empty() {
+            machine.choose(job.draws);
         }
         if let Some(input) = &job.input {
             machine.give(input)?;
         }
         let before = machine.steps();
-        let mut observer = O::default();
+        let mut observer = observer(place);
         let stop = machine.run(&mut observer, budget);
         Ok(Outcome {
             stop,
@@ -51,5 +86,6 @@ pub fn run_batch<O: Observer + Default + Send>(
             observer,
         })
     };
-    jobs.par_iter().map_init(machine, run).collect()
+    let jobs = jobs.par_iter().enumerate();
+    jobs.map_init(machine, run).collect()
 }

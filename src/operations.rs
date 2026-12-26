@@ -160,7 +160,7 @@ impl Machine {
     }
 
     fn random(&mut self, o: &mut Events, range: i16) -> u16 {
-        let random = &mut self.state.random;
+        let random = &mut self.random;
         let mut value = 0;
         match range {
             1.. => value = random.draw(range as u16),
@@ -175,7 +175,7 @@ impl Machine {
     fn restart(&mut self, o: &mut Events) -> u32 {
         let (pc, flags) = (self.pc, self.memory[0x11]);
         let mut play = self.play(0);
-        play.pages.clone_from(&self.program.pages);
+        play.pages = play.pages.iter().map(|_| None).collect();
         self.set_play(&play);
         self.start();
         self.keep_flags(flags);
@@ -199,16 +199,17 @@ impl Machine {
         if !self.state.interrupted.is_empty() {
             return self.result(o, code, 0);
         }
-        if self.undo.len() == LEVELS {
-            self.undo.pop_front();
-        }
         let play = self.play(code.next);
-        self.undo.push_back(Arc::new((play, code.store)));
+        let undo = Arc::make_mut(&mut self.undo);
+        if undo.len() == LEVELS {
+            undo.pop_front();
+        }
+        undo.push_back(Arc::new((play, code.store)));
         self.result(o, code, 1)
     }
 
     fn restore_undo(&mut self, o: &mut Events, code: &Code) -> Step<u32> {
-        let Some(undo) = self.undo.pop_back() else {
+        let Some(undo) = Arc::make_mut(&mut self.undo).pop_back() else {
             return self.result(o, code, 0);
         };
         let (pc, flags) = (self.pc, self.memory[0x11]);
@@ -241,7 +242,7 @@ impl Machine {
             Some((routine, text)) => {
                 let print = Interrupted::Print { text, next };
                 self.state.interrupted.push(print);
-                self.enter(o, routine, &[], Reply::Interrupt, self.pc)
+                self.enter(o, routine, (&[0; 7], 0), Reply::Interrupt, self.pc)
             }
             None if next >= RETURN.start => self.leave(o, (next - RETURN.start) as u16),
             None => Ok(next),

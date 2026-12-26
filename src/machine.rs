@@ -2,9 +2,9 @@
 use crate::{
     ErrorKind, Layout, Observer, Program,
     events::Event,
-    handlers::Handlers,
+    handlers::{HANDLERS, Handlers},
     layout::Memory,
-    program::{Code, NONE, RETURN, SHAPES, WINDOW, global, kind},
+    program::{Code, Header, NONE, RETURN, SHAPES, WINDOW, global, kind},
     screen::{Cells, Screen},
     snapshot::{PAGE, Pages, Undo},
 };
@@ -30,7 +30,7 @@ impl Default for Config {
             seed: 1,
             columns: 80,
             rows: 24,
-            interpreter: 1,
+            interpreter: 6,
             interpreter_version: b'F',
             text: true,
         }
@@ -50,13 +50,18 @@ pub enum Input {
     Timeout,
 }
 
-/// Why an input or a snapshot is refused.
+/// Why an input, a snapshot or a change of memory is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ThisError)]
 pub enum InputError {
     #[error("the story does not wait for such an input")]
     Unexpected,
     #[error("the snapshot is of another story")]
     Story,
+    /// See `room` of `Stop::Line`.
+    #[error("the line has more letters than there is room for")]
+    Long,
+    #[error("the address is not in dynamic memory")]
+    Address,
 }
 
 /// Why a run ended.
@@ -65,6 +70,10 @@ pub enum Stop {
     /// The story waits for a line.
     Line {
         timer: Option<Timer>,
+        /// The number of letters that can be added.
+        room: u8,
+        /// The number of letters that are in the text buffer and precede the new ones.
+        typed: u8,
     },
     /// The story waits for a key.
     Key {
@@ -136,6 +145,8 @@ pub struct Output {
     pub upper: Vec<String>,
     /// The text of output stream 2.
     pub transcript: String,
+    /// In version 6 the text of all windows with their numbers, in the order of printing.
+    pub windows: Vec<(u8, String)>,
 }
 
 /// A routine that runs.
@@ -191,6 +202,8 @@ pub(crate) struct Random {
     state: u32,
     /// The length of a sequence that counts, and the next of it.
     sequence: Option<(u16, u16)>,
+    /// What the next draws give instead, the last first.
+    chosen: Vec<u16>,
 }
 
 impl Random {
@@ -200,12 +213,13 @@ impl Random {
             seed,
             state: seed,
             sequence: None,
+            chosen: Vec::new(),
         }
     }
 
     /// Start again from the seed.
     pub fn reset(&mut self) {
-        *self = Random::new(self.seed);
+        (self.state, self.sequence) = (self.seed, None);
     }
 
     /// Seed by a number, of which a small one starts a sequence that counts to it.
@@ -217,6 +231,9 @@ impl Random {
     }
 
     pub fn draw(&mut self, range: u16) -> u16 {
+        if let Some(chosen) = self.chosen.pop() {
+            return chosen.wrapping_sub(1) % range + 1;
+        }
         let value = match &mut self.sequence {
             Some((length, next)) => {
                 let value = *next;
@@ -279,10 +296,9 @@ pub(crate) enum Interrupted {
     Print { text: String, next: u32 },
 }
 
-/// What a run depends on besides the state of play.
+/// What a run depends on besides the state of play and random numbers.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct State {
-    pub random: Random,
     pub status: Status,
     pub pending: Option<Pending>,
     pub interrupted: Vec<Interrupted>,
@@ -292,8 +308,12 @@ pub(crate) struct State {
     pub screen: Screen,
 }
 
-/// The words of the stack. One less than 16 bits count can be used.
-const STACK: usize = WINDOW;
+/// The words of the stack. As many as 16 bits count can be used, and a call can write the most
+/// locals beyond them.
+const STACK: usize = WINDOW + LOCALS;
+
+/// More than a routine can have.
+const LOCALS: usize = 16;
 
 /// Runs a program.
 pub struct Machine {
@@ -318,8 +338,9 @@ pub struct Machine {
     base: u16,
     pub(crate) calls: Vec<Call>,
     pub(crate) pc: u32,
+    pub(crate) random: Random,
     pub(crate) state: State,
-    pub(crate) undo: VecDeque<Undo>,
+    pub(crate) undo: Arc<VecDeque<Undo>>,
     pub(crate) upper: Cells,
     pub(crate) output: Output,
     steps: u64,
@@ -350,15 +371,15 @@ impl Machine {
             dynamic: limit.min(layout.static_base as usize),
             memory,
             changed: [false; WINDOW / PAGE],
-            pages: program.pages.clone(),
+            pages: program.pages.iter().map(|_| None).collect(),
             stack: zeroed(),
             top: 0,
             locals: 0,
             base: 0,
             calls: Vec::new(),
             pc: 0,
+            random: Random::new(config.seed),
             state: State {
-                random: Random::new(config.seed),
                 status: Status::Ready,
                 pending: None,
                 interrupted: Vec::new(),
@@ -366,7 +387,7 @@ impl Machine {
                 tables: Vec::new(),
                 screen: Screen::new(&config),
             },
-            undo: VecDeque::new(),
+            undo: Arc::default(),
             upper: Cells::new(&config),
             output: Output::default(),
             steps: 0,
@@ -428,18 +449,22 @@ impl Machine {
         let mut asked = take(&mut self.asked);
         let handlers = &Handlers::<O>::TABLE;
         let known = program.cache.as_ref().map_or(&NONE, |c| &c.code);
-        loop {
-            if self.steps >= end {
+        let mut steps = self.steps;
+        let stop = loop {
+            if steps >= end {
                 self.asked = asked;
-                return Stop::Budget;
+                break Stop::Budget;
             }
             let pc = self.pc;
-            if O::STEPS && !asked && !observer.step(self, pc) {
-                self.asked = true;
-                return Stop::Observer;
+            if O::STEPS {
+                self.steps = steps;
+                if !asked && !observer.step(self, pc) {
+                    self.asked = true;
+                    break Stop::Observer;
+                }
+                asked = false;
             }
-            asked = false;
-            self.steps += 1;
+            steps += 1;
             let decoded;
             let code = match known.get(pc) {
                 Some(code) => code,
@@ -448,14 +473,16 @@ impl Machine {
                         decoded = code;
                         &*decoded
                     }
-                    Err(Halt) => return self.stop(),
+                    Err(Halt) => break self.stop(),
                 },
             };
-            match handlers[usize::from(code.handler)](self, observer, &program, code) {
+            match handlers[usize::from(code.handler) % HANDLERS](self, observer, &program, code) {
                 Ok(next) => self.pc = next,
-                Err(Halt) => return self.stop(),
+                Err(Halt) => break self.stop(),
             }
-        }
+        };
+        self.steps = steps;
+        stop
     }
 
     /// Decode an instruction that has not been decoded, or that can change.
@@ -466,7 +493,7 @@ impl Machine {
             Ok(insn) => insn,
             Err(e) => return Err(self.fault(FaultKind::Instruction(e.kind))),
         };
-        let code = Code::new(&insn, &self.layout);
+        let code = Code::new(&insn, self.view(), &self.layout);
         let cache = program.cache.as_ref();
         let kept = cache.and_then(|c| c.code.or_make(pc, || code));
         Ok(kept.map_or(Cow::Owned(code), Cow::Borrowed))
@@ -500,7 +527,10 @@ impl Machine {
                     routine: self.layout.routine(routine),
                 });
                 match pending.and_then(|p| p.line) {
-                    Some(_) => Stop::Line { timer },
+                    Some((text, _)) => {
+                        let (room, typed) = self.room(text);
+                        Stop::Line { timer, room, typed }
+                    }
                     None => Stop::Key { timer },
                 }
             }
@@ -525,8 +555,12 @@ impl Machine {
             (Input::Timeout, Pending { timer: Some(_), .. }) => Answer::Timeout,
             _ => return Err(InputError::Unexpected),
         };
-        if let Input::Line(text) | Input::Ended(text, _) = input {
-            self.set_line(text);
+        if let (Input::Line(line) | Input::Ended(line, _), Some((text, _))) = (input, pending.line)
+        {
+            if line.chars().count() > self.room(text).0.into() {
+                return Err(InputError::Long);
+            }
+            self.set_line(line);
         }
         self.state.status = Status::Answered(answer);
         Ok(())
@@ -534,15 +568,42 @@ impl Machine {
 
     /// Draw random numbers as if this seed had been given at the start.
     pub fn reseed(&mut self, seed: u32) {
-        self.state.random = Random::new(seed);
+        self.random.seed = seed.max(1);
+        self.random.reset();
+    }
+
+    /// Give the results of the next draws, which leave the generator as it is. Draws that are left
+    /// from an earlier call are dropped. A result out of range is taken modulo the range.
+    pub fn choose(&mut self, draws: &[u16]) {
+        self.random.chosen.clear();
+        self.random.chosen.extend(draws.iter().rev());
+    }
+
+    /// Change dynamic memory. Nothing changes if any of it is outside.
+    pub fn poke(&mut self, address: u32, bytes: &[u8]) -> Result<(), InputError> {
+        let at = address as usize;
+        let place = self.memory[..self.dynamic].get_mut(at..at.saturating_add(bytes.len()));
+        place.ok_or(InputError::Address)?.copy_from_slice(bytes);
+        if !bytes.is_empty() {
+            self.changed[at / PAGE..=(at + bytes.len() - 1) / PAGE].fill(true);
+        }
+        Ok(())
     }
 
     /// What was printed since the last call, and the upper window.
     pub fn take_output(&mut self) -> Output {
-        let mut output = take(&mut self.output);
-        if self.config.text {
-            output.upper = self.upper.rows(self.rows());
-        }
+        let shown = self.config.text;
+        let output = Output {
+            // The copy is as long as the text, and the buffer keeps its room.
+            text: self.output.text.clone(),
+            upper: match shown {
+                true => self.upper.rows(self.rows()),
+                false => Vec::new(),
+            },
+            transcript: take(&mut self.output.transcript),
+            windows: take(&mut self.output.windows),
+        };
+        self.output.text.clear();
         output
     }
 
@@ -782,74 +843,111 @@ impl Machine {
         }
         match taken {
             false => Ok(code.next),
-            true if code.target >= RETURN.start => {
-                self.leave(o, (code.target - RETURN.start) as u16)
-            }
+            true if code.target >= RETURN.start => self.leave_by_branch(o, code),
             true => Ok(code.target),
         }
     }
 
-    /// Call a routine by its packed address. Its first instruction is next.
-    #[inline(always)]
-    pub(crate) fn call<O: Observer>(&mut self, o: &mut O, code: &Code) -> Step<u32> {
-        let mut values = [0; 8];
-        for (n, value) in values.iter_mut().enumerate().take(code.count.into()) {
-            *value = self.operand::<O, SHAPES>(o, code, n)?;
-        }
-        let [routine, arguments @ ..] = &values;
-        if *routine == 0 {
-            return self.result(o, code, 0);
-        }
-        let arguments = &arguments[..usize::from(code.count - 1).min(7)];
-        self.enter(o, *routine, arguments, code.store.into(), code.next)
+    /// Apart from `branch`, whose callers are smaller and faster without it.
+    #[inline(never)]
+    fn leave_by_branch<O: Observer>(&mut self, o: &mut O, code: &Code) -> Step<u32> {
+        self.leave(o, (code.target - RETURN.start) as u16)
     }
 
+    /// Call a routine by its packed address. Its first instruction is next.
     #[inline(always)]
+    pub(crate) fn call<O: Observer, const SHAPE: usize>(
+        &mut self,
+        o: &mut O,
+        code: &Code,
+    ) -> Step<u32> {
+        // An operand that is absent counts as the constant 0.
+        let routine = self.operand::<O, SHAPE>(o, code, 0)?;
+        let mut arguments = [0; 7];
+        arguments[0] = self.operand::<O, SHAPE>(o, code, 1)?;
+        let count = code.count.saturating_sub(1);
+        for (n, argument) in (2..=count.into()).zip(&mut arguments[1..]) {
+            *argument = self.operand::<O, SHAPE>(o, code, n)?;
+        }
+        if let Some(header) = code.header() {
+            let routine = self.layout.routine(routine);
+            let reply = code.store.into();
+            return self.open(o, routine, header, (&arguments, count), reply, code.next);
+        }
+        if routine == 0 {
+            return self.result(o, code, 0);
+        }
+        self.enter(
+            o,
+            routine,
+            (&arguments, count),
+            code.store.into(),
+            code.next,
+        )
+    }
+
+    /// Call a routine whose header is not known.
+    #[inline(never)]
     pub(crate) fn enter<O: Observer>(
         &mut self,
         o: &mut O,
         routine: u16,
-        arguments: &[u16],
+        arguments: (&[u16; 7], u8),
         reply: Reply,
         resume: u32,
     ) -> Step<u32> {
         let routine = self.layout.routine(routine);
-        let program = &self.program;
-        let memory = program.story().memory().with(&self.memory[..self.limit]);
-        let header = self.layout.header(memory, routine);
-        let Ok((entry, count)) = header else {
-            return Err(self.fault(FaultKind::NoRoutine));
-        };
-        let count = count as u16;
-        let base = self.top.checked_add(count);
-        let base = base.filter(|_| self.calls.len() < STACK);
-        let Some(base) = base else {
-            return Err(self.fault(FaultKind::StackFull));
-        };
-        let locals = &mut self.stack[self.top.into()..base.into()];
-        if self.layout.version < 5 {
-            for (at, local) in (routine + 1..).step_by(2).zip(&mut *locals) {
-                *local = memory.word(at).unwrap_or(0);
-            }
-        } else {
-            locals.fill(0);
+        let header = Header::new(self.view(), &self.layout, routine);
+        let header = self.check(header, FaultKind::NoRoutine)?;
+        self.open(o, routine, header, arguments, reply, resume)
+    }
+
+    /// Make the frame of a routine. `arguments` are followed by zeros and have their number.
+    #[inline(always)]
+    fn open<O: Observer>(
+        &mut self,
+        o: &mut O,
+        routine: u32,
+        header: Header,
+        (arguments, count): (&[u16; 7], u8),
+        reply: Reply,
+        resume: u32,
+    ) -> Step<u32> {
+        let base = self.top.checked_add(header.locals.into());
+        let base = base.filter(|_| self.calls.len() < WINDOW);
+        let base = self.check(base, FaultKind::StackFull)?;
+        // Writing all places is faster than counting. Those that are no locals are free.
+        let top = usize::from(self.top);
+        let mut locals = [0; LOCALS];
+        locals[..7].copy_from_slice(arguments);
+        if !header.zero {
+            self.initial_values(header, count, &mut locals);
         }
-        for (local, argument) in locals.iter_mut().zip(arguments) {
-            *local = *argument;
-        }
+        self.stack[top..top + LOCALS].copy_from_slice(&locals);
         self.calls.push(Call {
             routine,
             resume,
             locals: self.top,
             base,
             reply,
-            arguments: arguments.len() as u8,
+            arguments: count,
         });
         (self.locals, self.base, self.top) = (self.top, base, base);
         if O::FLOW {
-            o.call(self.pc, routine, arguments);
+            o.call(self.pc, routine, &arguments[..count.into()]);
         }
-        Ok(entry)
+        Ok(header.entry)
+    }
+
+    /// The values before the first instruction, for the locals that have no argument.
+    #[inline(never)]
+    fn initial_values(&self, header: Header, arguments: u8, locals: &mut [u16; LOCALS]) {
+        let all = u32::from(header.locals);
+        let memory = self.view();
+        for n in arguments.into()..all {
+            let value = memory.word(header.entry - 2 * (all - n));
+            locals[n as usize] = value.unwrap_or(0);
+        }
     }
 
     /// Return from the innermost routine.

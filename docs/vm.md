@@ -26,7 +26,7 @@ impl Program {
     pub seed: u32, pub columns: u8, pub rows: u8,
     pub interpreter: u8, pub interpreter_version: u8,
     pub text: bool,         // false drops printed text of the screen without decoding strings for it
-}                           // Default: 1, 80, 24, 1, b'F', true
+}                           // Default: 1, 80, 24, 6, b'F', true
 impl Machine {              // Send
     pub fn new(program: Arc<Program>, config: Config) -> Machine;
     pub fn run<O: Observer>(&mut self, observer: &mut O, budget: u64) -> Stop;
@@ -35,6 +35,8 @@ impl Machine {              // Send
     pub fn snapshot(&mut self) -> Snapshot;
     pub fn restore(&mut self, from: &Snapshot) -> Result<(), InputError>;
     pub fn reseed(&mut self, seed: u32);     // as if this seed had been given at the start, before any draw
+    pub fn choose(&mut self, draws: &[u16]); // results of the next draws, before the generator is used
+    pub fn poke(&mut self, address: u32, bytes: &[u8]) -> Result<(), InputError>;   // dynamic memory, all or nothing
     pub fn pc(&self) -> u32;                 // of the next instruction, or of the pending input instruction
     pub fn steps(&self) -> u64;              // instructions run since `new`; `restore` leaves it alone
     pub fn memory(&self) -> &[u8];           // dynamic and static memory, at most 64 KB
@@ -45,22 +47,39 @@ pub struct Frame { pub routine: u32, pub resume: u32, pub store: Option<u8>, pub
                    pub locals: Vec<u16>, pub stack: Vec<u16> }   // routine: header address, 0 for the outermost before version 6
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum Input { Line(String), Ended(String, u8), Key(u8), Timeout }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Stop {
-    Line { timer: Option<Timer> }, Key { timer: Option<Timer> }, Quit, Budget, Observer, Fault(Fault),
+    Line { timer: Option<Timer>, room: u8, typed: u8 }, Key { timer: Option<Timer> }, Quit, Budget, Observer, Fault(Fault),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Timer { pub tenths: u16, pub routine: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Fault { pub pc: u32, pub kind: FaultKind }
-#[derive(Clone, Debug, Default)] pub struct Output { pub text: String, pub upper: Vec<String>, pub transcript: String }
+#[derive(Clone, Debug, Default)] pub struct Output { pub text: String, pub upper: Vec<String>, pub transcript: String,
+                                             pub windows: Vec<(u8, String)> }   // version 6: all text by window, in order
 impl Snapshot {             // Clone, Send, Sync, Eq, Hash
     pub fn hash(&self) -> u64;               // of all that Eq compares
     pub fn memory_hash(&self) -> u64;        // of dynamic memory alone
     pub fn memory(&self) -> Vec<u8>;         // dynamic memory
+    pub fn hash_without(&self, mask: &Mask) -> u64;
+    pub fn same_without(&self, other: &Snapshot, mask: &Mask) -> bool;
+    pub fn changes(&self, other: &Snapshot) -> Vec<Range<u32>>;   // of dynamic memory: in order, apart from each other
     pub fn shared_pages(&self, other: &Snapshot) -> usize;   // pages that are the same allocation
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum InputError { Unexpected, Story }   // Story: the snapshot is of another story
-pub struct Job<'a> { pub from: &'a Snapshot, pub input: Option<Input>, pub seed: Option<u32> }   // seed: reseed before the run
+impl Mask {                 // Clone, Send, Sync. What a comparison leaves out
+    pub fn new(ranges: &[Range<u32>], random: bool) -> Mask;   // addresses, and whether the generator and the chosen draws
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum InputError {
+    Unexpected,             // the story does not wait for this
+    Story,                  // the snapshot is of another story
+    Long,                   // the line has more letters than there is room for
+    Address,                // not in dynamic memory
+}
+#[derive(Clone, Debug)] pub struct Job<'a> {
+    pub from: &'a Snapshot, pub input: Option<Input>, pub seed: Option<u32>, pub draws: &'a [u16],
+    pub pokes: &'a [(u32, &'a [u8])],
+}                           // applied in the order pokes, seed, draws, input. `Job::new(from)` has none of them
 pub struct Outcome<O> { pub stop: Stop, pub snapshot: Snapshot, pub output: Output, pub steps: u64, pub observer: O }
 pub fn run_batch<O: Observer + Default + Send>(program: &Arc<Program>, config: &Config, jobs: &[Job], budget: u64)
     -> Vec<Result<Outcome<O>, InputError>>;  // in the order of the jobs
+pub fn run_batch_with<O: Observer + Send>(program: &Arc<Program>, config: &Config, jobs: &[Job], budget: u64,
+    observer: impl Fn(usize) -> O + Sync) -> Vec<Result<Outcome<O>, InputError>>;   // an observer for each job by its place
 ```
 
 `Fault` implements `std::error::Error` and shows the address in hexadecimal. `Input::Line` ends with the return key. `Input::Ended` names the ZSCII code of the key that ended the line.
@@ -96,15 +115,15 @@ These rules let an observer keep the last writer of each address and the stack o
 ## Behaviour
 
 1. `run` goes on until the story waits for input, stops, breaks a rule, or has run `budget` more instructions. It never blocks and never panics on any story. `Stop::Budget` is resumable, and splitting a run into pieces changes nothing.
-2. `give` is an error when the story waits for another kind of input or for none, and changes nothing then. `Timeout` runs the timer's routine to its end and goes back to waiting, or ends the input when the routine returns true. The timer routine runs within the next `run`, under its budget and observer.
-3. Everything a run does follows from the snapshot, the input and the configuration. `restore` and `run_batch` refuse a snapshot of a story with other bytes, and `restore` changes nothing then. A snapshot of an uncached program of the same story is accepted.
-4. Random numbers follow Frotz, so that runs can be compared. The state is a `u32`, at first the seed. A draw sets it to `state * 22695477 + 1` and takes bits 16 to 30 as `r`. `random n` for positive `n` stores `r mod n + 1`. `random 0` sets the state to the seed. `random -n` with `n` from 1000 sets the state to `n`. Below 1000 it starts the sequence 1, 2, ... n, 1, ..., taken mod the range and plus 1 as in `(counter mod range) + 1` with the counter from 0. A seed of 0 is taken as 1.
+2. `give` is an error when the story waits for another kind of input or for none, and changes nothing then. `Timeout` runs the timer's routine to its end and goes back to waiting, or ends the input when the routine returns true. The timer routine runs within the next `run`, under its budget and observer. In `Stop::Line`, `typed` is the number of letters that the text buffer has already, which version 5 and later allow and which the new line follows, and `room` is the number that can be added. `give` refuses a longer line.
+3. Everything a run does follows from the snapshot, the input and the configuration. `restore` and `run_batch` refuse a snapshot of a story with other bytes, and `restore` changes nothing then. A snapshot has the undo states, which share pages with it. A snapshot of an uncached program of the same story is accepted.
+4. Random numbers follow Frotz, so that runs can be compared. The state is a `u32`, at first the seed. A draw sets it to `state * 22695477 + 1` and takes bits 16 to 30 as `r`. `random n` for positive `n` stores `r mod n + 1`. `random 0` sets the state to the seed. `random -n` with `n` from 1000 sets the state to `n`. Below 1000 it starts the sequence 1, 2, ... n, 1, ..., taken mod the range and plus 1 as in `(counter mod range) + 1` with the counter from 0. A seed of 0 is taken as 1. A draw that `choose` gave replaces the next result of `random` with a positive range `n`: `d` from 1 to `n` is the result, and any other `d` becomes `(d - 1) mod n + 1`, with 0 as 65536. It does not advance the generator. `choose` replaces draws that are left, `reseed` and `random` with 0 or less leave them, and snapshots have them.
 5. `save` and `restore` to files report failure. `save_undo` and `restore_undo` work, with at least 8 levels. `restart` works and does not reset the random numbers. `verify` tells the truth. `piracy` branches.
 6. Output stream 3 nests to 16 levels. Stream 2 goes to `transcript`. Stream 4 is dropped.
-7. `text` is what goes to the lower window, unwrapped, with `\n` for ZSCII 13. `upper` is the upper window as rows without trailing spaces, as it is when the output is taken. In version 3 the status line is not in `upper`. In version 6 text of window 0 is `text`, text of other windows is dropped, and picture, mouse and menu operations have no effect: `picture_data` does not branch, `make_menu` does not branch.
+7. `text` is what goes to the lower window, unwrapped, with `\n` for ZSCII 13. `upper` is the upper window as rows without trailing spaces, as it is when the output is taken. In version 3 the status line is not in `upper`. In version 6 text of window 0 is `text`, `windows` has the text of all windows, where text that follows other text of the same window joins it, and picture, mouse and menu operations have no effect: `picture_data` does not branch, `make_menu` does not branch.
 8. The header is set as S 11 asks: columns, rows, interpreter number and version, standard revision 1.1, and flags of what is there: styles, fixed font, timed input, undo, split windows and status line. Colours, pictures, sound, mouse and menus are not. Requests that are not granted are cleared in Flags 2. The transcript and fixed-pitch bits of Flags 2 survive `restart` and `restore_undo`.
 9. Division by zero, a stack that is empty, a call to no routine, a write outside dynamic memory, a read outside the story, or an illegal opcode is a fault at the address of the instruction. A fault leaves dynamic memory as it was before the instruction. Object 0 is no fault: tests on it are false, its relatives are 0, and changes to it do nothing. The same holds for an attribute out of range, which a published story sets (S 12).
-10. Equality and hash of snapshots cover all that a later run depends on, apart from undo states and what is shown in the upper window. The step count does not count.
+10. Equality and hash of snapshots cover all that a later run depends on, apart from undo states and what is shown in the upper window. Two equal snapshots can thus differ in what `restore_undo` does. A mask leaves out more. Addresses that a mask names beyond dynamic memory have no effect. The cost of a masked hash depends on the number of pages that the mask touches, as other pages have their hash already. The step count does not count.
 11. Routines that the interpreter calls are the one of timed input (rule 2) and the newline interrupt of version 6 (S 8.8.3.2.2). As text is not wrapped, only a printed ZSCII 13 counts as a new line for it. Its `call` has the address of the instruction that prints. No sound plays, so none ends and the routine of `sound_effect` is not called.
 12. Where the Standard leaves a choice, these hold, for this machine and for any other reading of the code:
 
@@ -120,7 +139,7 @@ These rules let an observer keep the last writer of each address and the stack o
 
 ## Command
 
-`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. A fault gives exit status 1. The end of the inputs ends the run.
+`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
 
 `dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--json]` plays the inputs once, then repeats each turn from its snapshot by `run_batch` and reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 
