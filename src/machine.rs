@@ -817,8 +817,7 @@ impl Machine {
         let program = &self.program;
         let memory = program.story().memory().with(&self.memory[..self.limit]);
         let header = self.layout.header(memory, routine);
-        let header = header.ok().filter(|h| h.0 <= self.layout.length);
-        let Some((entry, count)) = header else {
+        let Ok((entry, count)) = header else {
             return Err(self.fault(FaultKind::NoRoutine));
         };
         let count = count as u16;

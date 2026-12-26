@@ -657,3 +657,24 @@ fn words_in_a_changing_dictionary() {
         "what follows the text of an entry does not matter"
     );
 }
+
+/// Data accesses stop at the end of the window, but the header of a routine can lie on both sides.
+#[test]
+fn a_routine_header_across_the_window() {
+    let mut s = vec![0; 0x10100];
+    s[0] = 4;
+    for (at, value) in [
+        (0x04, 0x400u16),
+        (0x06, 0x400),
+        (0x0c, 0x100),
+        (0x0e, 0x400),
+    ] {
+        s[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    // Call the routine at 0xfffc, whose third local starts as 7, and store it in the first global.
+    s[0x400..0x406].copy_from_slice(&[0xe0, 0x3f, 0x3f, 0xff, 0x10, 0xba]);
+    s[0xfffc..0x10005].copy_from_slice(&[3, 0, 5, 0, 6, 0, 7, 0xab, 3]);
+    let mut m = Machine::new(Program::new(Story::new(s).unwrap()), Config::default());
+    assert_eq!(m.run(&mut (), 10), Stop::Quit);
+    assert_eq!(m.global(16), 7);
+}

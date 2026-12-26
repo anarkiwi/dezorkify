@@ -196,6 +196,7 @@ impl Layout {
             return Err(ErrorKind::Locals.at(address));
         }
         let values = if self.version < 5 { 2 * locals } else { 0 };
+        memory.byte(address + values)?;
         Ok((address + 1 + values, locals))
     }
 

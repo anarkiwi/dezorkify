@@ -319,10 +319,9 @@ fn observers_see_everything_and_change_nothing() {
                 }
                 "r" => assert_eq!(log.randoms, [(1000, 117)]),
                 "c" => {
-                    let count = log.writes.iter().find(|w| (w.2, w.3, w.4) == (2, 0, 1));
-                    let address = count.unwrap().1;
-                    assert!(log.reads.contains(&(address, 2, 0)));
-                    assert!(log.reads.contains(&(address, 2, 1)));
+                    let mut counts = log.writes.iter().filter(|w| (w.2, w.3, w.4) == (2, 0, 1));
+                    let read = |address, value| log.reads.contains(&(address, 2, value));
+                    assert!(counts.any(|w| read(w.1, 0) && read(w.1, 1)));
                 }
                 _ => {}
             }
