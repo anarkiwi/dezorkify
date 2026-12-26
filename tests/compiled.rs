@@ -162,9 +162,10 @@ fn fixtures() {
     }
 }
 
-/// A story of version 5 with a word of code for the start and a routine at `ROUTINE`.
+/// A story of version 5 with the first global, the code of the start, and a routine at `ROUTINE` if
+/// the start is short enough.
 fn small(first_global: u16, start: &[u8], routine: &[u8]) -> Vec<u8> {
-    let mut story = vec![0; ROUTINE];
+    let mut story = vec![0; ROUTINE.max(START + start.len())];
     story[0] = 5;
     for (at, value) in [(6, START as u16), (0x0c, 0x40), (0x0e, START as u16)] {
         story[at..at + 2].copy_from_slice(&value.to_be_bytes());
@@ -247,6 +248,122 @@ fn calls_as_deep_as_they_go() {
     ] {
         let stop = to_the_end(&small(0, &call, &routine));
         assert!(matches!(stop, Stop::Fault(f) if f.kind == FaultKind::StackFull));
+    }
+}
+
+/// A jump back over all that is before it.
+fn forever(mut code: Vec<u8>) -> Vec<u8> {
+    let offset = -(code.len() as i16) - 1;
+    code.push(0x8c);
+    code.extend(offset.to_be_bytes());
+    code
+}
+
+/// Run a story one instruction at a time, so that code is made for each as soon as it is hot, and then
+/// at once. Returns the last stop and the bytes of machine code.
+fn in_steps(bytes: &[u8], steps: u64) -> (Stop, usize) {
+    let mut pair = Pair::new(bytes, 1, 1).unwrap();
+    for _ in 0..steps {
+        let stop = pair.run(1);
+        pair.same();
+        if stop != Stop::Budget {
+            return (stop, pair.program.machine_code());
+        }
+    }
+    let stop = pair.run(1000);
+    pair.same();
+    (stop, pair.program.machine_code())
+}
+
+/// Whatever the ways between instructions are, the code for twice as many is about twice as long.
+#[test]
+fn code_is_as_long_as_the_story() {
+    let shapes: [(&str, &[u8]); 6] = [
+        ("jz g00 to the next", &[0xa0, 0x10, 0xc2]),
+        ("get_child 0 -> g00 to the next", &[0x92, 0, 0x10, 0xc2]),
+        ("jz g00 over an inc", &[0xa0, 0x10, 0xc4, 0x95, 0x11]),
+        ("call_1n g00", &[0xaf, 0x10]),
+        ("call_1s g00 -> g01", &[0xa8, 0x10, 0x11]),
+        ("inc g01", &[0x95, 0x11]),
+    ];
+    for (name, shape) in shapes {
+        let size = |n: usize| {
+            let bytes = small(0, &forever(shape.repeat(n)), &[]);
+            let (stop, size) = in_steps(&bytes, 4 * n as u64 + 10);
+            assert_eq!(stop, Stop::Budget);
+            size
+        };
+        let [a, b, c] = [4, 8, 16].map(size);
+        assert!(c - b < 3 * (b - a), "{name}: {a}, {b}, {c}");
+    }
+}
+
+/// Writes that begin in the header and go on beyond dynamic memory, wherever that ends.
+#[test]
+fn writes_at_the_end_of_dynamic_memory() {
+    for end in [0x3e, 0x3f, 0x40, 0x41, 0x42, 0x80, 0xff, 0x100, 0x101] {
+        // storew sp 0 0x55, storeb sp 0 0x55
+        for write in [0xe1, 0xe2] {
+            for first in [0, 1] {
+                // push first; load sp -> sp; the write; inc sp; inc sp; jump to the load
+                let body = [0x9e, 0, 0, write, 0x97, 0, 0, 0x55, 0x95, 0, 0x95, 0];
+                let start = [vec![0xe8, 0x7f, first], forever(body.to_vec())].concat();
+                let mut bytes = small(0, &start, &[]);
+                bytes[0x0e..0x10].copy_from_slice(&(end as u16).to_be_bytes());
+                let (stop, _) = in_steps(&bytes, 50);
+                assert!(matches!(stop, Stop::Fault(f) if f.kind == FaultKind::Write));
+            }
+        }
+    }
+}
+
+/// `not` takes operands from the stack that it does not use.
+#[test]
+fn operands_without_a_use() {
+    // push 7; not 5 sp -> sp; jump back
+    let start = forever(vec![0xe8, 0x7f, 7, 0xf8, 0x6f, 5, 0, 0]);
+    assert_eq!(in_steps(&small(0, &start, &[]), 20).0, Stop::Budget);
+    // not 5 sp -> g01; jump back
+    let start = [
+        [0xe8, 0x7f, 7].repeat(9),
+        forever(vec![0xf8, 0x6f, 5, 0, 17]),
+    ];
+    let (stop, _) = in_steps(&small(0, &start.concat(), &[]), 100);
+    assert!(matches!(stop, Stop::Fault(f) if f.kind == FaultKind::StackEmpty));
+}
+
+/// All memory is static, and the header is code that is hot.
+#[test]
+fn an_unknown_routine_and_code_at_address_0() {
+    let mut bytes = vec![0; 0x200];
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    // Version 3, which is also jg 1 0 ?0x100
+    put(0, &[3, 1, 0, 0x80, 0xfd]);
+    put(6, &[0, 0xf0]);
+    // push 0; jump 0
+    put(0xf0, &[0xe8, 0x7f, 0, 0x8c, 0xff, 0x0c]);
+    // inc sp; load sp -> sp; and sp 0x40 -> sp; call sp -> sp; pop; jump 0
+    put(0x100, &[0x95, 0, 0x9e, 0, 0, 0x49, 0, 0x40, 0]);
+    put(0x109, &[0xe0, 0xbf, 0, 0, 0xb9, 0x8c, 0xfe, 0xf1]);
+    // The routine with the packed address 0x40 would have 16 locals.
+    put(0x80, &[16]);
+    let (stop, _) = in_steps(&bytes, 50);
+    assert!(matches!(stop, Stop::Fault(f) if f.kind == FaultKind::NoRoutine && f.pc == 0x109));
+}
+
+/// The default of property 0 would be before the table.
+#[test]
+fn property_0_of_a_table_at_the_start() {
+    // inc g02; div g02 100 -> g01; get_prop g01 0 -> g00; jump back
+    let start = forever(vec![0x95, 18, 0x57, 18, 100, 17, 0x51, 17, 0, 16]);
+    for objects in 0..3 {
+        let mut bytes = small(0, &start, &[]);
+        bytes[0x0b] = objects;
+        // Object 1 has a table without properties.
+        let table = usize::from(objects) + 126 + 12;
+        bytes[table..table + 2].copy_from_slice(&0x200u16.to_be_bytes());
+        let read = matches!(in_steps(&bytes, 50).0, Stop::Fault(f) if f.kind == FaultKind::Read);
+        assert_eq!(read, objects < 2);
     }
 }
 

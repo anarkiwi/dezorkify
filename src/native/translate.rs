@@ -1,14 +1,18 @@
 //! Cranelift code for regions of Z-code.
 //!
 //! A region is the code of a routine, as far as the interpreter has seen it run and no other region
-//! has it. It is one function with an entry for the start, for the address that made it hot, for each
-//! place where paths join, for the return of each call and for what follows an instruction that
-//! is left to the interpreter. Regions go on to each other by tail calls through a table of entries,
-//! so the native stack does not grow with that of the story.
+//! has an entry for it. It is one function with an entry for the start, for the address that made it
+//! hot, for each place where paths join, for the return of each call and for what follows an
+//! instruction that is left to the interpreter. Regions go on to each other by tail calls through a
+//! table of entries, so the native stack does not grow with that of the story.
 //!
 //! Locals and memory are written as the instructions say. Values on the evaluation stack, the
 //! place of its top and the count of steps are kept apart until control leaves a tree of blocks or
 //! the region. An exit restores what the interpreter needs before the instruction that it is for.
+//!
+//! No instruction is translated more than twice. All ways to one count, also the two of a branch and
+//! that of a return, and one that has more than one way is a join. So a region has each instruction
+//! once. One that another region has becomes a join, and then has an entry.
 use super::{Call, Core, FULL, Find, Finder, Reply};
 use crate::{
     Layout, Op, Story,
@@ -128,6 +132,7 @@ impl<'a> Region<'a> {
         starts: [u32; 2],
         locals: u8,
         wanted: impl Fn(u32) -> bool,
+        made: impl Fn(u32) -> bool,
     ) -> Region<'a> {
         let layout = *story.layout();
         let limit = i64::from(layout.length).min(WINDOW as i64);
@@ -144,7 +149,7 @@ impl<'a> Region<'a> {
             resumes: Vec::new(),
             pushes: false,
         };
-        region.find(starts, wanted);
+        region.find(starts, wanted, made);
         region
     }
 
@@ -154,8 +159,13 @@ impl<'a> Region<'a> {
         joins.chain(self.resumes.iter().map(|&(pc, resume)| (pc, Some(resume))))
     }
 
-    /// Follow the code, breadth first, to what is wanted.
-    fn find(&mut self, starts: [u32; 2], wanted: impl Fn(u32) -> bool) {
+    /// The instructions that the region has.
+    pub fn addresses(&self) -> impl Iterator<Item = u32> {
+        self.insns.keys().copied()
+    }
+
+    /// Follow the code, breadth first, to what is wanted. What is made already becomes a join.
+    fn find(&mut self, starts: [u32; 2], wanted: impl Fn(u32) -> bool, made: impl Fn(u32) -> bool) {
         let mut joins = BTreeSet::from(starts);
         let mut queue: VecDeque<_> = joins.iter().copied().filter(|&pc| wanted(pc)).collect();
         let mut seen: HashSet<_> = queue.iter().copied().collect();
@@ -181,6 +191,9 @@ impl<'a> Region<'a> {
                 self.resumes.push((code.next, self.resume(&code)));
             }
             self.pushes |= code.store == Some(0) || code.op == Op::Push;
+            if made(pc) {
+                joins.insert(pc);
+            }
             self.insns.insert(pc, code);
         }
         joins.retain(|pc| self.insns.contains_key(pc));
@@ -195,16 +208,19 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// Where the routine can go on after an instruction and what it calls.
+    /// The ways on in the routine after an instruction and what it calls. An address with two ways to
+    /// it is there twice.
     fn follows(&self, code: &Code) -> Vec<u32> {
         match code.op {
             Op::Jump => vec![jump(code)],
             Op::Ret | Op::Rtrue | Op::Rfalse | Op::RetPopped => vec![],
             _ if branches(code.op) => {
                 let mut to = vec![code.next];
-                to.extend(Some(code.target).filter(|&t| t < RETURN.start && t != code.next));
+                to.extend(Some(code.target).filter(|&t| t < RETURN.start));
                 to
             }
+            // After a return, and after a call of routine 0.
+            _ if code.calls() && code.callee().is_none() => vec![code.next; 2],
             _ => vec![code.next],
         }
     }
@@ -233,7 +249,9 @@ impl<'a> Region<'a> {
         let constant = code.kinds & 3 == kind::CONSTANT;
         let known = match code.op {
             Op::Je | Op::Jl | Op::Jg | Op::Jz | Op::Test | Op::Jin | Op::TestAttr => true,
-            Op::Or | Op::And | Op::Not | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => true,
+            // The interpreter takes all operands from the stack, also those without a use.
+            Op::Not => code.count == 1,
+            Op::Or | Op::And | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => true,
             Op::Loadw | Op::Loadb | Op::Storew | Op::Storeb | Op::Push | Op::Pop => true,
             Op::GetProp | Op::GetPropAddr | Op::GetPropLen => true,
             Op::GetParent | Op::GetSibling | Op::GetChild | Op::CheckArgCount => true,
@@ -734,7 +752,8 @@ impl Build<'_, '_> {
     /// Write 1 or 2 bytes after a check.
     fn write(&mut self, state: &mut State, address: Value, size: i64, value: Value) {
         let from = self.b.ins().iadd_imm_s(address, -HEADER);
-        let count = self.region.dynamic - size + 1 - HEADER;
+        // The addresses that the interpreter writes to without a fault, beyond the header.
+        let count = (self.region.dynamic - size + 1 - HEADER).max(0);
         let outside = (self.b.ins()).icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, from, count);
         self.fail(outside);
         let one = self.b.ins().iconst(types::I8, 1);
@@ -1228,8 +1247,10 @@ impl Build<'_, '_> {
                 self.b.switch_to_block(some);
                 let slot = self.b.ins().ishl_imm_s(values[0], 2);
                 let slot = (self.b.ins()).iadd_imm_s(slot, self.region.tables.routines);
-                // An unknown routine is at 0, where no code is made.
+                // What `Header::pack` makes is never 0.
                 let known = self.b.ins().uload32(TRUSTED, slot, 0);
+                let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, known, 0);
+                self.fail(unknown);
                 let entry = self.b.ins().band_imm_s(known, 0xff_ffff);
                 let slot = self.b.ins().ishl_imm_s(entry, 3);
                 let slot = (self.b.ins()).iadd_imm_s(slot, self.region.tables.entries);

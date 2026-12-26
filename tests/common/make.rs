@@ -130,8 +130,8 @@ impl Maker {
             "1OP" => 1,
             "0OP" => 0,
             _ => match form.name {
-                "push" | "pull" | "print_char" | "print_num" | "check_arg_count" | "not"
-                | "random" => 1,
+                "push" | "pull" | "print_char" | "print_num" | "check_arg_count" | "random" => 1,
+                "not" => self.rng.random_range(1..=4),
                 "storew" | "storeb" | "put_prop" => 3,
                 "scan_table" => self.rng.random_range(3..=4),
                 name if name.starts_with("call") => self.rng.random_range(1..=4),
@@ -209,6 +209,8 @@ impl Maker {
         let branch = form.branch.then(|| {
             let to = match self.rng.random_range(0..8) {
                 n @ 0..2 if routine > 0 => Err(n),
+                // The next instruction.
+                2 => Err(2),
                 _ => Ok(self.rng.random_range(0..size)),
             };
             (self.rng.random(), to)

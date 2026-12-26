@@ -29,6 +29,7 @@ use cranelift::{
     prelude::*,
 };
 use std::{
+    collections::HashSet,
     mem::{MaybeUninit, offset_of},
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -218,7 +219,7 @@ extern "C" fn find<const SMALL: bool, const VALUE: bool>(
                     (false, false, _) => Some(0),
                     (_, true, 1) => byte(data),
                     (_, true, _) => word(data),
-                    _ => word(defaults + 2 * number - 2),
+                    _ => word((defaults + 2 * number).wrapping_sub(2)),
                 };
             }
             at = data + size;
@@ -328,6 +329,8 @@ struct Maker {
     context: Context,
     builder: FunctionBuilderContext,
     count: usize,
+    /// The addresses of the instructions that some region has.
+    made: HashSet<u32>,
 }
 
 fn zeroed<T>(count: usize) -> Box<[T]> {
@@ -584,11 +587,13 @@ impl Shared {
             starts,
             locals,
             wanted,
+            |pc| maker.made.contains(&pc),
         );
         if !region.has(pc) {
             return Some(());
         }
         let (code, size) = maker.region(&region, &|pc, locals| self.claim(pc, locals))?;
+        maker.made.extend(region.addresses());
         for (number, (pc, resume)) in (0..1 << (64 - ADDRESS)).zip(region.entries()) {
             let entry = code | number << ADDRESS;
             match resume {
@@ -664,6 +669,7 @@ impl Maker {
             module,
             builder: FunctionBuilderContext::new(),
             count: 0,
+            made: HashSet::new(),
         })
     }
 
