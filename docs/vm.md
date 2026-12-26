@@ -84,6 +84,33 @@ pub fn run_batch_with<O: Observer + Send>(program: &Arc<Program>, config: &Confi
 
 `Fault` implements `std::error::Error` and shows the address in hexadecimal. `Input::Line` ends with the return key. `Input::Ended` names the ZSCII code of the key that ended the line.
 
+### Goals and coverage
+
+```rust
+pub enum Goal { Word { address: u32, value: u16 }, Changed(Vec<Range<u32>>), At(u32) }
+pub struct Plan<'a> { pub config: &'a Config, pub budget: u64, pub goal: Option<&'a Goal>,
+                      pub known: Option<&'a Pcs>, pub cancel: &'a AtomicBool }
+pub struct Row { pub stop: Result<Stop, InputError>, pub snapshot: Snapshot, pub output: Output,
+                 pub pc: u32, pub steps: u64, pub fresh: u32 }
+pub struct Turns { pub rows: Vec<Row>, pub fresh: Pcs }
+pub fn run_turns<'a>(program: &Arc<Program>, plan: &Plan, count: usize, job: impl Fn(usize) -> Job<'a> + Sync)
+    -> Option<Turns>;   // None if it was cancelled
+pub fn poke_all<'a>(program: &Arc<Program>, config: &Config, snapshots: &[Snapshot], addresses: &[u32],
+    values: impl Fn(usize) -> &'a [u8] + Sync) -> Result<Vec<Snapshot>, InputError>;
+pub fn unique(snapshots: &[Snapshot], mask: &Mask) -> Vec<usize>;   // the first place of each that differs
+pub enum Prompt { Line, Key, Quit, Fault, None }
+impl Snapshot {         // without a machine
+    pub fn prompt(&self) -> Prompt;
+    pub fn pc(&self) -> u32;
+    pub fn byte(&self, program: &Program, address: u32) -> Option<u8>;   // dynamic and static memory
+    pub fn word(&self, program: &Program, address: u32) -> Option<u16>;
+    pub fn global(&self, program: &Program, variable: u8) -> u16;
+    pub fn score(&self, program: &Program) -> Option<i16>;
+}
+```
+
+`run_turns` makes each job when a thread is free for it. A job that meets the goal has `Stop::Observer`. The goal is checked after each instruction that wrote what it depends on, and `At` before the instruction there runs. A job without an input that starts at the goal goes on. `fresh` counts the instructions that are not in `known`, and `Turns::fresh` has them all. Without a goal and `known`, jobs run without an observer. When `cancel` is set, the batch ends soon, also within a job.
+
 ### Repeated input
 
 ```rust
@@ -91,7 +118,7 @@ pub fn repeat(program: &Arc<Program>, config: &Config, from: &Snapshot, lines: &
 pub struct Repeated { pub turns: Vec<Turn>, pub end: End, pub last: Snapshot }
 pub struct Turn { pub changes: Vec<Range<u32>>, pub text: String, pub draws: u32, pub restarts: u32,
                   pub frames: u32, pub steps: u64, pub stop: Stop }   // changes: against the state before the turn
-pub enum End { Repeats { tail: usize, period: usize }, Quit, Fault(Fault), Budget, Turns, Refused(InputError) }
+pub enum End { Repeats { tail: usize, period: usize }, Quit, Fault(Fault), Budget, Turns, Refused(InputError), Cancelled }   // Cancelled: only `repeat_until`, which takes a flag to end it
 impl Machine { pub fn score(&self) -> Option<i16>; }   // version 3 score games, S 8.2.3.1
 ```
 
@@ -156,7 +183,7 @@ These rules let an observer keep the last writer of each address and the stack o
 
 `dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
 
-`dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--json]` plays the inputs once, then repeats each turn from its snapshot by `run_batch` and reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
+`dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` plays the inputs once, then repeats each turn from its snapshot by `run_batch` and reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 
 ## Checks
 
@@ -165,5 +192,6 @@ These rules let an observer keep the last writer of each address and the stack o
 | `tests/conformance.rs` | The CZECH and Praxix test stories |
 | `tests/frotz.rs` | `dfrotz` on random commands made of words of each story |
 | `tests/machine.rs` | Fixtures for faults, inputs, snapshots, observers and batches |
+| `tests/turns.rs` | Goals checked from outside after each instruction, coverage of single jobs, and a machine that reads what a snapshot does |
 
 `Program::uncached` runs the same handlers on instructions that are decoded anew. Both programs must agree on every step.

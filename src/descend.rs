@@ -8,7 +8,6 @@ use crate::{
     opcode::flag,
 };
 use serde::{Serialize, Serializer};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the JSON reports.
@@ -145,10 +144,7 @@ pub(crate) fn find(
     let mut report = Disassembly {
         schema: SCHEMA,
         version: layout.version,
-        sha256: Sha256::digest(story.bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+        sha256: story.sha256(),
         initial_pc: layout.initial_pc,
         routines: Vec::new(),
         unresolved: Vec::new(),

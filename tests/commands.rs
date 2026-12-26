@@ -164,7 +164,7 @@ fn bench_reports_rates() {
         assert_eq!(steps > 0.0, rate["name"] != "restore");
     }
     // Without inputs the turn before the first is repeated.
-    let run = Files::new("").run("bench", "play", &["--turns=3", "--threads=1"]);
+    let run = Files::new("").run("bench", "play", &["--turns=3", "--threads=1", "--no-text"]);
     let text = String::from_utf8(run.stdout).unwrap();
     assert!(
         text.starts_with("1 threads, 1 different turns\nplain "),

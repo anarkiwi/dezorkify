@@ -1,0 +1,40 @@
+! A small world for searches: a grid with a key in one corner and a door in another.
+Constant Story "SEARCH"; Constant Headline "^^";
+Constant EDGE 4;
+Attribute a0;
+Property p0;
+Global location; Global score; Global turns;
+Global row; Global column; Global held; Global last;
+Array text -> 80; Array parse -> 80;
+Object garden "garden";
+[ move down right;
+  down = row + down; right = column + right;
+  if (down < 0 || down > EDGE || right < 0 || right > EDGE) rfalse;
+  row = down; column = right;
+  rtrue;
+];
+[ act;
+  switch (last) {
+    'n//': return move(-1, 0);
+    's//': return move(1, 0);
+    'e//': return move(0, 1);
+    'w//': return move(0, -1);
+    'take': if (held || row > 0 || column < EDGE) rfalse; held = 1; rtrue;
+    'open': if (held == 0 || row < EDGE || column > 0) rfalse; score = score + 10; rtrue;
+  }
+  rfalse;
+];
+[ Main;
+  location = garden;
+  print "A garden.^";
+  while (score == 0) {
+    print ">";
+    text->0 = 60; parse->0 = 10;
+    @sread text parse;
+    turns++;
+    last = parse-->1;
+    if (act()) print "Done.^"; else print "Nothing happens.^";
+  }
+  print "The door is open.^";
+  @quit;
+];

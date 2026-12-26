@@ -195,6 +195,27 @@ impl<const GOAL: bool, const PCS: bool> Eye for Watch<'_, GOAL, PCS> {
     }
 }
 
+/// Change bytes of dynamic memory in each snapshot. The values of a snapshot are in the order of
+/// the addresses.
+pub fn poke_all<'a>(
+    program: &Arc<Program>,
+    config: &Config,
+    snapshots: &[Snapshot],
+    addresses: &[u32],
+    values: impl Fn(usize) -> &'a [u8] + Sync,
+) -> Result<Vec<Snapshot>, InputError> {
+    let machine = || Machine::new(program.clone(), config.clone());
+    let poke = |machine: &mut Machine, (place, from): (usize, &Snapshot)| {
+        machine.restore(from)?;
+        for (&address, value) in addresses.iter().zip(values(place)) {
+            machine.poke(address, std::slice::from_ref(value))?;
+        }
+        Ok(machine.snapshot())
+    };
+    let snapshots = snapshots.par_iter().enumerate();
+    snapshots.map_init(machine, poke).collect()
+}
+
 /// The instructions between two looks at `Plan::cancel`.
 const SLICE: u64 = 1 << 22;
 

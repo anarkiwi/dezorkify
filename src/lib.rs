@@ -42,13 +42,14 @@ pub use object::{Object, Property};
 pub use observer::{Coverage, Observer, Pcs};
 pub use opcode::Op;
 pub use program::Program;
-pub use repeat::{End, Repeated, Turn, repeat};
+pub use repeat::{End, Repeated, Turn, repeat, repeat_until};
 pub use report::Info;
 pub use snapshot::{Mask, Snapshot};
 pub use states::{Prompt, unique};
-pub use turns::{Goal, Plan, Row, Turns, run_turns};
+pub use turns::{Goal, Plan, Row, Turns, poke_all, run_turns};
 
 use layout::Memory;
+use sha2::{Digest, Sha256};
 
 /// A story file whose header has been checked.
 pub struct Story {
@@ -68,6 +69,12 @@ impl Story {
 
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// The SHA-256 of the file in hexadecimal digits.
+    pub fn sha256(&self) -> String {
+        let digest = Sha256::digest(&self.bytes);
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Decode the instruction at an address.

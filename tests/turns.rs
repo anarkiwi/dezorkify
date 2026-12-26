@@ -307,3 +307,41 @@ fn unique_keeps_the_first_of_each() {
     }
     assert!(unique(&all, &Mask::new(&[], false)).len() < all.len());
 }
+
+#[test]
+fn pokes_change_each_snapshot() {
+    let p = &STORIES[2];
+    let all = [
+        first(p),
+        one(p, line(&first(p), "c"), None, BUDGET).snapshot,
+    ];
+    let end = all[0].memory().len() as u32;
+    let (addresses, values) = ([end - 1, 64, 700], [[1, 2, 3], [4, 5, 6]]);
+    let poke = |addresses: &[u32]| {
+        let values = |n: usize| &values[n][..];
+        poke_all(p, &Config::default(), &all, addresses, values)
+    };
+    for ((old, new), values) in all.iter().zip(poke(&addresses).unwrap()).zip(&values) {
+        let mut memory = old.memory();
+        for (&at, &value) in addresses.iter().zip(values) {
+            memory[at as usize] = value;
+        }
+        assert!(new.memory() == memory);
+        assert_eq!((new.prompt(), new.pc()), (Prompt::Line, old.pc()));
+    }
+    let outside = poke(&[64, end]);
+    assert!(matches!(outside, Err(InputError::Address)));
+}
+
+#[test]
+fn repeats_can_be_cancelled() {
+    let p = &STORIES[2];
+    let (from, config) = (first(p), Config::default());
+    let repeat = |cancel| {
+        let cancel = AtomicBool::new(cancel);
+        repeat_until(p, &config, &from, &["c"], 13, 5, BUDGET, &cancel)
+    };
+    let (all, none) = (repeat(false), repeat(true));
+    assert_eq!((all.end, all.turns.len()), (End::Turns, 5));
+    assert_eq!((none.end, none.turns.len()), (End::Cancelled, 0));
+}

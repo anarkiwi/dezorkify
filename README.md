@@ -1,6 +1,6 @@
 # dezorkify
 
-Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8, as a Rust library and a command line.
+Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8, as a Rust library, a Python package and a command line.
 
 ## Usage
 
@@ -11,7 +11,7 @@ dezorkify disasm STORY [--json | --dot] [--routine=HEX ...] [--no-sweep]
 dezorkify audit STORY [--json]
 dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]
 dezorkify repeat STORY --line=TEXT ... [--key=N] [--inputs=FILE] [--turns=N] [--json]
-dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--json]
+dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]
 ```
 
 `info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks. `audit` says what every byte of the file is and lists what does not fit together. `run` plays a story with a line of the file or of standard input for each prompt. `repeat` gives the same lines again and again until the state comes again or the story ends. `bench` repeats the turns of a file of inputs on all threads and prints how many run in a second.
@@ -37,6 +37,27 @@ println!("{stop:?} {}", machine.take_output().text);
 machine.restore(&start)?;
 ```
 
+## Python
+
+`pip install dezorkify` brings the command and a package that runs batches on all threads. A batch gives each line to each state, and results are NumPy columns.
+
+```python
+import dezorkify as dz
+
+program = dz.Program.open("story.z3")
+start = program.start(seeds=[1])
+turns = start.run(["look", "take key", "take key"])
+new = turns.states.unique(dz.Mask(random=True))
+for row in new:
+    print(turns.line[row], turns.steps[row], turns.text(row))
+deeper = turns.states[new].run(["n", "s"], goal=dz.Goal.word(program.info()["map"]["globals"], 1))
+print(deeper.stop == dz.Stop.GOAL)
+```
+
+[docs/python.md](docs/python.md) has all of it, with a search as an example.
+
+## Documents
+
 [docs/decoder.md](docs/decoder.md) specifies the decoder, the rules and the JSON, and [docs/vm.md](docs/vm.md) the machine.
 
 ## Tests
@@ -44,9 +65,10 @@ machine.restore(&start)?;
 The tests need `inform6`, `txd`, `dfrotz` and the stories that `tests/stories.toml` pins.
 
 ```
-pip install -r requirements-dev.txt
+pip install '.[dev]'
 fixturecache fetch tests/stories.toml
 cargo test --release -- --include-ignored
+pytest -n auto --dist=worksteal
 ```
 
 `docker build --target test .` installs all of these and runs every check.

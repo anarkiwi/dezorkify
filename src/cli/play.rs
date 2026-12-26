@@ -68,6 +68,9 @@ pub struct Bench {
     /// The number of threads, by default one for each processor.
     #[arg(long, value_name = "N", default_value_t = 0)]
     threads: usize,
+    /// Drop the text that the story prints.
+    #[arg(long)]
+    no_text: bool,
     /// Print JSON.
     #[arg(long)]
     json: bool,
@@ -284,6 +287,7 @@ pub fn repeat(options: &Repeat, story: Story, out: &mut impl Write) -> Result<()
         End::Budget => ("budget", None),
         End::Turns => ("turns", None),
         End::Refused(error) => ("refused", Some(error.into())),
+        End::Cancelled => ("cancelled", None),
     };
     let (tail, period) = match found.end {
         End::Repeats { tail, period } => (Some(tail), Some(period)),
@@ -367,7 +371,10 @@ fn measure(
 
 pub fn bench(options: &Bench, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let program = Program::new(story);
-    let config = Config::default();
+    let config = Config {
+        text: !options.no_text,
+        ..Config::default()
+    };
     let mut machine = Machine::new(program.clone(), config.clone());
     let start = machine.snapshot();
     let mut stop = machine.run(&mut (), u64::MAX);

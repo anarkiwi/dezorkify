@@ -1,10 +1,19 @@
-[package]
-name = "dezorkify"
+[workspace]
+members = ["python"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8"
 repository = "https://github.com/anarkiwi/dezorkify"
+
+[package]
+name = "dezorkify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
