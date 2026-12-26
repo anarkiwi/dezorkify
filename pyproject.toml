@@ -1,0 +1,76 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "dezorkify"
+dynamic = ["version"]
+description = "Decoder, disassembler and virtual machine for Z-machine story files, made for parallel search."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["z-machine", "infocom", "inform", "disassembler", "emulator", "interactive-fiction"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Disassemblers",
+    "Topic :: System :: Emulators",
+]
+dependencies = ["numpy>=2"]
+
+[project.optional-dependencies]
+dev = ["black", "maturin>=1.5,<2", "mypy", "pylint", "pyfixturecache==0.1.0", "pysayme>=0.15", "pytest", "pytest-cov", "pytest-xdist"]
+
+[project.scripts]
+dezorkify = "dezorkify.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/anarkiwi/dezorkify"
+Repository = "https://github.com/anarkiwi/dezorkify"
+
+[tool.maturin]
+manifest-path = "python/Cargo.toml"
+module-name = "dezorkify._core"
+python-source = "python"
+python-packages = ["dezorkify"]
+features = ["extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+
+[tool.coverage.run]
+source = ["dezorkify"]
+
+[tool.pysayme]
+roots = ["python", "tools"]
+behaviour = true
+strict-reasons = true
+strict-roots = true
+
+[tool.pysayme.exclude]
+"target/**" = "cargo build output, gitignored"
+".agent-tmp/**" = "disposable local files, gitignored"
+
+[tool.black]
+line-length = 100
+
+[tool.pylint.main]
+jobs = 0
+ignore-patterns = ['.*\.pyi$']
+extension-pkg-allow-list = ["dezorkify._core"]
+
+[tool.pylint.format]
+max-line-length = 100
+
+[tool.pylint."messages control"]
+disable = [
+    "missing-class-docstring",
+    "missing-function-docstring",
+    "missing-module-docstring",
+    "too-many-locals",
+]

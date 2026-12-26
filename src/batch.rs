@@ -41,6 +41,23 @@ pub struct Outcome<O> {
     pub observer: O,
 }
 
+/// Bring a machine to the start of a job.
+pub(crate) fn prepare(machine: &mut Machine, job: &Job) -> Result<(), InputError> {
+    machine.restore(job.from)?;
+    for (address, bytes) in job.pokes {
+        machine.poke(*address, bytes)?;
+    }
+    if let Some(seed) = job.seed {
+        machine.reseed(seed);
+    }
+    if !job.draws.is_empty() {
+        machine.choose(job.draws);
+    }
+    job.input
+        .as_ref()
+        .map_or(Ok(()), |input| machine.give(input))
+}
+
 /// Run each job for at most `budget` instructions. The outcomes are in the order of the jobs, and a
 /// job applies its pokes, seed, draws and input in this order.
 pub fn run_batch<O: Observer + Default + Send>(
@@ -62,19 +79,7 @@ pub fn run_batch_with<O: Observer + Send>(
 ) -> Vec<Result<Outcome<O>, InputError>> {
     let machine = || Machine::new(program.clone(), config.clone());
     let run = |machine: &mut Machine, (place, job): (usize, &Job)| {
-        machine.restore(job.from)?;
-        for (address, bytes) in job.pokes {
-            machine.poke(*address, bytes)?;
-        }
-        if let Some(seed) = job.seed {
-            machine.reseed(seed);
-        }
-        if !job.draws.is_empty() {
-            machine.choose(job.draws);
-        }
-        if let Some(input) = &job.input {
-            machine.give(input)?;
-        }
+        prepare(machine, job)?;
         let before = machine.steps();
         let mut observer = observer(place);
         let stop = machine.run(&mut observer, budget);

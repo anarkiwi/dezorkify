@@ -1,6 +1,19 @@
 //! The same inputs again and again, until a state comes again or the story ends.
 use crate::{Config, Fault, Input, InputError, Machine, Program, Snapshot, Stop};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
+
+impl From<InputError> for End {
+    fn from(error: InputError) -> End {
+        End::Refused(error)
+    }
+}
 
 /// What came of repeated input.
 #[derive(Clone, Debug)]
@@ -44,6 +57,7 @@ pub enum End {
     Turns,
     /// The story takes no such input, or the snapshot is of another story.
     Refused(InputError),
+    Cancelled,
 }
 
 /// What is kept of a state to find it again.
@@ -71,11 +85,15 @@ struct Player<'a> {
     place: usize,
     key: u8,
     budget: u64,
+    cancel: &'a AtomicBool,
     stop: Stop,
 }
 
 impl Player<'_> {
-    fn turn(&mut self) -> Result<(), InputError> {
+    fn turn(&mut self) -> Result<(), End> {
+        if self.cancel.load(Relaxed) {
+            return Err(End::Cancelled);
+        }
         match self.stop {
             Stop::Line { .. } => {
                 let line = self.lines.get(self.place).ok_or(InputError::Unexpected)?;
@@ -110,6 +128,22 @@ pub fn repeat(
     turns: usize,
     budget: u64,
 ) -> Repeated {
+    let cancel = &AtomicBool::new(false);
+    repeat_until(program, config, from, lines, key, turns, budget, cancel)
+}
+
+/// `repeat` that ends before the next turn when `cancel` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn repeat_until(
+    program: &Arc<Program>,
+    config: &Config,
+    from: &Snapshot,
+    lines: &[&str],
+    key: u8,
+    turns: usize,
+    budget: u64,
+    cancel: &AtomicBool,
+) -> Repeated {
     let mut found = Repeated {
         turns: Vec::new(),
         end: End::Turns,
@@ -125,9 +159,10 @@ pub fn repeat(
             place: 0,
             key,
             budget,
+            cancel,
         })
     };
-    found.end = go(&start, &mut found, turns).unwrap_or_else(End::Refused);
+    found.end = go(&start, &mut found, turns).unwrap_or_else(|end| end);
     found
 }
 
@@ -135,7 +170,7 @@ fn go<'a>(
     start: &impl Fn() -> Result<Player<'a>, InputError>,
     found: &mut Repeated,
     turns: usize,
-) -> Result<End, InputError> {
+) -> Result<End, End> {
     let mut player = start()?;
     // The states by the hash of the snapshot, each with the number of turns before it. The
     // snapshots are not kept, as each has a copy of the stack.

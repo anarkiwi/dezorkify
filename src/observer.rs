@@ -60,23 +60,73 @@ impl<A: Observer, B: Observer> Observer for (A, B) {
     both!(FLOW random(pc: u32, range: i16, value: u16));
 }
 
+/// A set of addresses of instructions, with a bit for each address.
+#[derive(Clone, Debug, Default)]
+pub struct Pcs(Vec<u64>);
+
+impl Pcs {
+    pub(crate) fn word(&self, place: usize) -> u64 {
+        self.0.get(place).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, pc: u32) {
+        let place = pc as usize / 64;
+        if place >= self.0.len() {
+            self.0.resize(place + 1, 0);
+        }
+        self.0[place] |= 1 << (pc % 64);
+    }
+
+    pub fn contains(&self, pc: u32) -> bool {
+        self.word(pc as usize / 64) >> (pc % 64) & 1 != 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+
+    /// The addresses in order.
+    pub fn iter(&self) -> impl Iterator<Item = u32> {
+        let words = (0..).step_by(64).zip(&self.0);
+        words.flat_map(|(base, &word)| {
+            let rest = std::iter::successors(Some(word), |w| Some(w & w.wrapping_sub(1)));
+            let rest = rest.take_while(|&w| w != 0);
+            rest.map(move |w| base + w.trailing_zeros())
+        })
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        let size = self.0.len().max(other.0.len());
+        self.0.resize(size, 0);
+        for (word, more) in self.0.iter_mut().zip(&other.0) {
+            *word |= more;
+        }
+    }
+}
+
+/// From words of 64 addresses each.
+impl FromIterator<u64> for Pcs {
+    fn from_iter<I: IntoIterator<Item = u64>>(words: I) -> Self {
+        Pcs(words.into_iter().collect())
+    }
+}
+
 /// The instructions that ran and the calls that they made.
 #[derive(Clone, Debug, Default)]
 pub struct Coverage {
-    /// A bit for each address.
-    executed: Vec<u64>,
+    executed: Pcs,
     calls: BTreeSet<(u32, u32)>,
 }
 
 impl Coverage {
     /// The addresses of the instructions that ran, in order.
     pub fn executed(&self) -> impl Iterator<Item = u32> {
-        let words = (0..).step_by(64).zip(&self.executed);
-        words.flat_map(|(base, &word)| {
-            let rest = std::iter::successors(Some(word), |w| Some(w & w.wrapping_sub(1)));
-            let rest = rest.take_while(|&w| w != 0);
-            rest.map(move |w| base + w.trailing_zeros())
-        })
+        self.executed.iter()
     }
 
     /// The call sites, each with a routine that it entered.
@@ -85,11 +135,7 @@ impl Coverage {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        let size = self.executed.len().max(other.executed.len());
-        self.executed.resize(size, 0);
-        for (word, more) in self.executed.iter_mut().zip(&other.executed) {
-            *word |= more;
-        }
+        self.executed.merge(&other.executed);
         self.calls.extend(&other.calls);
     }
 }
@@ -99,11 +145,7 @@ impl Observer for Coverage {
     const FLOW: bool = true;
 
     fn step(&mut self, _: &Machine, pc: u32) -> bool {
-        let place = pc as usize / 64;
-        if place >= self.executed.len() {
-            self.executed.resize(place + 1, 0);
-        }
-        self.executed[place] |= 1 << (pc % 64);
+        self.executed.insert(pc);
         true
     }
 

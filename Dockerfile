@@ -12,13 +12,26 @@ RUN rustup component add clippy llvm-tools-preview rustfmt && cargo install --lo
 COPY --from=txd /ztools/txd /usr/local/bin/
 ENV PATH=/venv/bin:$PATH
 WORKDIR /src
-COPY requirements-dev.txt ./
+COPY pyproject.toml ./
 COPY tests/stories.toml tests/
-RUN python3 -m venv /venv && pip install --no-cache-dir -r requirements-dev.txt && fixturecache fetch tests/stories.toml
+RUN python3 -m venv /venv && python3 -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
+print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" >/requirements.txt \
+    && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml
 
-FROM tools AS test
+FROM tools AS sources
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && touch src/lib.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
+COPY python/Cargo.toml python/
+RUN mkdir src python/src && touch src/lib.rs python/src/lib.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
 COPY . .
-RUN cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+
+FROM sources AS wheel
+RUN maturin build --release --locked --out /wheels
+
+FROM sources AS test
+RUN cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings
 RUN cargo llvm-cov --release --locked --fail-under-lines 85.01 -- --include-ignored
+COPY --from=wheel /wheels /wheels
+ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 RAYON_NUM_THREADS=2
+RUN pip install --no-cache-dir --no-deps /wheels/*.whl \
+    && black --check python tools && pylint python tools && pysayme check --behaviour \
+    && pytest -n auto --dist=worksteal --cov --cov-report=term --cov-fail-under=85.01
