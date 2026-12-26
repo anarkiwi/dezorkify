@@ -122,11 +122,16 @@ impl Insn {
         next.into_iter().chain(to.filter(|_| to != next))
     }
 
-    /// The operand that holds a routine.
-    pub(crate) fn routine(&self) -> Option<Operand> {
+    /// The number of the operand that holds a routine.
+    pub(crate) fn routine_place(&self) -> Option<usize> {
         let places = [(flag::R0, 0), (flag::R2, 2), (flag::R3, 3)];
         let (_, place) = places.into_iter().find(|&(f, _)| self.has(f))?;
-        self.operands.get(place).copied()
+        Some(place)
+    }
+
+    /// The operand that holds a routine.
+    pub(crate) fn routine(&self) -> Option<Operand> {
+        self.operands.get(self.routine_place()?).copied()
     }
 
     /// The address of the routine that a constant operand holds. Packed address 0 is no routine.

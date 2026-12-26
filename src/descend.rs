@@ -1,8 +1,10 @@
 //! Recursive descent from known routines, and a sweep for others.
 use crate::{
     Insn, Layout, Operand, Story,
+    claims::{Contest, Ground, Settled, ground},
     decode::decode_with,
     layout::{Error, ErrorKind, Memory},
+    map::Map,
     opcode::flag,
 };
 use serde::{Serialize, Serializer};
@@ -32,6 +34,11 @@ pub struct Disassembly {
     pub unresolved: Vec<Unresolved>,
     pub errors: Vec<Failure>,
     pub xrefs: Xrefs,
+    #[serde(skip)]
+    pub(crate) contests: Vec<Contest>,
+    /// Where the bytes start that can hold routines.
+    #[serde(skip)]
+    pub(crate) start: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +50,8 @@ pub struct Routine {
     pub basis: Basis,
     /// In order of address.
     pub code: Vec<Line>,
+    #[serde(skip)]
+    pub(crate) ground: Ground,
 }
 
 /// An instruction and what it refers to.
@@ -100,36 +109,110 @@ pub fn disassemble_with(
     progress: impl FnMut(u32, u32),
 ) -> Disassembly {
     let decoder = Decoder::new(story);
+    let map = Map::new(story);
+    find(story, &decoder, &map, routines, sweep, progress)
+}
+
+pub(crate) fn find(
+    story: &Story,
+    decoder: &Decoder,
+    map: &Map,
+    routines: &[u32],
+    sweep: bool,
+    mut progress: impl FnMut(u32, u32),
+) -> Disassembly {
+    let layout = story.layout();
     let mut errors = BTreeMap::new();
     let decoded = decoder.descend(routines, &mut errors);
-    let mut candidates = Code::default();
+    let mut groups = decoded.groups(Ground::Reached);
+    let reached = groups.len();
+    let start = decoded.start(layout);
+    let data = map.words(story.memory(), start);
+    ground(&mut groups, &data, layout);
+    let mut settled = Settled::default();
     if sweep {
-        let first = decoded.routines.keys().next().copied();
-        let start = first.unwrap_or(u32::MAX).min(story.layout().high);
-        candidates = Sweep::new(&decoder, start, &decoded).run(progress);
+        let region = Sweep::new(decoder, start, &decoded);
+        loop {
+            let found = region.clone().run(&settled, &mut progress);
+            groups.truncate(reached);
+            groups.extend(found.groups(Ground::Stranded));
+            ground(&mut groups, &data, layout);
+            if !settled.settle(&groups, story, &decoder.ends) {
+                break;
+            }
+        }
     }
     let mut report = Disassembly {
         schema: SCHEMA,
-        version: story.layout().version,
+        version: layout.version,
         sha256: Sha256::digest(story.bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect(),
-        initial_pc: story.layout().initial_pc,
-        routines: decoded.assemble(story, Basis::Decoded, &mut errors),
+        initial_pc: layout.initial_pc,
+        routines: Vec::new(),
         unresolved: Vec::new(),
         errors: Vec::new(),
         xrefs: Xrefs::default(),
+        contests: settled.contests,
+        start,
     };
-    let found = candidates.assemble(story, Basis::Candidate, &mut BTreeMap::new());
-    report.routines.extend(found);
+    let list = |g| Routine::new(story, g, &mut errors);
+    report.routines = groups.into_iter().map(list).collect();
     let failure = |(pc, error)| Failure { pc, error };
     report.errors = errors.into_iter().map(failure).collect();
+    report.routines.sort_by_key(Routine::start);
+    report.refer(layout);
     report
-        .routines
-        .sort_by_key(|r| r.address.unwrap_or(r.entry));
-    report.refer(story.layout());
-    report
+}
+
+impl Routine {
+    fn new(story: &Story, group: Group, errors: &mut BTreeMap<u32, Error>) -> Routine {
+        let layout = story.layout();
+        let locals = |a| layout.locals(story.memory(), a).ok();
+        let reached = group.ground == Ground::Reached;
+        let line = |insn: Insn| {
+            let text = insn.text.or(insn.string_address(layout));
+            let text = text.and_then(|at| match story.text(at) {
+                Ok((text, _)) => Some(text),
+                Err(error) => {
+                    if reached {
+                        errors.insert(insn.pc, error);
+                    }
+                    None
+                }
+            });
+            let call = insn.routine_address(layout);
+            Line {
+                text,
+                call: call.filter(|_| insn.has(flag::R0)),
+                successors: insn.successors().collect(),
+                insn,
+            }
+        };
+        Routine {
+            address: group.address,
+            entry: group.entry,
+            locals: group.address.and_then(locals).unwrap_or_default(),
+            basis: if reached {
+                Basis::Decoded
+            } else {
+                Basis::Candidate
+            },
+            ground: group.ground,
+            code: group.code.into_iter().map(line).collect(),
+        }
+    }
+
+    /// The header, or the first instruction when there is none.
+    pub(crate) fn start(&self) -> u32 {
+        self.address.unwrap_or(self.entry)
+    }
+
+    /// The number of bytes of its header and its instructions.
+    pub(crate) fn size(&self) -> u32 {
+        size(self.address, self.entry, self.code.iter().map(|l| &l.insn))
+    }
 }
 
 impl Disassembly {
@@ -176,15 +259,15 @@ impl Disassembly {
 }
 
 /// Decodes at many addresses without reading a text twice.
-struct Decoder<'a> {
+pub(crate) struct Decoder<'a> {
     memory: Memory<'a>,
     layout: &'a Layout,
     /// The address after a text that starts at each address, or 0 when it does not end.
-    ends: Vec<u32>,
+    pub ends: Vec<u32>,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(story: &'a Story) -> Self {
+    pub fn new(story: &'a Story) -> Self {
         let (memory, layout) = (story.memory(), story.layout());
         let mut ends = vec![0; layout.length as usize + 2];
         for at in (0..layout.length).rev() {
@@ -257,7 +340,7 @@ impl<'a> Decoder<'a> {
 }
 
 /// Instructions, and the routines that they belong to.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Code {
     insns: BTreeMap<u32, Insn>,
     /// The entry of each routine by the address of its header.
@@ -266,51 +349,53 @@ struct Code {
     start: Option<u32>,
 }
 
+fn size<'a>(address: Option<u32>, entry: u32, code: impl Iterator<Item = &'a Insn>) -> u32 {
+    let header = address.map_or(0, |address| entry - address);
+    header + code.map(|insn| insn.next - insn.pc).sum::<u32>()
+}
+
+/// The instructions of a routine.
+pub(crate) struct Group {
+    pub address: Option<u32>,
+    pub entry: u32,
+    pub ground: Ground,
+    pub code: Vec<Insn>,
+}
+
+impl Group {
+    /// The number of bytes of its header and its instructions.
+    pub fn size(&self) -> u32 {
+        size(self.address, self.entry, self.code.iter())
+    }
+}
+
 impl Code {
+    /// Where the bytes start that can hold routines.
+    fn start(&self, layout: &Layout) -> u32 {
+        let first = self.routines.keys().next().copied();
+        first.unwrap_or(u32::MAX).min(layout.high)
+    }
+
     /// Give each instruction to the routine with the nearest entry before it.
-    fn assemble(
-        self,
-        story: &Story,
-        basis: Basis,
-        errors: &mut BTreeMap<u32, Error>,
-    ) -> Vec<Routine> {
-        let headers = self.routines.into_iter().map(|(a, entry)| (entry, Some(a)));
+    fn groups(&self, ground: Ground) -> Vec<Group> {
+        let headers = self.routines.iter().map(|(&a, &entry)| (entry, Some(a)));
         let mut entries: Vec<_> = headers.chain(self.start.map(|pc| (pc, None))).collect();
         entries.sort_unstable();
-        let mut routines: Vec<Routine> = entries
-            .into_iter()
-            .map(|(entry, address)| Routine {
-                address,
-                entry,
-                locals: address
-                    .and_then(|a| story.layout().locals(story.memory(), a).ok())
-                    .unwrap_or_default(),
-                basis,
-                code: Vec::new(),
-            })
-            .collect();
+        let group = |(entry, address)| Group {
+            address,
+            entry,
+            ground,
+            code: Vec::new(),
+        };
+        let mut groups: Vec<Group> = entries.into_iter().map(group).collect();
         let mut place = 0;
-        for (pc, insn) in self.insns {
-            while routines.get(place + 1).is_some_and(|r| r.entry <= pc) {
+        for (&pc, &insn) in &self.insns {
+            while groups.get(place + 1).is_some_and(|g| g.entry <= pc) {
                 place += 1;
             }
-            let text = insn.text.or(insn.string_address(story.layout()));
-            let text = text.and_then(|at| match story.text(at) {
-                Ok((text, _)) => Some(text),
-                Err(error) => {
-                    errors.insert(pc, error);
-                    None
-                }
-            });
-            let call = insn.routine_address(story.layout());
-            routines[place].code.push(Line {
-                text,
-                call: call.filter(|_| insn.has(flag::R0)),
-                successors: insn.successors().collect(),
-                insn,
-            });
+            groups[place].code.push(insn);
         }
-        routines
+        groups
     }
 }
 
@@ -322,6 +407,7 @@ const NONE: u32 = u32::MAX;
 /// Nodes are offsets from `base`. A node is dead when a path from it cannot be part of a
 /// candidate, and all its predecessors are dead then. Code is only ever added and candidates are
 /// tried in order of address, so a dead node stays dead.
+#[derive(Clone)]
 struct Sweep<'a> {
     decoder: &'a Decoder<'a>,
     base: u32,
@@ -422,7 +508,11 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    fn run(mut self, mut progress: impl FnMut(u32, u32)) -> Code {
+    /// Find the candidates outside of the settled texts.
+    fn run(mut self, settled: &Settled, mut progress: impl FnMut(u32, u32)) -> Code {
+        for (&from, &to) in &settled.texts {
+            self.cover(from, to);
+        }
         let size = self.next.len() as u32;
         let mut resume = 0;
         let mut calls = Vec::new();
@@ -435,13 +525,13 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             progress(node, size);
-            if let Some(end) = self.accept(node, true, &mut calls) {
+            if let Some(end) = self.accept(node, true, settled, &mut calls) {
                 resume = end;
             }
             while let Some(to) = calls.pop() {
                 let node = u32::wrapping_sub(to, self.base);
                 if node < size {
-                    self.accept(node, false, &mut calls);
+                    self.accept(node, false, settled, &mut calls);
                 }
             }
         }
@@ -451,11 +541,17 @@ impl<'a> Sweep<'a> {
 
     /// Add the routine with its header at a node when it is a candidate. Return the node after
     /// its last instruction, and add the routines that it calls to `calls`.
-    fn accept(&mut self, header: u32, in_order: bool, calls: &mut Vec<u32>) -> Option<u32> {
-        if self.covered[header as usize] {
+    fn accept(
+        &mut self,
+        header: u32,
+        in_order: bool,
+        settled: &Settled,
+        calls: &mut Vec<u32>,
+    ) -> Option<u32> {
+        let (decoder, address) = (self.decoder, self.base + header);
+        if self.covered[header as usize] || settled.refuted.contains(&address) {
             return None;
         }
-        let (decoder, address) = (self.decoder, self.base + header);
         let (entry, _) = decoder.layout.header(decoder.memory, address).ok()?;
         let nodes = self.reach(header, entry - self.base, in_order)?;
         self.cover(address, entry);

@@ -182,6 +182,33 @@ impl Layout {
         self.scale * u32::from(packed) + self.strings
     }
 
+    /// The bytes between packed addresses.
+    pub(crate) fn unit(&self) -> u32 {
+        self.scale
+    }
+
+    fn packed(&self, address: u32, base: u32) -> Option<u16> {
+        let offset = address.checked_sub(base)?;
+        let packed = u16::try_from(offset / self.scale).ok()?;
+        (offset % self.scale == 0).then_some(packed)
+    }
+
+    pub(crate) fn packed_routine(&self, address: u32) -> Option<u16> {
+        self.packed(address, self.routines)
+    }
+
+    pub(crate) fn packed_string(&self, address: u32) -> Option<u16> {
+        self.packed(address, self.strings)
+    }
+
+    /// The first address from `start` that a packed address names as a string, and that packed
+    /// address.
+    pub(crate) fn string_from(&self, start: u32) -> Option<(u32, u16)> {
+        let packed = start.saturating_sub(self.strings).div_ceil(self.scale);
+        let packed = u16::try_from(packed).ok()?;
+        Some((self.string(packed), packed))
+    }
+
     /// The addresses from `start` that a packed address other than 0 names as a routine.
     pub(crate) fn routines_from(&self, start: u32) -> impl Iterator<Item = u32> + use<> {
         let first = start.saturating_sub(self.routines).div_ceil(self.scale);

@@ -21,7 +21,42 @@ pub struct Property {
     pub data: Vec<u8>,
 }
 
+/// The bytes of an object table.
+pub(crate) struct ObjectTable {
+    /// The defaults and the entries.
+    pub entries: (u32, u32),
+    /// The table of each object with its short name and properties.
+    pub properties: Vec<(u32, u32)>,
+}
+
 impl Story {
+    /// Where the objects are.
+    pub(crate) fn object_table(&self, objects: &[Object]) -> Result<ObjectTable, Error> {
+        let start = self.layout.objects;
+        let (defaults, size) = match self.layout.version {
+            3 => (62, 9),
+            _ => (126, 14),
+        };
+        let entry = |n: usize| start + defaults + n as u32 * size;
+        let table = |(n, object): (usize, &Object)| {
+            let from = u32::from(self.memory().word(entry(n + 1) - 2)?);
+            let last = object.properties.last();
+            let end = match last {
+                Some(p) => p.address + p.data.len() as u32,
+                None => from + 1 + 2 * u32::from(self.memory().byte(from)?),
+            };
+            Ok((from, end + 1))
+        };
+        Ok(ObjectTable {
+            entries: (start, entry(objects.len())),
+            properties: objects
+                .iter()
+                .enumerate()
+                .map(table)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
     /// The objects. Entries end where the lowest property table begins, or static memory.
     pub fn objects(&self) -> Result<Vec<Object>, Error> {
         let memory = self.memory();
