@@ -97,6 +97,12 @@ pub fn run_turns<'a>(program: &Arc<Program>, plan: &Plan, count: usize, job: imp
     -> Option<Turns>;   // None if it was cancelled
 pub fn poke_all<'a>(program: &Arc<Program>, config: &Config, snapshots: &[Snapshot], addresses: &[u32],
     values: impl Fn(usize) -> &'a [u8] + Sync) -> Result<Vec<Snapshot>, InputError>;
+impl Seen {             // the states that a search has met
+    pub fn new(mask: Mask) -> Seen;
+    pub fn with_hash(mask: Mask, hash: fn(&Snapshot, &Mask) -> u64) -> Seen;
+    pub fn add(&mut self, snapshots: &[Snapshot]) -> Vec<bool>;   // whether each is new. Of equal ones the first is
+    pub fn len(&self) -> usize;
+}
 pub fn unique(snapshots: &[Snapshot], mask: &Mask) -> Vec<usize>;   // the first place of each that differs
 pub enum Prompt { Line, Key, Quit, Fault, None }
 impl Snapshot {         // without a machine
@@ -109,7 +115,7 @@ impl Snapshot {         // without a machine
 }
 ```
 
-`run_turns` makes each job when a thread is free for it. A job that meets the goal has `Stop::Observer`. The goal is checked after each instruction that wrote what it depends on, and `At` before the instruction there runs. A job without an input that starts at the goal goes on. `fresh` counts the instructions that are not in `known`, and `Turns::fresh` has them all. Without a goal and `known`, jobs run without an observer. When `cancel` is set, the batch ends soon, also within a job.
+`run_turns` makes each job when a thread is free for it. A job that meets the goal has `Stop::Observer`. The goal is checked after each instruction that wrote what it depends on, also after `restart` and `restore_undo`. `Word` is met when the word was another one before that instruction, and `At` before the instruction there runs. A job without an input that starts at the goal goes on. `fresh` counts the instructions that are not in `known`, and `Turns::fresh` has them all. Without a goal and `known`, jobs run without an observer. When `cancel` is set, the batch ends soon, also within a job.
 
 ### Repeated input
 
@@ -192,6 +198,7 @@ These rules let an observer keep the last writer of each address and the stack o
 | `tests/conformance.rs` | The CZECH and Praxix test stories |
 | `tests/frotz.rs` | `dfrotz` on random commands made of words of each story |
 | `tests/machine.rs` | Fixtures for faults, inputs, snapshots, observers and batches |
+| `tests/seen.rs` | Every pair of states, with good and with weak hashes |
 | `tests/turns.rs` | Goals checked from outside after each instruction, coverage of single jobs, and a machine that reads what a snapshot does |
 
 `Program::uncached` runs the same handlers on instructions that are decoded anew. Both programs must agree on every step.

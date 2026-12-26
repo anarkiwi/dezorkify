@@ -17,6 +17,7 @@ description = "Parser, decoder, disassembler and virtual machine for Z-machine s
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+hashbrown = { version = "0.17", default-features = false }
 indicatif = "0.18"
 mimalloc = { version = "0.1", default-features = false }
 rayon = "1"

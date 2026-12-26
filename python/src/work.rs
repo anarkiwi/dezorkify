@@ -33,6 +33,21 @@ pub fn work<T: Send>(py: Python<'_>, work: impl FnOnce() -> T + Send) -> PyResul
     Ok(py.detach(|| pool.install(work)))
 }
 
+/// Do work with what a lock guards. The lock is taken outside the pool, as a thread of the pool
+/// that waits for others can begin more work, which would then wait for the same lock.
+pub fn work_with<S: Send, T: Send>(
+    py: Python<'_>,
+    lock: &Mutex<S>,
+    work: impl FnOnce(&mut S) -> T + Send,
+) -> PyResult<T> {
+    let pool = pool(0)?;
+    Ok(py.detach(|| {
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state;
+        pool.install(|| work(state))
+    }))
+}
+
 /// How long a signal can go unnoticed.
 const LOOK: Duration = Duration::from_millis(100);
 

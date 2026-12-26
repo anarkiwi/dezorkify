@@ -19,7 +19,8 @@ type Column<'py, T> = Bound<'py, PyArray1<T>>;
 type Table<'py, T> = Bound<'py, PyArray2<T>>;
 
 /// A mask that leaves out nothing.
-static EVERYTHING: LazyLock<dezorkify::Mask> = LazyLock::new(|| dezorkify::Mask::new(&[], false));
+pub static EVERYTHING: LazyLock<dezorkify::Mask> =
+    LazyLock::new(|| dezorkify::Mask::new(&[], false));
 
 #[pyclass(frozen, module = "dezorkify")]
 pub struct States {
@@ -68,7 +69,7 @@ impl States {
     }
 
     /// Whether states of the other can be with these.
-    fn fits(&self, other: &Self) -> PyResult<()> {
+    pub fn fits(&self, other: &Self) -> PyResult<()> {
         let screen = |c: &Config| (c.columns, c.rows, c.interpreter);
         match Arc::ptr_eq(&self.program, &other.program)
             && screen(&self.config) == screen(&other.config)

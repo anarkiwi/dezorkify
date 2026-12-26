@@ -14,7 +14,7 @@ print(turns.text(0))
 
 ## Program
 
-`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1.
+`Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `version`, `dictionary` (a list of words) and `sha256` are attributes. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=...)` runs to the first prompt. `routines` are addresses. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1. Its `changes()` are those since the machine was made.
 
 ## States
 
@@ -39,7 +39,7 @@ print(turns.text(0))
 
 ## Seen
 
-`Seen(mask=None)` is the set of states that a search has met. `add(states)` returns `bool[n]`: whether each state is new, where of equal ones in the batch the first is new. Hashes find candidates and equality decides, so a collision never loses a state. It works on all threads, and gives the same result for each number of them. `len(seen)` is its size. It keeps the states, which share their equal pages.
+`Seen(mask=None)` is the set of states that a search has met. `add(states)` returns `bool[n]`: whether each state is new, where of equal ones in the batch the first is new. Hashes find candidates and equality decides, so a collision never loses a state. It works on all threads, and gives the same result for each number of them. `len(seen)` is its size. It keeps the states, which share their equal pages. All states are of one program and screen.
 
 ## Run
 
@@ -76,7 +76,7 @@ print(turns.text(0))
 
 ## Search
 
-This search goes breadth first from the start of a story to the first change of the score. A state is new if its hash is, so only hashes are kept of the states behind the front.
+This search goes breadth first from the start of a story to the first change of the score.
 
 Two states that a player cannot tell apart mostly differ in memory, as a story counts turns and keeps the last line. The search learns these places from lines that did nothing.
 
@@ -96,15 +96,13 @@ mask = dz.Mask(np.column_stack([first, last])[idle[row]], random=True)
 score = program.info()["map"]["globals"] + 2
 goal = dz.Goal.changed([(score, score + 2)])
 
-front, seen, levels, won = start, start.hash(mask), [], []
+front, seen, levels, won = start, dz.Seen(mask), [], []
+seen.add(start)
 while len(front) and not len(won):
     turns = front.run(lines, goal=goal, text=False)
     won = np.flatnonzero(turns.stop == dz.Stop.GOAL)
-    hashes = turns.states.hash(mask)
-    new = np.unique(hashes, return_index=True)[1]
-    new = new[(turns.stop[new] == dz.Stop.LINE) & ~np.isin(hashes[new], seen)]
+    new = np.flatnonzero(seen.add(turns.states) & (turns.stop == dz.Stop.LINE))
     levels.append((turns.parent[new], turns.line[new]))
-    seen = np.concatenate([seen, hashes[new]])
     front = turns.states[new]
 
 path = []
@@ -130,9 +128,10 @@ print(path)
 | The same jobs with the library in Rust and through `run`, compared by all columns | Wrong columns |
 | Any split of a batch, order of jobs and number of threads | State shared by mistake |
 | `unique`, `same` and `changes` against plain NumPy on `memory` | Wrong comparisons |
+| `Seen` against `unique` and memory, also with a hash that is nearly always the same | States lost to collisions |
 | Wrong shapes, types and places, empty batches, dead states | Panics |
 | Turns in a second from Python against `bench`, with a batch of 100,000 | Work for each job in Python |
 | Many batches in a loop, with constant memory | Leaks |
 | `stubtest` | Stubs that differ from the module |
 
-`tools/speed.py STORY INPUTS` makes the comparison with `bench`, and `tools/smoke.sh PACKAGE` installs a wheel or a source distribution alone and plays a story.
+`tools/speed.py STORY INPUTS` makes the comparison with `bench`, `tools/seen.py STORY LINES --idle TEXT` that of `Seen` with NumPy on hashes, and `tools/smoke.sh PACKAGE` installs a wheel or a source distribution alone and plays a story.

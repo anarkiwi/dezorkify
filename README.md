@@ -45,7 +45,9 @@ machine.restore(&start)?;
 import dezorkify as dz
 
 program = dz.Program.open("story.z3")
-start = program.start(seeds=[1])
+opening = program.start(seeds=[1])
+print(opening.text(0))
+start = opening.states
 turns = start.run(["look", "take key", "take key"])
 new = turns.states.unique(dz.Mask(random=True))
 for row in new:

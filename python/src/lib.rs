@@ -1,6 +1,7 @@
 //! The module `dezorkify._core`.
 mod arrays;
 mod program;
+mod seen;
 mod states;
 mod turns;
 mod work;
@@ -26,6 +27,7 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<program::Mask>()?;
     module.add_class::<program::Goal>()?;
     module.add_class::<program::Coverage>()?;
+    module.add_class::<seen::Seen>()?;
     module.add_class::<states::States>()?;
     module.add_class::<states::Frame>()?;
     module.add_class::<turns::Turns>()?;

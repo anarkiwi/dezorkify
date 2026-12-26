@@ -37,7 +37,7 @@ def test_all_columns_agree_with_the_command(story, play, tmp_path, version):
         for row, before in zip(rows[1:], totals):
             row["steps"] -= before
             row["timer"] = row["timer"] and row["timer"]["tenths"]
-        states = program.start()
+        states = program.start().states
         for line, expected in zip(["c", "ball c", last], rows[1:], strict=True):
             turns = states.run([line])
             states = turns.states
@@ -60,7 +60,7 @@ def test_all_columns_agree_with_the_command(story, play, tmp_path, version):
 @pytest.fixture(name="batch")
 def fixture_batch(play):
     """States of two depths and the pairs of a batch over them."""
-    start = play(5).start(seeds=[1, 7])
+    start = play(5).start(seeds=[1, 7]).states
     states = start + start.run(LINES[:4]).states
     rng = np.random.default_rng(3)
     parents = rng.integers(len(states), size=300)
@@ -93,19 +93,40 @@ def test_lines_alone_run_in_each_state(batch):
 
 
 def test_seeds_and_draws_belong_to_jobs(play):
-    start = play(5).start()
+    start = play(5).start().states
     jobs = np.zeros(50, dtype=np.uint8)
     seeded = start.run(["r"], jobs, jobs, seeds=np.arange(50))
-    single = [play(5).start([seed]).run(["r"]).text(0) for seed in range(50)]
+    single = [play(5).start([seed]).states.run(["r"]).text(0) for seed in range(50)]
     assert seeded.texts() == single
     assert len(set(single)) > 40
     drawn = start.run(["r"], jobs, jobs, draws=np.arange(50)[:, None] + 1)
     assert [int(text.split()[2]) for text in drawn.texts()] == list(range(1, 51))
 
 
+def test_start_gives_the_opening(story, play):
+    path = story("play", 5)
+    run = subprocess.run(
+        ["dezorkify", "run", path, "--json"], input="", capture_output=True, text=True, check=True
+    )
+    expected = json.loads(run.stdout)
+    opening = play(5).start(seeds=[1, 2])
+    assert opening.texts() == [expected["text"]] * 2 and "ready" in opening.text(0)
+    assert opening.steps.tolist() == [expected["steps"]] * 2
+    assert opening.stop.tolist() == [Stop.LINE] * 2 and opening.fresh is None
+    assert opening.parent.tolist() == opening.line.tolist() == [-1, -1]
+    # Before the first instruction, memory is that of the file apart from the header.
+    memory = opening.states.memory(1)
+    data = np.frombuffer(path.read_bytes(), dtype=np.uint8)[: len(memory)]
+    row, first, last = opening.changes()
+    changed = np.zeros(len(memory), dtype=bool)
+    for start, end in zip(first[row == 1], last[row == 1]):
+        changed[start:end] = True
+    assert np.array_equal(changed[64:], (memory != data)[64:]) and changed.any()
+
+
 def test_keys_and_timers(story, play):
     program = dz.Program.open(story("keys", 5))
-    start = program.start()
+    start = program.start().states
     keyed = start.run(key=ord("d")) if start.stop()[0] == Stop.KEY else None
     assert keyed is not None and keyed.stop[0] != Stop.REFUSED and keyed.line[0] == -1
     keys = start.run(parents=[0, 0], key=[ord("x"), ord("d")])
@@ -114,7 +135,7 @@ def test_keys_and_timers(story, play):
     assert start.run(["look"], key=ord("d")).text(0) == keyed.text(0)
     assert start.run(["look"]).stop[0] == Stop.REFUSED
 
-    waits = play(5).start().run(["c"])
+    waits = play(5).start().states.run(["c"])
     assert waits.timer[0] == 10
     fired = waits.states
     for _ in range(2):
@@ -126,7 +147,7 @@ def test_keys_and_timers(story, play):
 
 
 def test_dead_states_are_refused(play):
-    start = play(3).start()
+    start = play(3).start().states
     dead = start.run(["q", "d", "c"])
     assert dead.stop.tolist() == [Stop.QUIT, Stop.FAULT, Stop.LINE]
     assert "division by zero" in dead.error(1) and dead.error(0) is None
@@ -141,7 +162,7 @@ def test_dead_states_are_refused(play):
 
 
 def test_goals_stop_and_runs_go_on(play):
-    start = play(5).start()
+    start = play(5).start().states
     plain = start.run(["c"])
     _, first, last = plain.changes()
     counter = int(last[-1]) - 2
@@ -158,6 +179,9 @@ def test_goals_stop_and_runs_go_on(play):
     at = start.run(["c"], goal=dz.Goal.at(int(met.pc[0])))
     assert (at.stop[0], at.pc[0]) == (Stop.GOAL, met.pc[0])
     assert start.run(["c"], goal=dz.Goal.changed([])).stop[0] == Stop.LINE
+    # The word has the value when the job starts, and becomes another one.
+    assert met.states[0].run(goal=dz.Goal.word(counter, 1)).stop[0] == Stop.LINE
+    assert plain.states.run(["c"], goal=dz.Goal.word(counter, 1)).stop[0] == Stop.LINE
     short = start.run(["s"], budget=100)
     assert (short.stop[0], short.steps[0]) == (Stop.BUDGET, 100)
     assert short.states.run().states.same(start.run(["s"]).states)
@@ -165,7 +189,7 @@ def test_goals_stop_and_runs_go_on(play):
 
 def test_coverage_counts_what_is_new(play):
     program = play(5)
-    start = program.start()
+    start = program.start().states
     singles = []
     for line in LINES:
         single = dz.Coverage()
@@ -188,7 +212,7 @@ def test_coverage_counts_what_is_new(play):
 
 
 def test_text_can_be_dropped(play):
-    start = play(5).start()
+    start = play(5).start().states
     quiet, loud = start.run(LINES, text=False), start.run(LINES)
     assert quiet.states.same(loud.states).all()
     for read in (quiet.texts, lambda: quiet.text(0), lambda: quiet.text_hash):
@@ -228,22 +252,22 @@ def test_text_can_be_dropped(play):
 def test_wrong_arguments_run_nothing(play, error, options):
     coverage = dz.Coverage()
     with pytest.raises(error):
-        play(5).start().run(coverage=coverage, **options)
+        play(5).start().states.run(coverage=coverage, **options)
     assert len(coverage) == 0
 
 
 def test_empty_batches(play):
-    start = play(5).start()
+    start = play(5).start().states
     none = np.array([], dtype=np.int64)
     for turns in (start.run([]), start[:0].run(["c"]), start.run(["c"], [], []), start[none].run()):
         assert len(turns) == len(turns.states) == len(turns.stop) == 0
         assert turns.texts() == [] and turns.changes()[0].size == 0
         assert turns.states.unique().size == 0 and turns.states.globals().shape == (0, 240)
-    assert len(play(5).start(seeds=[])) == 0
+    assert len(play(5).start(seeds=[]).states) == 0
 
 
 def test_columns_cannot_be_written(play):
-    turns = play(5).start().run(["c"])
+    turns = play(5).start().states.run(["c"])
     with pytest.raises(ValueError, match="read-only"):
         turns.parent[0] = 5
     with pytest.raises(IndexError):
@@ -252,7 +276,7 @@ def test_columns_cannot_be_written(play):
 
 
 def test_repeat_agrees_with_runs(play):
-    start = play(5).start([3])
+    start = play(5).start([3]).states
     found = dz.repeat(start, ["c", "r"], turns=9)
     assert (found.end, len(found), found.tail, found.error) == ("turns", 9, None, None)
     state, rows = start, []

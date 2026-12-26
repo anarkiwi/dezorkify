@@ -15,7 +15,8 @@ use std::{
 /// What a run looks for. It stops after the instruction that meets it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Goal {
-    /// The word at an address has a value after an instruction wrote any of it.
+    /// The word at an address becomes a value: an instruction left it so, and it was another one
+    /// before that instruction.
     Word { address: u32, value: u16 },
     /// Bytes at any of these addresses differ from those at the start of the run.
     Changed(Vec<Range<u32>>),
@@ -98,6 +99,8 @@ struct Watch<'a, const GOAL: bool, const PCS: bool> {
     check: bool,
     /// Whether the next instruction cannot be the goal.
     passes: bool,
+    /// Whether the word of the goal had its value when it was last looked at.
+    had: bool,
     /// What the ranges of the goal held at the start.
     before: Vec<u8>,
     seen: Vec<u64>,
@@ -139,9 +142,12 @@ impl<const GOAL: bool, const PCS: bool> Observer for Watch<'_, GOAL, PCS> {
             if *self.goal == Goal::At(pc) && !passes {
                 return false;
             }
-            if std::mem::take(&mut self.check) && self.holds(machine) {
-                self.check = true;
-                return false;
+            if std::mem::take(&mut self.check) {
+                let holds = self.holds(machine);
+                if holds && !self.had {
+                    return false;
+                }
+                self.had = holds;
             }
         }
         if PCS {
@@ -174,11 +180,12 @@ impl<const GOAL: bool, const PCS: bool> Eye for Watch<'_, GOAL, PCS> {
         self.before.clear();
         let before = bytes(machine.memory(), self.goal.ranges());
         self.before.extend(before);
+        self.had = self.holds(machine);
     }
 
     fn met(&self, machine: &Machine) -> bool {
         let next = *self.goal == Goal::At(machine.pc()) && !self.passes;
-        GOAL && (next || self.check && self.holds(machine))
+        GOAL && (next || self.check && !self.had && self.holds(machine))
     }
 
     fn end(&mut self, known: &Pcs, fresh: &[AtomicU64]) -> u32 {
@@ -242,6 +249,7 @@ fn watch<const GOAL: bool, const PCS: bool>(goal: &Goal) -> Watch<'_, GOAL, PCS>
         goal,
         check: false,
         passes: false,
+        had: false,
         before: Vec::new(),
         seen: Vec::new(),
         places: Vec::new(),
