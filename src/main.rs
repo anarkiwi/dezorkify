@@ -2,7 +2,7 @@
 mod play;
 
 use clap::{Args, Parser, Subcommand};
-use dezorkify::{Info, Story, disassemble_with};
+use dezorkify::{Info, Story, audit_with, disassemble_with};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{
     error::Error,
@@ -34,6 +34,13 @@ enum Command {
     },
     /// Print the instructions.
     Disasm(Disasm),
+    /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict.
+    Audit {
+        story: PathBuf,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Play a story with one input for each line.
     Run(play::Run),
     /// Repeat inputs until the state comes again or the story ends.
@@ -69,24 +76,20 @@ fn open(path: &PathBuf) -> Result<Story, Box<dyn Error>> {
     Ok(Story::new(bytes).map_err(|e| named(&e))?)
 }
 
-fn disassemble(options: &Disasm) -> Result<dezorkify::Disassembly, Box<dyn Error>> {
-    let story = open(&options.story)?;
+/// Do something that reports the bytes that it has passed and their total.
+fn show_progress<T>(work: impl FnOnce(&dyn Fn(u32, u32)) -> T) -> Result<T, Box<dyn Error>> {
     let style = ProgressStyle::with_template("{bar:40} {bytes}/{total_bytes} {bytes_per_sec}")?;
     let bar = ProgressBar::new(0).with_style(style);
-    let found = disassemble_with(
-        &story,
-        &options.routine,
-        !options.no_sweep,
-        |done, total| {
-            bar.set_length(total.into());
-            bar.set_position(done.into());
-        },
-    );
+    let done = work(&|done, total| {
+        bar.set_length(total.into());
+        bar.set_position(done.into());
+    });
     bar.finish_and_clear();
-    Ok(found)
+    Ok(done)
 }
 
-fn run(command: &Command) -> Result<(), Box<dyn Error>> {
+fn run(command: &Command) -> Result<ExitCode, Box<dyn Error>> {
+    let mut code = ExitCode::SUCCESS;
     let mut out = BufWriter::new(io::stdout().lock());
     match command {
         Command::Info { story, json } => {
@@ -97,18 +100,32 @@ fn run(command: &Command) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Disasm(options) => {
-            let found = disassemble(options)?;
+            let (story, sweep) = (open(&options.story)?, !options.no_sweep);
+            let found =
+                show_progress(|step| disassemble_with(&story, &options.routine, sweep, step))?;
             match (options.json, options.dot) {
                 (true, _) => serde_json::to_writer(&mut out, &found)?,
                 (_, true) => found.dot(&mut out)?,
                 _ => found.listing(&mut out)?,
             }
         }
+        Command::Audit { story, json } => {
+            let story = open(story)?;
+            let found = show_progress(|step| audit_with(&story, step))?;
+            match json {
+                true => serde_json::to_writer(&mut out, &found)?,
+                false => found.listing(&mut out)?,
+            }
+            if !found.conflicts.is_empty() {
+                code = ExitCode::FAILURE;
+            }
+        }
         Command::Run(options) => play::run(options, open(&options.story)?, &mut out)?,
         Command::Repeat(options) => play::repeat(options, open(&options.story)?, &mut out)?,
         Command::Bench(options) => play::bench(options, open(&options.story)?, &mut out)?,
     }
-    Ok(out.flush()?)
+    out.flush()?;
+    Ok(code)
 }
 
 /// Whether an error is that the reader of the output has gone.
@@ -122,7 +139,7 @@ fn closed(error: &(dyn Error + 'static)) -> bool {
 fn main() -> ExitCode {
     let error = match Cli::try_parse() {
         Ok(cli) => match run(&cli.command) {
-            Ok(()) => return ExitCode::SUCCESS,
+            Ok(code) => return code,
             Err(e) if closed(&*e) => return ExitCode::SUCCESS,
             Err(e) => format!("error: {e}"),
         },

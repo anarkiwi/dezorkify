@@ -27,6 +27,7 @@ impl Story {
 }
 pub fn decode(memory: &[u8], layout: &Layout, pc: u32) -> Result<Insn, Error>;
 pub fn disassemble(story: &Story, routines: &[u32], sweep: bool) -> Disassembly; // what `disasm` prints; serializes to its JSON
+pub fn audit(story: &Story) -> Audit; // what `audit` prints; serializes to its JSON
 
 #[derive(Clone, Copy)] pub struct Layout {
     pub version: u8,
@@ -91,6 +92,10 @@ A sweep then looks for routines in the bytes from the lowest of the high memory 
 
 Text and code cannot share bytes. A string that code prints by a constant address is text from that address to its end, and the sweep finds no routine there. Where two claims meet, the one with the stronger ground stays: code and constants reached from a root, then those of routines that a constant in reached code or a word of data names, then those of other candidates. Two claims with the same ground both stay out of the listing of routines and are listed as a conflict. This repeats until nothing changes.
 
+A routine is named when a word of data, reached code or another named routine has its packed address, as a call or as another constant. Words of data are those of global variables, properties, the data of dictionary words and what no table of the Standard holds below the first routine and high memory. They can start at any byte.
+
+A print makes no claim when its text does not decode, or when the address is in dynamic memory, where the program can write before it prints. Reached code stays listed in any case, and a print from it is a conflict.
+
 An instruction that fails to decode on a path from a root ends that path and is listed in `errors`.
 
 ## Audit
@@ -105,6 +110,8 @@ An instruction that fails to decode on a path from a root ends that path and is 
 | Unexplained | Bytes that are none of these |
 
 Each finding has its address, its length and, for a conflict, the instructions that make the claims. A word that equals a packed address can be a plain number, so the audit gives the number of names of each kind and not a verdict. Conflicts are errors, and the command ends with exit code 1 when there are any. The others are hints.
+
+Bytes that no print claims are text when a run of valid texts one after another holds them, between two texts that something used names. The length of a routine is the number of bytes in its header and its instructions. A call or print that leads to nothing has length 0.
 
 ## Commands
 
@@ -142,6 +149,24 @@ All addresses are decimal byte addresses.
 
 `address` is the routine header, or null for the code at the initial PC when that has none. `locals` has the initial values, all 0 from version 5. `branch.to` is an address, `"rtrue"` or `"rfalse"`. `text` is the inline text, or the string that `print_paddr` or `print_addr` names with a constant. `call` is the address of a routine called by a constant. `routines` is in order of address and `code` in order of `pc`. Keys of `globals` are variable numbers from 16. An operand that names a variable by its number in a constant counts as a use of that variable: read for `load`, write for `store` and `pull` before version 6, both for `inc`, `dec`, `inc_chk` and `dec_chk`.
 
+### JSON of `audit`
+
+```json
+{
+  "schema": 1, "version": 5, "sha256": "...", "length": 5120,
+  "bytes": {"header": 64, "table": 900, "data": 300, "routine": 2000, "text": 1800, "padding": 56, "unexplained": 0},
+  "spans": [{"address": 0, "length": 64, "kind": "header"}],
+  "conflicts": [{
+    "address": 1564, "length": 40, "names": {"calls": 0, "prints": 1, "constants": 0, "data": 2},
+    "conflict": "overlap", "ground": "named", "claims": [1580]
+  }],
+  "stranded_routines": [{"address": 1700, "length": 9, "names": {"calls": 0, "prints": 0, "constants": 0, "data": 0}}],
+  "stranded_texts": [], "unexplained": []
+}
+```
+
+`spans` covers all bytes in order. `conflict` is `overlap`, `call`, `print` or `jump`. `claims` has the addresses of the instructions, and `ground` is the strongest of theirs: `reached`, `named` or `stranded`. `names` counts the instructions that call and print the address, the other constants in code and the words of data that equal its packed address.
+
 ### JSON of `info`
 
 ```json
@@ -165,7 +190,8 @@ A part that cannot be read is null and its error is in `errors`, and the other p
 | --- | --- |
 | `tests/decode.rs` | Instructions encoded by hand, and `tests/opcodes.tsv`, transcribed from S 14 |
 | `tests/fixtures.rs` | A program that Inform 6 compiles for every version, against `txd`, and version 7 against version 8 because `txd` cannot open version 7 |
-| `tests/stories.rs` | Stories that `tests/stories.toml` pins and pyfixturecache keeps, against `txd`. Run `fixturecache fetch tests/stories.toml` first. No story file is committed |
+| `tests/stories.rs` | Stories that `tests/stories.toml` pins and pyfixturecache keeps, against `txd`, and the routines that a run calls against the listing. Run `fixturecache fetch tests/stories.toml` first. No story file is committed |
+| `tests/audit.rs` | Programs that Inform 6 compiles, clean and with one planted conflict of each type |
 | `tests/damage.rs` | Property tests on damaged stories |
 
 `txd` also lists code that no path leads to, such as what follows `quit`, which `disasm` leaves out. It calls `aread` and `sread` both `read`, and lists a routine as data when it has an opcode of Standard 1.0 or later.

@@ -1,7 +1,7 @@
 //! Damaged stories give errors with addresses, never panics or endless work.
 mod common;
 use common::fixture;
-use dezorkify::{Story, disassemble};
+use dezorkify::{Story, audit};
 use proptest::prelude::*;
 use std::sync::LazyLock;
 
@@ -23,7 +23,9 @@ fn exercise(bytes: Vec<u8>) {
         }
     }
     let _ = (story.objects(), story.dictionary());
-    let _ = disassemble(&story, &[], true);
+    let found = audit(&story);
+    let length = story.layout().length;
+    assert_eq!(found.spans.iter().map(|s| s.length).sum::<u32>(), length);
 }
 
 proptest! {

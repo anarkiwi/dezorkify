@@ -1,7 +1,9 @@
 //! Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8.
 //!
 //! `S` in comments cites the Z-Machine Standards Document 1.1.
+mod audit;
 mod batch;
+mod claims;
 mod decode;
 mod descend;
 mod dictionary;
@@ -10,6 +12,7 @@ mod handlers;
 mod input;
 mod layout;
 mod machine;
+mod map;
 mod object;
 mod observer;
 mod opcode;
@@ -21,7 +24,9 @@ mod screen;
 mod snapshot;
 mod text;
 
+pub use audit::{Audit, Clash, Conflict, Finding, Names, audit, audit_with};
 pub use batch::{Job, Outcome, run_batch, run_batch_with};
+pub use claims::Ground;
 pub use decode::{Branch, Insn, Operand, Operands, Target, decode};
 pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disassemble_with};
 pub use dictionary::Word;
@@ -29,6 +34,7 @@ pub use layout::{Error, ErrorKind, Layout};
 pub use machine::{
     Config, Fault, FaultKind, Frame, Input, InputError, Machine, Output, Stop, Timer,
 };
+pub use map::{Kind, Span};
 pub use object::{Object, Property};
 pub use observer::{Coverage, Observer};
 pub use opcode::Op;

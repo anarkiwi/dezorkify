@@ -1,0 +1,32 @@
+! Texts that look like routines. The text " 8" starts with the word 00b0, which is also the header
+! of a routine without locals and `rtrue`.
+Array table --> Named 0;
+Array buffer -> 8;
+
+[ Main x;
+    @print_paddr " 8 lamps are here.";
+    @print_addr buffer;
+    x = Called(x);
+    @jz x ?Skip;
+    @new_line;
+    .Skip;
+    @store x 176;
+    x = table-->0;
+    x(1);
+    @quit;
+];
+
+[ Called x;
+    @print_paddr "Nothing special.";
+    return x + 1;
+];
+
+[ Stranded x;
+    @print_paddr "Nobody reads this.";
+    return x + 2;
+];
+
+[ Named x;
+    @print_paddr " 8 bats are here.";
+    return x + 3;
+];
