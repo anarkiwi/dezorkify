@@ -143,7 +143,10 @@ Any Objects::address(Sets &sets, Any objects, int number) {
   each(objects, number, [&](const Cell *cell) {
     all.push_back(cell ? int16_t(cell->address) : 0);
   });
-  return made = sets.of(all, sets.of(DataOf + number, nullptr));
+  // No object has a property with another number, so that 0 comes from no data.
+  bool exists = number > 0 && number <= defaults;
+  return made =
+             sets.of(all, exists ? sets.of(DataOf + number, nullptr) : nullptr);
 }
 
 const Objects::Data *Objects::startingAt(int number, int address) const {
