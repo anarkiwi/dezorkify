@@ -146,7 +146,7 @@ CHANGES = [
         "a write leaves the old value",
         ANALYSIS,
         "else if (!same || (version->same",
-        "else if ((version->same",
+        "else if (!same)\n    same = version->same;\n  else if ((version->same",
     ),
     ("a call leaves the old value", ANALYSIS, "if (!edge.callee->written)\n      same", "same"),
     (
