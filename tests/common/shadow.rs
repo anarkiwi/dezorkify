@@ -3,11 +3,11 @@
 //! the results of `z.sys`.
 #![allow(dead_code)]
 #[path = "facts.rs"]
-mod facts;
+pub mod facts;
 use super::play::seeded;
 use dezorkify::{Branch, Input, Insn, Machine, Observer, Program, Stop, Story, disassemble, lift};
 use facts::DATA;
-pub use facts::{Fact, Facts, Known};
+use facts::{Fact, Facts, Known};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -221,8 +221,8 @@ impl Module {
         module
     }
 
-    /// Take the facts of all operations. Those that the analysis was given have the same order
-    /// without slots, and can have more constants and `ub.poison`, the value of an empty slot.
+    /// Take the facts of all operations, which are at the same places of their instructions if slots
+    /// and constants do not count.
     pub fn attach(&mut self, story: &Story, mut facts: Facts) {
         let layout = story.layout();
         let bytes = story.bytes();
@@ -245,10 +245,30 @@ impl Module {
         let mut variables = HashSet::new();
         let (mut properties, mut shaped) = (HashSet::new(), false);
         let mut sets_properties = false;
-        for (name, &number) in &self.names {
-            let mut all = facts.routines.remove(name).unwrap();
-            let constant = |fact: &Fact| fact.name == "arith.constant" || fact.name == "ub.poison";
-            for fact in all.iter().filter(|fact| !fact.never) {
+        for number in 0..self.functions.len() {
+            let function = &mut self.functions[number];
+            let routine = Some(function.address).filter(|&address| address != 0);
+            let (mut places, mut constants) = (HashMap::new(), Vec::new());
+            for operation in &mut function.operations {
+                if operation.name == "arith.constant" {
+                    constants.extend(operation.numbers.first().map(|&n| n as u16));
+                } else if !operation.name.starts_with("memref.") {
+                    let place = places.entry(operation.pc).or_default();
+                    let fact = facts.all.remove(&(routine, operation.pc, *place)).unwrap();
+                    *place += 1;
+                    let name = operation.name.trim_start_matches("func.");
+                    assert_eq!(fact.name.trim_start_matches("func."), name);
+                    // A constant is reached if what follows it is.
+                    let reached = constants.drain(..).filter(|_| !fact.never);
+                    named.extend(reached);
+                    operation.fact = fact;
+                }
+            }
+            let operations = self.functions[number].operations.iter();
+            for (operation, fact) in operations.map(|o| (o, &o.fact)) {
+                if fact.never || fact.name.is_empty() {
+                    continue;
+                }
                 let of_property = ["z.prop", "z.propaddr"].contains(&fact.name.as_str());
                 if of_property && !fact.assumes.is_empty() {
                     shaped = true;
@@ -271,31 +291,16 @@ impl Module {
                         all.push(origin);
                     }
                 }
-                match (fact.name.as_str(), &fact.number, fact.operands.first()) {
-                    ("arith.constant", &Some(number), _) => _ = named.insert(number as u16),
-                    ("z.get", &Some(number), _) => _ = variables.insert(number as u16),
-                    ("z.getvar", _, Some(Known::Numbers(numbers))) => {
+                match (fact.name.as_str(), fact.operands.first()) {
+                    ("z.get", _) => _ = variables.insert(operation.numbers[0] as u16),
+                    ("z.getvar", Some(Known::Numbers(numbers))) => {
                         variables.extend(numbers.iter().map(|&n| n as u16 % 256));
                     }
                     _ => {}
                 }
             }
-            // What holds at a constant holds at the operation after it.
-            for at in 1..all.len() {
-                if constant(&all[at - 1]) && !all[at - 1].globals.is_empty() {
-                    all[at].globals = std::mem::take(&mut all[at - 1].globals);
-                }
-            }
-            let mut all = all.into_iter().filter(|fact| !constant(fact));
-            for operation in &mut self.functions[number].operations {
-                if operation.name != "arith.constant" && !operation.name.starts_with("memref.") {
-                    operation.fact = all.next().unwrap();
-                    let same = operation.name.trim_start_matches("func.");
-                    assert_eq!(operation.fact.name, same, "{name}");
-                }
-            }
-            assert!(all.next().is_none(), "{name} has more operations");
         }
+        assert!(facts.all.is_empty(), "there are more operations");
         let variables = variables.into_iter().filter(|&n| n >= 16);
         self.globals = variables
             .map(|n| layout.globals + 2 * (u32::from(n) - 16))
@@ -1489,7 +1494,7 @@ impl<'a> Shadow<'a> {
                 if let Some(targets) = &op.fact.targets {
                     let found = op.fact.assumes.iter().any(|a| a == "FOUND");
                     let held = function.map_or(found, |&function| {
-                        targets.contains(&self.module.functions[function].name)
+                        targets.contains(&self.module.functions[function].address)
                     });
                     assert!(held, "{}: {address} is no target", op.pc);
                     self.held += 1;

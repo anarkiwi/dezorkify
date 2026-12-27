@@ -9,6 +9,7 @@ cargo install --path .
 dezorkify info STORY [--json]
 dezorkify disasm STORY [--json | --dot] [--routine=HEX ...] [--no-sweep]
 dezorkify pcode STORY [--routine=HEX ...] [--no-sweep]
+dezorkify facts STORY FILE [HEX ...] [--json]
 dezorkify audit STORY [--json]
 dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]
 dezorkify repeat STORY --line=TEXT ... [--key=N] [--inputs=FILE] [--turns=N] [--json]
@@ -16,7 +17,7 @@ dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--i
 dezorkify explore STORY [--inputs=FILE] [--seed=N] [--players=N] [--turns=N] [--rounds=N] [--budget=N] [--json]
 ```
 
-`info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks. `pcode` prints the meaning of each routine as a module of [MLIR](https://mlir.llvm.org), which `mlir-opt` reads with the plugin that `mlir/build.sh` makes. `audit` says what every byte of the file is and lists what does not fit together. `run` plays a story with a line of the file or of standard input for each prompt. `repeat` gives the same lines again and again until the state comes again or the story ends. `bench` repeats the turns of a file of inputs on all threads and prints how many run in a second. `explore` changes memory to take the sides of branches that random play does not, and lists what is left and the faults that it met. What needed a change is a lead and no proof, as no player may come to that state.
+`info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks. `pcode` prints the meaning of each routine as a module of [MLIR](https://mlir.llvm.org), which `mlir-opt` reads with the plugin that `mlir/build.sh` makes. `facts` prints what the plugin found at some instructions, from the [file](https://github.com/anarkiwi/dezorkify/blob/main/docs/facts.md) that it writes. `audit` says what every byte of the file is and lists what does not fit together. `run` plays a story with a line of the file or of standard input for each prompt. `repeat` gives the same lines again and again until the state comes again or the story ends. `bench` repeats the turns of a file of inputs on all threads and prints how many run in a second. `explore` changes memory to take the sides of branches that random play does not, and lists what is left and the faults that it met. What needed a change is a lead and no proof, as no player may come to that state.
 
 ```rust
 let story = dezorkify::Story::new(std::fs::read("story.z5")?)?;

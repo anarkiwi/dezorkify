@@ -1,95 +1,99 @@
-//! The facts that the analysis of the plugin writes to p-code, read back from its text.
+//! The facts of a story as the tests use them, from the file of the plugin, or from its text.
 #![allow(dead_code)]
+pub use dezorkify::Known;
+use dezorkify::{Needs, Operation, Story, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     str::FromStr,
 };
 
-pub const DATA: u32 = 1 << 16;
+pub const DATA: u32 = Known::DATA as u32;
 
-/// What a value can be.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Known {
-    Any,
-    /// In order. As an address that a base comes from, one that is `DATA` plus a number is the data
-    /// of the properties with that number.
-    Numbers(Vec<i32>),
-    Range {
-        low: i16,
-        high: i16,
-        step: i32,
-    },
-}
+/// The assumptions that the analysis can go without, in the order of their bits in what a fact needs.
+pub const ASSUMPTIONS: [&str; 6] = [
+    "TABLES",
+    "BOUNDS",
+    "NAMED",
+    "INTERRUPT",
+    "REFERRED",
+    "FOUND",
+];
+/// The bit of what is found without any of them but `FOUND`.
+pub const PROVEN: u8 = 1 << ASSUMPTIONS.len();
 
-impl Known {
-    pub fn has(&self, value: u16) -> bool {
-        let value = value as i16;
-        match self {
-            Known::Any => true,
-            Known::Numbers(all) => all.binary_search(&value.into()).is_ok(),
-            &Known::Range { low, high, step } => {
-                (low..=high).contains(&value) && (i32::from(value) - i32::from(low)) % step == 0
-            }
-        }
-    }
-
-    /// Whether all values of another fact are in this one.
-    pub fn holds(&self, other: &Known) -> bool {
-        match (self, other) {
-            (Known::Any, _) => true,
-            (_, Known::Any) => false,
-            _ => self == other || other.values().into_iter().all(|value| self.has(value)),
-        }
-    }
-
-    /// All values.
-    pub fn values(&self) -> Vec<u16> {
-        match self {
-            Known::Any => (0..=u16::MAX).collect(),
-            Known::Numbers(all) => all.iter().map(|&n| n as u16).collect(),
-            &Known::Range { low, high, step } => (low.into()..=i32::from(high))
-                .step_by(step as usize)
-                .map(|n| n as u16)
-                .collect(),
-        }
-    }
+/// What the facts of an operation need, if that was asked for. What can be anything has none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Needed {
+    pub operands: Vec<Option<u8>>,
+    pub results: Vec<Option<u8>>,
+    pub globals: Vec<Option<u8>>,
+    /// Of `never`, or of the targets if they are known.
+    pub own: Option<u8>,
 }
 
 /// What was found of an operation.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
-    /// The operation without its dialect if that is `func`.
     pub name: String,
-    /// The number of a constant or of a global.
-    pub number: Option<i64>,
-    /// Its operands and results. Those at the end can be missing, and can be anything.
+    /// They are empty if all can be anything.
     pub operands: Vec<Known>,
     pub results: Vec<Known>,
     pub assumes: Vec<String>,
-    /// All routines that a dispatch can go to, if they are known.
-    pub targets: Option<HashSet<String>>,
+    /// The addresses of all routines that a dispatch can go to, if they are known.
+    pub targets: Option<Vec<u32>>,
     /// For each operand that is the base of a table, the addresses that it comes from: of what the
     /// facts say is read there, and of what is written there without a known end.
     pub from: Vec<Known>,
     pub apart: Vec<Known>,
-    /// The globals before it, if the text has them there.
+    /// The globals before it, if it has them.
     pub globals: Vec<Known>,
     /// Whether no run comes to it.
     pub never: bool,
-    /// Which assumptions the facts of the operands and results need, and then those of the targets, or
-    /// only that of `never`. The same of the globals.
-    pub needs: Vec<u8>,
-    pub needs_globals: Vec<u8>,
+    pub needs: Needed,
 }
+
+/// The routine and the instruction of an operation, and its place there without constants.
+pub type Key = (Option<u32>, u32, u32);
 
 #[derive(Default)]
 pub struct Facts {
-    /// The operations of each routine in order.
-    pub routines: HashMap<String, Vec<Fact>>,
+    pub all: BTreeMap<Key, Fact>,
     /// All assumptions that any fact rests on.
     pub assumes: Vec<String>,
     /// Those that are left and used if one is left out, or all but `FOUND`.
-    pub without: Vec<(String, Vec<String>)>,
+    pub without: BTreeMap<String, Vec<String>>,
+}
+
+fn bits(needs: &Needs) -> u8 {
+    let bit = |name: &String| 1 << ASSUMPTIONS.iter().position(|a| a == name).unwrap();
+    let all: u8 = needs.assumptions.iter().map(bit).sum();
+    all | if needs.proven { PROVEN } else { 0 }
+}
+
+impl From<Operation<'_>> for Fact {
+    fn from(operation: Operation) -> Fact {
+        let known = |all: &[&Value]| all.iter().map(|v| v.known.clone()).collect();
+        let needs = |all: &[&Value]| all.iter().map(|v| v.needs.as_deref().map(bits)).collect();
+        let (operands, results) = (operation.operands(), operation.results());
+        let globals: Vec<_> = (16..=255).map_while(|n| operation.global(n)).collect();
+        Fact {
+            name: operation.name().into(),
+            operands: known(&operands),
+            results: known(&results),
+            assumes: operation.assumes().to_vec(),
+            targets: operation.targets().map(<[u32]>::to_vec),
+            from: known(&operation.from()),
+            apart: known(&operation.apart()),
+            globals: known(&globals),
+            never: operation.never(),
+            needs: Needed {
+                operands: needs(&operands),
+                results: needs(&results),
+                globals: needs(&globals),
+                own: operation.needs().map(bits),
+            },
+        }
+    }
 }
 
 /// The text of an attribute that is a list.
@@ -107,7 +111,7 @@ fn words(line: &str) -> Vec<String> {
     names(list(line, "z.assumes"))
 }
 
-fn without(line: &str) -> Vec<(String, Vec<String>)> {
+fn without(line: &str) -> BTreeMap<String, Vec<String>> {
     let found = line.split_once("z.without = {");
     let all = found.map_or("", |(_, rest)| rest.split_once('}').unwrap().0);
     let all = all.split("], ").filter(|one| !one.is_empty());
@@ -126,12 +130,31 @@ fn bytes(line: &str, name: &str) -> Vec<u8> {
     all.map(|one| one.parse().unwrap()).collect()
 }
 
-/// The routines of a dispatch that has all of them.
-fn targets(line: &str) -> Option<HashSet<String>> {
+/// The addresses of the routines of a dispatch that has all of them.
+fn targets(line: &str) -> Option<Vec<u32>> {
     let (_, rest) = line.split_once("z.dispatch ")?.1.split_once(") [")?;
     let all = rest.split_once("] complete")?.0.split(", ");
-    let all = all.filter_map(|name| name.strip_prefix('@'));
-    Some(all.map(String::from).collect())
+    let all = all.filter_map(|name| address(name.strip_prefix('@')?));
+    let mut all: Vec<u32> = all.collect();
+    all.sort_unstable();
+    Some(all)
+}
+
+/// The address of a routine by its name. The code that a story starts with has none.
+fn address(name: &str) -> Option<u32> {
+    u32::from_str_radix(name.strip_prefix('r')?, 16).ok()
+}
+
+/// The needs of some values. What can be anything has the bit of what needs nothing.
+fn needed(all: &[Known], bytes: &[u8]) -> Vec<Option<u8>> {
+    let of = |(known, &byte): (&Known, &u8)| {
+        assert!(*known != Known::Any || byte == PROVEN);
+        (*known != Known::Any).then_some(byte)
+    };
+    match bytes.is_empty() {
+        true => vec![None; all.len()],
+        false => all.iter().zip(bytes).map(of).collect(),
+    }
 }
 
 fn known(line: &str, name: &str) -> Vec<Known> {
@@ -165,8 +188,27 @@ fn known(line: &str, name: &str) -> Vec<Known> {
 }
 
 impl Facts {
-    /// Read text that was printed with `--mlir-print-local-scope`.
-    pub fn read(text: &str) -> Facts {
+    /// Read the file of the plugin.
+    pub fn read(file: &[u8], story: &Story) -> Facts {
+        let facts = dezorkify::Facts::read(file, story).unwrap();
+        assert!(facts.about.unknown.is_empty());
+        let key = |o: &Operation| (o.routine, o.pc, o.number);
+        let all: BTreeMap<Key, Fact> = facts.operations().map(|o| (key(&o), o.into())).collect();
+        assert_eq!(
+            all.len(),
+            facts.operations().count(),
+            "a key is twice there"
+        );
+        Facts {
+            all,
+            assumes: facts.about.assumes,
+            without: facts.about.without,
+        }
+    }
+
+    /// Read text that was printed with `--mlir-print-local-scope`. Also returns the operations that
+    /// no run comes to because of one before them in their block.
+    pub fn read_text(text: &str) -> (Facts, HashSet<Key>) {
         let mut lines = text.lines();
         let first = lines.next().unwrap();
         let mut facts = Facts {
@@ -174,47 +216,81 @@ impl Facts {
             without: without(first),
             ..Facts::default()
         };
-        let (mut routine, mut never) = (String::new(), false);
+        let mut after = HashSet::new();
+        let mut numbers: HashMap<u32, u32> = HashMap::new();
+        let (mut routine, mut never, mut own) = (None, false, None);
+        // The globals at a constant are those at the operation after it.
+        let (mut globals, mut needs_globals) = (Vec::new(), Vec::new());
         for line in lines.map(str::trim_start) {
             if let Some(rest) = line.strip_prefix("func.func @") {
-                routine = rest.split_once('(').unwrap().0.into();
-                facts.routines.insert(routine.clone(), Vec::new());
+                routine = address(rest.split_once('(').unwrap().0);
+                numbers.clear();
             }
             // A block has a label, except for the first one.
             if line.starts_with('^') || line.starts_with("func.func") {
-                never = false;
+                (never, own) = (false, None);
                 continue;
             }
             let operation = match line.split_once(" = ") {
                 Some((_, operation)) if line.starts_with('%') => operation,
                 _ => line,
             };
-            let (name, rest) = operation.split_once(' ').unwrap_or((operation, ""));
+            let name = operation.split(' ').next().unwrap();
             if name.is_empty() || name.starts_with('}') {
                 continue;
             }
-            // No run comes to the rest of the block.
-            never |= line.contains("{z.never") || line.contains(", z.never");
-            // A constant has its attributes first.
-            let after = rest.split_once("} ").filter(|_| rest.starts_with('{'));
-            let first = after.map_or(rest, |(_, number)| number);
-            let first = first.split([' ', ',']).next().unwrap();
+            if line.contains("z.globals = ") {
+                globals = known(line, "z.globals");
+                needs_globals = needed(&globals, &bytes(line, "z.needs_globals"));
+            }
+            let mut needs = bytes(line, "z.needs");
+            let follows = never;
+            if line.contains("{z.never") || line.contains(", z.never") {
+                (never, own) = (true, needs.pop());
+            }
+            if ["arith.constant", "ub.poison"].contains(&name) {
+                continue;
+            }
+            let targets = targets(line);
+            let of_targets = needs.pop_if(|_| name == "z.dispatch");
+            let (operands, results) = (known(line, "z.in"), known(line, "z.out"));
+            // A list is absent if all of it can be anything.
+            let all = needs.len();
+            let first = &needs[..operands.len().min(all)];
+            let last = &needs[all - results.len().min(all)..];
+            assert!(operands.is_empty() || results.is_empty() || first.len() + last.len() == all);
+            let needs = Needed {
+                operands: needed(&operands, first),
+                results: needed(&results, last),
+                globals: std::mem::take(&mut needs_globals),
+                own: match never {
+                    true => own,
+                    false => of_targets.filter(|_| targets.is_some()),
+                },
+            };
+            let (_, location) = line.rsplit_once(" loc(\"story\":").unwrap();
+            let pc = location.split_once(':').unwrap().0.parse().unwrap();
+            let number = numbers.entry(pc).or_default();
+            let key = (routine, pc, *number);
+            *number += 1;
+            let func = if name.contains('.') { "" } else { "func." };
             let fact = Fact {
-                name: name.trim_start_matches("func.").into(),
-                number: first.parse().ok(),
-                operands: known(line, "z.in"),
-                results: known(line, "z.out"),
+                name: format!("{func}{name}"),
+                operands,
+                results,
                 assumes: words(line),
-                targets: targets(line),
+                targets,
                 from: known(line, "z.from"),
                 apart: known(line, "z.apart"),
-                globals: known(line, "z.globals"),
+                globals: std::mem::take(&mut globals),
                 never,
-                needs: bytes(line, "z.needs"),
-                needs_globals: bytes(line, "z.needs_globals"),
+                needs,
             };
-            facts.routines.get_mut(&routine).unwrap().push(fact);
+            if follows {
+                after.insert(key);
+            }
+            facts.all.insert(key, fact);
         }
-        facts
+        (facts, after)
     }
 }

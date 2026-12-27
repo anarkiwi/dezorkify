@@ -25,6 +25,11 @@ pub fn lift(story: &Story, found: &Disassembly, out: &mut impl Write) -> io::Res
     if let Some(entry) = entry {
         write!(out, ", z.entry = @{}", name(entry))?;
     }
+    let (dezorkify, sha256) = (env!("CARGO_PKG_VERSION"), story.sha256());
+    write!(
+        out,
+        ", z.dezorkify = \"{dezorkify}\", z.sha256 = \"{sha256}\""
+    )?;
     write!(out, ", z.bytes = dense<\"0x")?;
     for byte in &story.bytes()[..layout.length as usize] {
         write!(out, "{byte:02X}")?;

@@ -14,6 +14,7 @@
 
 #include "any.h"
 #include "basis.h"
+#include "facts.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -2838,8 +2839,18 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     ModuleOp module = getOperation();
     OwningOpRef<ModuleOp> plain = basis ? module.clone() : ModuleOp();
     if (failed(analyze(module, options)) ||
-        (basis && failed(findNeeds(module, *plain, options))))
+        (basis && failed(findNeeds(module, *plain, options))) ||
+        (!facts.empty() && failed(writeFacts(module))))
       signalPassFailure();
+  }
+
+  LogicalResult writeFacts(ModuleOp module) {
+    z::Told told{{}, {open.begin(), open.end()}, globals, basis};
+    for (const std::string &name : assumed)
+      told.assumed.push_back(name);
+    llvm::sort(told.assumed);
+    llvm::sort(told.open);
+    return z::writeFacts(module, facts, told);
   }
 
   ListOption<std::string> assumed{
@@ -2856,6 +2867,9 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
   Option<bool> basis{*this, "basis",
                      llvm::cl::desc("Write which assumptions each fact needs"),
                      llvm::cl::init(false)};
+  Option<std::string> facts{
+      *this, "facts",
+      llvm::cl::desc("Also write the facts to a file of this name")};
 };
 
 } // namespace

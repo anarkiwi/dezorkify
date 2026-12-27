@@ -1,0 +1,391 @@
+//===- facts.cpp - The file of facts --------------------------------------===//
+
+#include "facts.h"
+#include "basis.h"
+#include "z.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+namespace json = llvm::json;
+
+namespace {
+
+constexpr int Major = 1, Minor = 0;
+
+/// Texts of JSON without equal ones, which have numbers in order.
+class Shared {
+public:
+  unsigned add(function_ref<void(json::OStream &)> write) {
+    std::string text;
+    llvm::raw_string_ostream out(text);
+    json::OStream to(out);
+    write(to);
+    auto [found, isNew] = numbers.try_emplace(text, all.size());
+    if (isNew)
+      all.push_back(found->getKey());
+    return found->second;
+  }
+
+  void write(json::OStream &to) const {
+    to.array([&] {
+      for (StringRef text : all)
+        to.rawValue(text);
+    });
+  }
+
+private:
+  llvm::StringMap<unsigned> numbers;
+  std::vector<StringRef> all;
+};
+
+/// An operation that is no constant, with what holds before its block if it is
+/// the first there.
+struct Place {
+  unsigned pc, fact;
+  ArrayAttr globals;
+  DenseI8ArrayAttr needs;
+};
+
+class Writer {
+public:
+  Writer(ModuleOp module, const z::Told &told)
+      : module(module), told(told), symbols(module) {}
+
+  LogicalResult collect();
+  void write(json::OStream &to);
+
+private:
+  LogicalResult collect(Block &block, std::vector<Place> &places);
+  FailureOr<unsigned> fact(Operation &op, bool never, std::optional<int> why);
+  unsigned need(int bits);
+  unsigned value(Attribute known, std::optional<int> bits);
+  void names(json::OStream &to, StringRef key, Attribute all);
+  void addGlobals(const Place &place);
+  void writeStory(json::OStream &to);
+
+  ModuleOp module;
+  const z::Told &told;
+  SymbolTable symbols;
+  Shared needs, values, facts;
+  /// The number of each value by its attribute and what it needs, or -1.
+  llvm::DenseMap<std::pair<Attribute, int>, unsigned> known;
+  struct Code {
+    std::optional<int> address;
+    std::vector<Place> places;
+  };
+  std::vector<Code> routines;
+  /// The operations that have globals, and where each global changes.
+  std::vector<unsigned> blocks;
+  std::vector<std::vector<std::pair<unsigned, unsigned>>> columns;
+  unsigned count = 0;
+};
+
+} // namespace
+
+/// The byte of a fact, if there is one.
+static std::optional<int> bitsAt(DenseI8ArrayAttr needs, size_t n) {
+  if (!needs || needs.empty())
+    return std::nullopt;
+  return uint8_t(needs[n]);
+}
+
+unsigned Writer::need(int bits) {
+  return needs.add([&](json::OStream &to) {
+    to.object([&] {
+      to.attributeArray("assumptions", [&] {
+        for (auto [place, name] : llvm::enumerate(z::Assumptions))
+          if (bits >> place & 1)
+            to.value(name);
+      });
+      to.attribute("proven", (bits & uint8_t(z::Proven)) != 0);
+    });
+  });
+}
+
+unsigned Writer::value(Attribute any, std::optional<int> bits) {
+  // What can be anything needs nothing.
+  if (isa<UnitAttr>(any))
+    bits.reset();
+  auto [found, isNew] = known.try_emplace({any, bits.value_or(-1)}, 0);
+  if (!isNew)
+    return found->second;
+  std::optional<unsigned> why;
+  if (bits)
+    why = need(*bits);
+  return found->second = values.add([&](json::OStream &to) {
+    to.object([&] {
+      if (auto numbers = dyn_cast<z::NumbersAttr>(any))
+        to.attributeArray("numbers", [&] {
+          for (int number : numbers.getNumbers())
+            to.value(number);
+        });
+      if (auto range = dyn_cast<z::RangeAttr>(any))
+        to.attributeArray("range", [&] {
+          for (int n : {range.getLow(), range.getHigh(), range.getStride()})
+            to.value(n);
+        });
+      if (why)
+        to.attribute("needs", *why);
+    });
+  });
+}
+
+/// A list of names, unless there is none.
+void Writer::names(json::OStream &to, StringRef key, Attribute all) {
+  if (auto list = dyn_cast_if_present<ArrayAttr>(all))
+    to.attributeArray(key, [&] {
+      for (StringAttr name : list.getAsRange<StringAttr>())
+        to.value(name.getValue());
+    });
+}
+
+/// `never` and `why` are of the block up to here.
+FailureOr<unsigned> Writer::fact(Operation &op, bool never,
+                                 std::optional<int> why) {
+  constexpr StringRef Written[] = {
+      "z.in",   "z.out",   "z.never", "z.globals", "z.assumes",
+      "z.from", "z.apart", "z.needs", "z.given",   "z.needs_globals",
+  };
+  for (NamedAttribute attribute : op.getAttrs())
+    if (attribute.getName().strref().starts_with("z.") &&
+        !llvm::is_contained(Written, attribute.getName().strref()))
+      return op.emitError("the file of facts has no place for ")
+             << attribute.getName();
+  auto bits = op.getAttrOfType<DenseI8ArrayAttr>("z.needs");
+  auto list = [&](StringRef name, std::optional<size_t> first) {
+    SmallVector<unsigned> all;
+    if (auto facts = op.getAttrOfType<ArrayAttr>(name))
+      for (auto [n, any] : llvm::enumerate(facts))
+        all.push_back(
+            value(any, first ? bitsAt(bits, *first + n) : std::nullopt));
+    return all;
+  };
+  std::pair<StringRef, SmallVector<unsigned>> lists[] = {
+      {"in", list("z.in", 0)},
+      {"out", list("z.out", op.getNumOperands())},
+      {"from", list("z.from", std::nullopt)},
+      {"apart", list("z.apart", std::nullopt)},
+  };
+  std::optional<SmallVector<int>> targets;
+  if (auto dispatch = dyn_cast<z::Dispatch>(op);
+      dispatch && dispatch.getComplete()) {
+    targets.emplace();
+    for (auto name : dispatch.getTargets().getAsRange<FlatSymbolRefAttr>()) {
+      Operation *target = symbols.lookup(name.getValue());
+      auto address = target->getAttrOfType<IntegerAttr>("z.address");
+      if (!address)
+        return op.emitError("the target ") << name << " has no address";
+      targets->push_back(address.getInt());
+    }
+    llvm::sort(*targets);
+    if (!never)
+      why = bitsAt(bits, op.getNumOperands() + op.getNumResults());
+  }
+  std::optional<unsigned> needed;
+  if (why)
+    needed = need(*why);
+  return facts.add([&](json::OStream &to) {
+    to.object([&] {
+      to.attribute("name", op.getName().getStringRef());
+      if (never)
+        to.attribute("never", true);
+      for (auto &[key, all] : lists)
+        if (!all.empty())
+          to.attributeArray(key, [&, &all = all] {
+            for (unsigned number : all)
+              to.value(number);
+          });
+      if (targets)
+        to.attributeArray("targets", [&] {
+          for (int address : *targets)
+            to.value(address);
+        });
+      if (needed)
+        to.attribute("needs", *needed);
+      names(to, "assumes", op.getAttr("z.assumes"));
+    });
+  });
+}
+
+LogicalResult Writer::collect(Block &block, std::vector<Place> &places) {
+  ArrayAttr globals;
+  DenseI8ArrayAttr needs;
+  bool never = false;
+  std::optional<int> why;
+  for (Operation &op : block) {
+    if (auto all = op.getAttrOfType<ArrayAttr>("z.globals")) {
+      globals = all;
+      needs = op.getAttrOfType<DenseI8ArrayAttr>("z.needs_globals");
+    }
+    if (op.hasAttr("z.never")) {
+      never = true;
+      why = bitsAt(op.getAttrOfType<DenseI8ArrayAttr>("z.needs"), 0);
+    }
+    // The passes before the analysis add constants and merge them.
+    if (op.hasTrait<OpTrait::ConstantLike>())
+      continue;
+    if (op.getName().getDialectNamespace() == "memref")
+      return op.emitError("the file of facts needs p-code without slots");
+    auto location = dyn_cast<FileLineColLoc>(op.getLoc());
+    // The parser gives its own location to an operation without one.
+    if (!location || location.getFilename() != "story")
+      return op.emitError("the file of facts needs the address of each "
+                          "instruction");
+    FailureOr<unsigned> found = fact(op, never, why);
+    if (failed(found))
+      return failure();
+    places.push_back({location.getLine(), *found, globals, needs});
+    globals = {};
+  }
+  return success();
+}
+
+void Writer::addGlobals(const Place &place) {
+  unsigned block = blocks.size();
+  blocks.push_back(count);
+  columns.resize(place.globals.size());
+  for (auto [n, any] : llvm::enumerate(place.globals)) {
+    unsigned number = value(any, bitsAt(place.needs, n));
+    if (columns[n].empty() || columns[n].back().second != number)
+      columns[n].push_back({block, number});
+  }
+}
+
+LogicalResult Writer::collect() {
+  if (!module->getAttrOfType<StringAttr>("z.sha256") ||
+      !module->getAttrOfType<DenseIntElementsAttr>("z.bytes"))
+    return module.emitError("the file of facts needs the story of the module");
+  for (auto function : module.getOps<func::FuncOp>()) {
+    Code code;
+    if (auto address = function->getAttrOfType<IntegerAttr>("z.address"))
+      code.address = address.getInt();
+    for (Block &block : function.getBody())
+      if (failed(collect(block, code.places)))
+        return failure();
+    // Operations of one instruction keep their order.
+    llvm::stable_sort(code.places, [](const Place &a, const Place &b) {
+      return a.pc < b.pc;
+    });
+    for (const Place &place : code.places) {
+      if (place.globals)
+        addGlobals(place);
+      ++count;
+    }
+    routines.push_back(std::move(code));
+  }
+  return success();
+}
+
+void Writer::writeStory(json::OStream &to) {
+  auto bytes = module->getAttrOfType<DenseIntElementsAttr>("z.bytes");
+  SmallVector<uint8_t> head;
+  for (APInt byte : llvm::make_range(bytes.value_begin<APInt>(),
+                                     bytes.value_begin<APInt>() +
+                                         std::min<int64_t>(64, bytes.size())))
+    head.push_back(byte.getZExtValue());
+  head.resize(64);
+  std::string serial;
+  for (uint8_t byte : ArrayRef(head).slice(0x12, 6)) {
+    if (byte >= 0x80)
+      serial += char(0xc0 | byte >> 6);
+    serial += byte < 0x80 ? char(byte) : char(0x80 | (byte & 0x3f));
+  }
+  to.attributeObject("story", [&] {
+    to.attribute("sha256",
+                 module->getAttrOfType<StringAttr>("z.sha256").getValue());
+    to.attribute("release", head[2] << 8 | head[3]);
+    to.attribute("serial", serial);
+    to.attribute("checksum", head[0x1c] << 8 | head[0x1d]);
+  });
+}
+
+void Writer::write(json::OStream &to) {
+  to.object([&] {
+    to.attributeArray("version", [&] {
+      to.value(Major);
+      to.value(Minor);
+    });
+    if (auto version = module->getAttrOfType<StringAttr>("z.dezorkify"))
+      to.attribute("dezorkify", version.getValue());
+    writeStory(to);
+    to.attributeObject("options", [&] {
+      to.attributeArray("assume", [&] {
+        for (StringRef name : told.assumed)
+          to.value(name);
+      });
+      to.attributeArray("open", [&] {
+        for (unsigned pc : told.open)
+          to.value(pc);
+      });
+      to.attribute("globals", told.globals);
+      to.attribute("basis", told.basis);
+    });
+    names(to, "assumes", module->getAttr("z.assumes"));
+    if (auto runs = module->getAttrOfType<DictionaryAttr>("z.without"))
+      to.attributeObject("without", [&] {
+        for (NamedAttribute run : runs)
+          names(to, run.getName(), run.getValue());
+      });
+    std::pair<StringRef, const Shared &> tables[] = {
+        {"needs", needs}, {"values", values}, {"facts", facts}};
+    for (auto &[key, table] : tables) {
+      to.attributeBegin(key);
+      table.write(to);
+      to.attributeEnd();
+    }
+    to.attributeArray("routines", [&] {
+      for (const Code &code : routines)
+        to.object([&] {
+          if (code.address)
+            to.attribute("address", *code.address);
+          to.attributeArray("code", [&] {
+            ArrayRef<Place> rest = code.places;
+            while (!rest.empty()) {
+              unsigned pc = rest.front().pc;
+              to.array([&] {
+                to.value(pc);
+                for (; !rest.empty() && rest.front().pc == pc;
+                     rest = rest.drop_front())
+                  to.value(rest.front().fact);
+              });
+            }
+          });
+        });
+    });
+    if (told.globals)
+      to.attributeObject("globals", [&] {
+        to.attributeArray("blocks", [&] {
+          for (unsigned block : blocks)
+            to.value(block);
+        });
+        to.attributeArray("columns", [&] {
+          for (auto &column : columns)
+            to.array([&] {
+              for (auto [block, number] : column) {
+                to.value(block);
+                to.value(number);
+              }
+            });
+        });
+      });
+  });
+}
+
+LogicalResult z::writeFacts(ModuleOp module, StringRef path, const Told &told) {
+  Writer writer(module, told);
+  if (failed(writer.collect()))
+    return failure();
+  llvm::Error error =
+      llvm::writeToOutput(path, [&](raw_ostream &out) -> llvm::Error {
+        json::OStream to(out);
+        writer.write(to);
+        out << '\n';
+        return llvm::Error::success();
+      });
+  if (error)
+    return module.emitError("cannot write the facts: ")
+           << llvm::toString(std::move(error));
+  return success();
+}
