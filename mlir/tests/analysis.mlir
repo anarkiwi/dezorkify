@@ -712,8 +712,13 @@ func.func @start() -> i16 {
   %twenty = arith.constant 20 : i16
   // CHECK: call{{.*}}{z.in = [#z.numbers<20>], z.out = [#z.numbers<61>]}
   %0 = func.call @loop(%twenty) : (i16) -> i16
-  // CHECK: call{{.*}}{z.in = [#z.numbers<10>], z.out = [#z.numbers<61>]}
-  %1 = func.call @loop(%ten) : (i16) -> i16
+  %k = arith.constant 12 : i16
+  %a = z.loadw %k[%k]
+  %one = arith.constant 1 : i16
+  %b = arith.andi %a, %one : i16
+  %less = arith.addi %b, %ten : i16
+  // CHECK: call{{.*}}{z.in = [#z.numbers<10, 11>], z.out = [#z.numbers<61>]}
+  %1 = func.call @loop(%less) : (i16) -> i16
   // CHECK: return{{.*}}{z.in = [#z.numbers<61>]}
   return %1 : i16
 }
@@ -3008,8 +3013,11 @@ func.func @start() -> i16 {
 // from the first one is then not read through it, and a write that stays with
 // that address misses the word at 100.
 // CHECK: module attributes
+// PROVEN: module attributes
 module attributes {z.version = 3 : i32, z.entry = @start,
     z.bytes = dense<"0x0300000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000070000000000000000000000000000000000000000000000000000000000000000000000050000000000000000"> : tensor<110xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
 func.func @start() -> i16 {
   %zero = arith.constant 0 : i16
   %a = arith.constant 64 : i16
@@ -3031,5 +3039,103 @@ func.func @start() -> i16 {
   // CHECK: z.loadw %c100_i16{{.*}}z.out = [#z.numbers<5>]
   %2 = z.loadw %b[%zero]
   return %zero : i16
+}
+}
+
+// -----
+
+// A counter in memory that can be all numbers later. A test still holds where it is stepped.
+// CHECK: module attributes {z.assumes = ["LEGAL"
+// PROVEN: module attributes {z.assumes = ["LEGAL"
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %k = arith.constant 12 : i16
+  %a = z.loadw %k[%k]
+  %zero = arith.constant 0 : i16
+  %table = arith.constant 1000 : i16
+  %place = arith.addi %table, %zero : i16
+  z.storew %zero, %place[%zero]
+  %0 = func.call @step(%place) : (i16) -> i16
+  z.storew %a, %place[%0]
+  %1 = func.call @step(%place) : (i16) -> i16
+  return %1 : i16
+}
+// CHECK-LABEL: func.func @step
+// PROVEN-LABEL: func.func @step
+func.func @step(%place: i16) -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %last = arith.constant 15 : i16
+  %0 = z.loadw %place[%zero]
+  %1 = arith.cmpi slt, %0, %last : i16
+  cf.cond_br %1, ^less, ^end
+^less:
+  // CHECK: arith.addi{{.*}}{z.in = [#z.range<-32768 to 14 by 1>, #z.numbers<1>], z.out = [#z.range<-32767 to 15 by 1>]}
+  %2 = arith.addi %0, %one : i16
+  z.storew %2, %place[%zero]
+  cf.br ^end
+^end:
+  return %zero : i16
+}
+}
+
+// -----
+
+// Values with bounds of their own that enter loops later than another one.
+// CHECK: module attributes {z.assumes = ["LEGAL"
+// PROVEN: module attributes {z.assumes = ["LEGAL"
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %k = arith.constant 12 : i16
+  %a = z.loadw %k[%k]
+  %five = arith.constant 5 : i16
+  %two = arith.constant 2 : i16
+  %half = z.div %a, %two
+  %0 = func.call @loop(%five) : (i16) -> i16
+  %1 = func.call @loop(%half) : (i16) -> i16
+  %byte = z.loadb %k[%a]
+  %2 = func.call @bytes(%five) : (i16) -> i16
+  %3 = func.call @bytes(%byte) : (i16) -> i16
+  return %3 : i16
+}
+// CHECK-LABEL: func.func @loop
+// PROVEN-LABEL: func.func @loop
+func.func @loop(%from: i16) -> i16 {
+  %k = arith.constant 12 : i16
+  %end = z.loadw %k[%k]
+  %two = arith.constant 2 : i16
+  %seven = arith.constant 7 : i16
+  cf.br ^step(%from : i16)
+^step(%n: i16):
+  // CHECK: arith.addi{{.*}}{z.in = [#z.range<-16384 to 16383 by 1>, #z.numbers<2>], z.out = [#z.range<-16382 to 16385 by 1>]}
+  %0 = arith.addi %n, %two : i16
+  %1 = arith.andi %0, %seven : i16
+  %2 = arith.cmpi eq, %1, %end : i16
+  cf.cond_br %2, ^end, ^step(%1 : i16)
+^end:
+  return %1 : i16
+}
+// CHECK-LABEL: func.func @bytes
+// PROVEN-LABEL: func.func @bytes
+func.func @bytes(%from: i16) -> i16 {
+  %k = arith.constant 12 : i16
+  %end = z.loadw %k[%k]
+  %two = arith.constant 2 : i16
+  %seven = arith.constant 7 : i16
+  cf.br ^step(%from : i16)
+^step(%n: i16):
+  // CHECK: arith.addi{{.*}}{z.in = [#z.range<0 to 255 by 1>, #z.numbers<2>], z.out = [#z.range<2 to 257 by 1>]}
+  %0 = arith.addi %n, %two : i16
+  %1 = arith.andi %0, %seven : i16
+  %2 = arith.cmpi eq, %1, %end : i16
+  cf.cond_br %2, ^end, ^step(%1 : i16)
+^end:
+  return %1 : i16
 }
 }

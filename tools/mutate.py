@@ -208,8 +208,26 @@ CHANGES = [
         "before[n] = sets.widen(before[n], in[n], limits, down, up);",
         "before[n] = sets.join(before[n], in[n]);",
     ),
-    ("no test limits a cycle", ANALYSIS, "llvm::for_each(tests->numbers, bound);", ""),
+    ("no test limits a cycle", ANALYSIS, "llvm::for_each(all->numbers, bound);", ""),
     ("no value limits a cycle", ANALYSIS, "bound(any->low), bound(any->high);", "(void)any;"),
+    (
+        "a test does not limit what is widened",
+        ANALYSIS,
+        "in[n] = tested(before[n], op->getOperand(n));",
+        "in[n] = before[n];",
+    ),
+    (
+        "no copy has the bounds of its source",
+        ANALYSIS,
+        "to->sources->insert(whole->begin(), whole->end());",
+        ";",
+    ),
+    (
+        "a load has no bounds",
+        ANALYSIS,
+        "(isPure(op) || isa<InferIntRangeInterface>(op)))",
+        "isPure(op))",
+    ),
     ("a step down is one up", ANALYSIS, "down = in[1 - n]->low < 0;", "down = true;"),
     (
         "the layout of objects stays",

@@ -83,7 +83,7 @@ fn dialect_has_effects_and_ranges() {
     check("mlir/tests/folds.mlir", "CHECK", &["--canonicalize"]);
 }
 
-/// Exact facts of small examples, with different assumptions.
+/// Exact facts of small examples, with different assumptions and in either order of visits.
 #[test]
 fn analysis_finds_what_can_be() {
     let others = "assume=TABLES,BOUNDS,NAMED,INTERRUPT,REFERRED,FOUND";
@@ -94,9 +94,12 @@ fn analysis_finds_what_can_be() {
         ("ends", "WITHOUT", others),
         ("basis", "CHECK", "basis=true"),
     ] {
-        let passes = format!("--pass-pipeline=builtin.module(z-analyze{{{options}}})");
-        let options = ["--split-input-file", &passes];
-        check(&format!("mlir/tests/{file}.mlir"), prefix, &options);
+        for reverse in [false, true] {
+            let options = format!("{options} reverse={reverse}");
+            let passes = format!("--pass-pipeline=builtin.module(z-analyze{{{options}}})");
+            let options = ["--split-input-file", &passes];
+            check(&format!("mlir/tests/{file}.mlir"), prefix, &options);
+        }
     }
 }
 
@@ -517,8 +520,8 @@ fn hold(
 
 const LINES: [&str; 8] = ["ball foo ball", "c", "r", "n", "m", "f", "z", "look"];
 
-#[test]
-fn facts_hold_in_fixtures_and_random_stories() {
+/// Stories that are made for tests, by names.
+fn made() -> Vec<(String, Vec<u8>)> {
     let fixtures = (3..=8)
         .map(|v| ("play", v))
         .chain([5, 6, 8].map(|v| ("keys", v)));
@@ -530,8 +533,24 @@ fn facts_hold_in_fixtures_and_random_stories() {
             make::random_story(version, seed),
         )
     });
-    let all: Vec<_> = fixtures.chain(random).collect();
-    let all = all.into_par_iter().progress().map(|(name, bytes)| {
+    fixtures.chain(random).collect()
+}
+
+/// The order of visits is a matter of time only.
+#[test]
+fn facts_do_not_depend_on_the_order_of_visits() {
+    made().into_par_iter().progress().for_each(|(name, bytes)| {
+        let story = Story::new(bytes).unwrap();
+        let text = Module::new(&story, &[], true).text;
+        let [one, other] = ["false", "true"]
+            .map(|reverse| run(&text, &format!("globals=true reverse={reverse}"), false).1);
+        assert!(one == other, "{name}");
+    });
+}
+
+#[test]
+fn facts_hold_in_fixtures_and_random_stories() {
+    let all = made().into_par_iter().progress().map(|(name, bytes)| {
         let story = Story::new(bytes).unwrap();
         let (held, open) = hold(&name, &story, true, 100_000, &LINES);
         println!("{name}: {held} facts held, nothing assumed of {open:?}");
