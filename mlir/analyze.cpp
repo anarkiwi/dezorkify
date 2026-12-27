@@ -14,12 +14,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "any.h"
+#include "basis.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/Threading.h"
 #include "mlir/Pass/Pass.h"
 #include "objects.h"
 #include "z.h"
@@ -649,10 +651,11 @@ private:
   Any content(Operation *op, const Span &span, Any from);
   void loseTables() { set(&Program::tableless); }
   void fillBuffer(Operation *op, unsigned which, Any base, int part, Flow &now);
-  /// Say of an operand which addresses it comes from.
+  /// Say of an operand which addresses it comes from. One that a system
+  /// operation lacks has no place for that.
   void note(SmallVectorImpl<Attribute> &all, Operation *op, unsigned which,
             Any from) {
-    if (!writing)
+    if (!writing || which >= op->getNumOperands())
       return;
     all.resize(op->getNumOperands(), UnitAttr::get(module.getContext()));
     all[which] =
@@ -2168,6 +2171,9 @@ bool Analyzer::step(Operation *op, Flow &now) {
 }
 
 LogicalResult Analyzer::visit(ProgramPoint *point) {
+  // Then nothing is known, whatever else is found.
+  if (program()->lost)
+    return success();
   // The solver has a turn for each point that waits. Edges that come to be live
   // give it a point.
   if (!settled && point != programPoint) {
@@ -2306,18 +2312,78 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     return "Find what the values and globals of a story can be";
   }
 
+  /// Write the facts to a module.
+  static LogicalResult analyze(ModuleOp module, const Options &options) {
+    DataFlowSolver solver;
+    solver.load<dataflow::DeadCodeAnalysis>();
+    auto *analyzer = solver.load<Analyzer>(module, options);
+    if (failed(solver.initializeAndRun(module)))
+      return failure();
+    analyzer->annotate();
+    return success();
+  }
+
+  /// Analyze copies without each of the assumptions that were used, and without
+  /// all but `FOUND`. They have nothing in common but the context.
+  LogicalResult findNeeds(ModuleOp module, ModuleOp plain,
+                          const Options &options) {
+    struct Copy {
+      int8_t bit;
+      StringRef name;
+      OwningOpRef<ModuleOp> module;
+      Options options;
+    };
+    auto name = [&](StringRef what) {
+      return StringAttr::get(&getContext(), what);
+    };
+    auto usedIn = [](ModuleOp module) {
+      return module->getAttrOfType<ArrayAttr>("z.assumes");
+    };
+    ArrayAttr used = usedIn(module);
+    // Then nothing is known.
+    if (used.empty())
+      return success();
+    std::vector<Copy> copies;
+    copies.push_back({z::Proven, "ALL", plain.clone(), options});
+    llvm::StringSet<> least;
+    if (options.assumed.contains(Found))
+      least.insert(Found);
+    copies.back().options.assumed = least;
+    for (auto [place, what] : llvm::enumerate(z::Assumptions)) {
+      if (!llvm::is_contained(used, name(what)))
+        continue;
+      Options others = options;
+      others.assumed.erase(what);
+      copies.push_back({int8_t(1 << place), what, plain.clone(), others});
+    }
+    if (failed(failableParallelForEach(&getContext(), copies, [](Copy &copy) {
+          return analyze(*copy.module, copy.options);
+        })))
+      return failure();
+    SmallVector<z::Without> runs;
+    SmallVector<NamedAttribute> all;
+    for (Copy &copy : copies) {
+      runs.push_back({copy.bit, *copy.module});
+      all.emplace_back(copy.name, usedIn(*copy.module));
+    }
+    z::writeNeeds(
+        module, runs,
+        llvm::is_contained(usedIn(*copies.front().module), name(Found)));
+    module->setAttr("z.without", DictionaryAttr::get(&getContext(), all));
+    return success();
+  }
+
   void runOnOperation() override {
     Options options;
     for (const std::string &name : assumed)
       options.assumed.insert(name);
     options.open.insert(open.begin(), open.end());
     options.globals = globals;
-    DataFlowSolver solver;
-    solver.load<dataflow::DeadCodeAnalysis>();
-    auto *analyzer = solver.load<Analyzer>(getOperation(), options);
-    if (failed(solver.initializeAndRun(getOperation())))
-      return signalPassFailure();
-    analyzer->annotate();
+    ModuleOp module = getOperation();
+    OwningOpRef<ModuleOp> plain = basis ? module.clone() : ModuleOp();
+    if (failed(analyze(module, options)) ||
+        (basis && failed(findNeeds(module, *plain, options))))
+      signalPassFailure();
   }
 
   ListOption<std::string> assumed{
@@ -2331,6 +2397,9 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
   Option<bool> globals{*this, "globals",
                        llvm::cl::desc("Write the globals at each block"),
                        llvm::cl::init(false)};
+  Option<bool> basis{*this, "basis",
+                     llvm::cl::desc("Write which assumptions each fact needs"),
+                     llvm::cl::init(false)};
 };
 
 } // namespace

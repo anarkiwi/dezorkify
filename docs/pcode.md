@@ -89,7 +89,7 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 7. **Properties.** `z.prop` and `z.setprop` go to the first word of the data, or to its byte. A write through an address goes to the properties whose first word it can reach, so the addresses that `z.propaddr` gives are those of the file. A property that comes after one with a lesser number is never found, as the search ends there. All of this needs the layout of the object tables: the pointers of the objects, and the bytes with numbers and sizes. If a write can go there, nothing is known of any property.
 8. **Addresses.** A constant and a word of the file can be the address of a table, and the address of a property is one in its data. Sums, differences and masks of it stay addresses in that table, however little is known of the offset. Products, quotients, shifts and bytes are counts. So a write through a base that nothing bounds still has its tables, and needs `BOUNDS` and not `NAMED`.
 9. **Not covered:** two counters that are stepped together of which only one is tested. That needs a relation of the two, or the number of turns of a loop, and no lattice here has it.
-10. Summaries use the call graph of the analysis. Where joining all callers loses a bound, a routine is taken apart by the constants that it is called with, up to a limit that the fact names.
+10. **Not there yet:** where joining all callers of a routine loses a bound, it could be taken apart by the constants that it is called with, up to a limit that the fact names. So far a routine has one state for all of its callers.
 
 The pass is `z-analyze`, after `mem2reg`:
 
@@ -103,6 +103,7 @@ mlir-opt --load-dialect-plugin=z.so --load-pass-plugin=z.so \
 | `assume=NAME,...` | the assumptions that may be made. By default all that are marked in [basis](#basis) |
 | `open=PC,...` | instructions of which nothing is assumed |
 | `globals=true` | that the globals are written at the start of each block |
+| `basis=true` | that each fact has the assumptions that it needs. This takes a run for each |
 
 It writes facts as attributes on the same text:
 
@@ -116,6 +117,9 @@ It writes facts as attributes on the same text:
 | `z.from` | a load, or an operation that reads the size of a buffer | for each operand that is a base, the addresses that it comes from, if what is known of the result rests on a table. The full range is an address that is not known, and `unit` says nothing of the operand |
 | `z.apart` | an operation that writes | for each operand that is a base, the addresses that it comes from, if the write has no known end. It is assumed to miss what `z.from` gives to other addresses, and the watched places that none of its addresses is in. The full range is an address that is not known, whose write is assumed to miss all of it. If a base can be a few numbers, one that is itself in the list comes from itself alone, here and in `z.from`. In both, 65536 plus a number is the data of all properties with that number, and a base that is the start of such data comes from it alone. If a base comes from such data only and `BOUNDS` is assumed, the access is assumed to stay in it |
 | `z.assumes` | the module | all assumptions that the facts rest on. It is empty if nothing is known |
+| `z.needs` | an operation | with `basis=true`, a byte for each operand and then for each result. A dispatch has one more for its targets, and an operation with `z.never` only one, for that. It is absent where there is no fact |
+| `z.needs_globals` | the first operation of a block | the same for each of the 240 globals |
+| `z.without` | the module | for each assumption that a run left out, what that run assumed, and for `ALL` what the one with only `FOUND` did |
 
 An effect is a place or a set of places, and there is no place "anything":
 
@@ -139,7 +143,18 @@ An open access is not a failure to be tuned away. A buffer that tells `read` a l
 
 ## Basis
 
-A derived fact is to carry the set of assumptions that it rests on. So far all facts of a run rest on the set of the module, which has each assumption that any of them used. That is sound, but says more than one fact needs. The empty set is proven. A fact made from others has the union of their sets. A set of alternatives also says whether it is complete.
+All facts of a run rest on the set of the module, which has each assumption that any of them used. That is sound, but says more than one fact needs. With `basis=true` the analysis runs again without each assumption of that set, and without all but `FOUND`. No value carries a set of assumptions, as a fact can also rest on a write that is assumed not to be there. A fact needs an assumption if the run without it does not give the fact or a narrower one. That is a bit in its byte:
+
+| Bit | Set if the fact |
+| --- | --- |
+| 1, 2, 4, 8, 16, 32 | needs `TABLES`, `BOUNDS`, `NAMED`, `INTERRUPT`, `REFERRED`, `FOUND` |
+| 64 | needs at most `FOUND`. Of the others only 32 can be set with it |
+
+* A byte of 64 is a fact that rests on `LEGAL` alone, or also on `FOUND` if `ALL` in `z.without` has it and the run did not. What can be anything has this too.
+* A byte of 0 is a fact that `FOUND` is not enough for, although it needs no other assumption by itself: one of several is enough.
+* Without one assumption a run can make another one instead, which the whole run did not. So a fact that does not need an assumption rests on what `z.without` has for it.
+* Every fact rests on `LEGAL`, as nothing is known after a rule is broken.
+* If an instruction breaks an assumption in play, the facts that do not need it stay. For those that do, a run with `open` says what is left.
 
 The analysis makes those that are marked with *.
 
@@ -157,7 +172,7 @@ The analysis makes those that are marked with *.
 | `INITIAL` | a value of the story file was not changed by a write that could not be excluded |
 | `OBSERVED` | it is true of the runs seen, and known only from them |
 
-An assumption is an input of the analysis. It is on for the whole run, and each value of a lattice is to carry those that it used. Without `FOUND` where it is needed, or without `INTERRUPT`, nothing is known of any value, as other code can run at any point. A run of the machine that breaks an assumption takes it off the accesses concerned, and the analysis runs again.
+An assumption is an input of the analysis. It is on for the whole run. Without `FOUND` where it is needed, or without `INTERRUPT`, nothing is known of any value, as other code can run at any point. A run of the machine that breaks an assumption takes it off the accesses concerned, and the analysis runs again.
 
 Whether a story has code or strings in dynamic memory is one flag of the story, not an assumption of each fact.
 
@@ -170,6 +185,7 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/pcode.rs`: generated programs with every operation and kind of operand in versions 3 to 8, against the virtual machine | Meanings that no story uses |
 | `tests/mlir.rs`: the verifier on all lifted stories, also with slots promoted, and the examples of `mlir/tests` for what it refuses, effects and ranges | Text that MLIR does not take |
 | `tests/mlir.rs`: exact facts of the small examples in `mlir/tests/analysis.mlir`, with all assumptions and with only `FOUND` | Facts that are too wide or too narrow |
+| `tests/mlir.rs`: exact needs in `mlir/tests/basis.mlir`, and those of fixtures, random and published stories against separate runs without each assumption | A basis that names too little or too much |
 | `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact, whether a dispatch goes to one of its targets, and whether what is assumed of each instruction holds. An access that is assumed to stay in the data of a property breaks that if it leaves it. A write that hits what a fact read from a table or a watched place, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
 | `tools/mutate.py`: mutations of the lift and of the analysis | Tests that prove nothing |
 | Later: each `InferIntRangeInterface` against the values of its operation on all bytes and on edge values | Ranges that are too narrow |
@@ -184,5 +200,5 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 
 1. Done: the lift to text in Rust, with the verifier of the dialect and the runs in step with the machine. It is of use without any analysis.
 2. Done: the analysis in the plugin with the lattices of reached, value and state, with widening, and folding.
-3. Done: the values of properties and of other tables. The targets of dispatches. Next: basis for each fact.
+3. Done: the values of properties and of other tables, the targets of dispatches, and the basis of each fact. Not done: what the [method](#analysis) lists as not covered, and routines that are taken apart by the constants that they are called with.
 4. Effects and summaries, for the questions that other programs ask.

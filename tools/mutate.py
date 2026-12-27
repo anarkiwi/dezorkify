@@ -18,6 +18,7 @@ SHOW = Path("src/pcode/show.rs")
 ANALYSIS = Path("mlir/analyze.cpp")
 SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
+BASIS = Path("mlir/basis.cpp")
 DIALECT = Path("mlir/z.cpp")
 DESCENT = Path("src/descend.rs")
 AUDIT = Path("src/audit.rs")
@@ -450,6 +451,56 @@ CHANGES = [
         ANALYSIS,
         "if (!made || fact(made) != fact(other))\n      note(origins, op, which, from);",
         "",
+    ),
+    (
+        "an operand that is absent is noted",
+        ANALYSIS,
+        "if (!writing || which >= op->getNumOperands())",
+        "if (!writing)",
+    ),
+    ("no fact needs what it is not found without", BASIS, "missing |= place.bit;", ""),
+    ("a block that a run does not reach has facts", BASIS, "place.live && !holds", "!holds"),
+    (
+        "a dead block is reached",
+        BASIS,
+        "add([](Place &) { return false; })",
+        "add([](Place &) { return true; })",
+    ),
+    ("one of two assumptions is not needed", BASIS, "missing & Proven ?", "missing & ~Proven ?"),
+    ("FOUND is needed by nothing", BASIS, "Proven | (missing & least)", "Proven"),
+    (
+        "a range has any stride",
+        BASIS,
+        "in(range.getHigh()) &&\n           in(range.getLow() + range.getStride())",
+        "in(range.getHigh())",
+    ),
+    (
+        "a range has any end",
+        BASIS,
+        "in(range.getLow()) && in(range.getHigh())",
+        "in(range.getLow())",
+    ),
+    (
+        "a range is in a few of its numbers",
+        BASIS,
+        "if (!in(n))\n      return false;",
+        "if (in(n))\n      return true;",
+    ),
+    ("an open dispatch has the same targets", BASIS, "return part.getComplete() &&", "return"),
+    ("more targets are the same", BASIS, "return llvm::is_contained(all, target);", "return true;"),
+    (
+        "the globals need nothing",
+        BASIS,
+        'needs.addList(op, "z.globals", facts.size());',
+        "needs.all.assign(facts.size(), Proven);",
+    ),
+    ("a run has the assumption that it is without", ANALYSIS, "others.assumed.erase(what);", ""),
+    ("the least run assumes all", ANALYSIS, "copies.back().options.assumed = least;", ""),
+    (
+        "a run forgets what is open",
+        ANALYSIS,
+        "Options others = options;",
+        "Options others = options;\n      others.open.clear();",
     ),
     ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
     (

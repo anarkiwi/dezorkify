@@ -33,6 +33,15 @@ impl Known {
         }
     }
 
+    /// Whether all values of another fact are in this one.
+    pub fn holds(&self, other: &Known) -> bool {
+        match (self, other) {
+            (Known::Any, _) => true,
+            (_, Known::Any) => false,
+            _ => self == other || other.values().into_iter().all(|value| self.has(value)),
+        }
+    }
+
     /// All values.
     pub fn values(&self) -> Vec<u16> {
         match self {
@@ -67,6 +76,10 @@ pub struct Fact {
     pub globals: Vec<Known>,
     /// Whether no run comes to it.
     pub never: bool,
+    /// Which assumptions the facts of the operands and results need, and then those of the targets, or
+    /// only that of `never`. The same of the globals.
+    pub needs: Vec<u8>,
+    pub needs_globals: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -75,6 +88,8 @@ pub struct Facts {
     pub routines: HashMap<String, Vec<Fact>>,
     /// All assumptions that any fact rests on.
     pub assumes: Vec<String>,
+    /// Those that are left and used if one is left out, or all but `FOUND`.
+    pub without: Vec<(String, Vec<String>)>,
 }
 
 /// The text of an attribute that is a list.
@@ -83,11 +98,32 @@ fn list<'a>(line: &'a str, name: &str) -> &'a str {
     found.map_or("", |(_, rest)| rest.split_once(']').unwrap().0)
 }
 
-fn words(line: &str) -> Vec<String> {
-    let all = list(line, "z.assumes")
-        .split(", ")
-        .filter(|w| !w.is_empty());
+fn names(list: &str) -> Vec<String> {
+    let all = list.split(", ").filter(|w| !w.is_empty());
     all.map(|word| word.trim_matches('"').into()).collect()
+}
+
+fn words(line: &str) -> Vec<String> {
+    names(list(line, "z.assumes"))
+}
+
+fn without(line: &str) -> Vec<(String, Vec<String>)> {
+    let found = line.split_once("z.without = {");
+    let all = found.map_or("", |(_, rest)| rest.split_once('}').unwrap().0);
+    let all = all.split("], ").filter(|one| !one.is_empty());
+    all.map(|one| {
+        let (name, used) = one.split_once(" = [").unwrap();
+        (name.into(), names(used.trim_end_matches(']')))
+    })
+    .collect()
+}
+
+/// A row of bytes.
+fn bytes(line: &str, name: &str) -> Vec<u8> {
+    let found = line.split_once(&format!("{name} = array<i8: "));
+    let all = found.map_or("", |(_, rest)| rest.split_once('>').unwrap().0);
+    let all = all.split(", ").filter(|one| !one.is_empty());
+    all.map(|one| one.parse().unwrap()).collect()
 }
 
 /// The routines of a dispatch that has all of them.
@@ -132,8 +168,10 @@ impl Facts {
     /// Read text that was printed with `--mlir-print-local-scope`.
     pub fn read(text: &str) -> Facts {
         let mut lines = text.lines();
+        let first = lines.next().unwrap();
         let mut facts = Facts {
-            assumes: words(lines.next().unwrap()),
+            assumes: words(first),
+            without: without(first),
             ..Facts::default()
         };
         let (mut routine, mut never) = (String::new(), false);
@@ -172,6 +210,8 @@ impl Facts {
                 apart: known(line, "z.apart"),
                 globals: known(line, "z.globals"),
                 never,
+                needs: bytes(line, "z.needs"),
+                needs_globals: bytes(line, "z.needs_globals"),
             };
             facts.routines.get_mut(&routine).unwrap().push(fact);
         }

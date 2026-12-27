@@ -161,3 +161,32 @@ func.func @f(%a: i16) {
   %0 = z.div %a, %a {z.apart = [1]}
   return
 }
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs 3 bytes in 'z.needs'}}
+  %0 = z.div %a, %a {z.needs = array<i8: 64>}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs 1 bytes in 'z.needs'}}
+  %0 = z.div %a, %a {z.needs = array<i8: 64, 64, 64>, z.never}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs 240 bytes in 'z.needs_globals'}}
+  %0 = z.div %a, %a {z.needs_globals = array<i8: 64>}
+  return
+}
+
+// -----
+
+// expected-error @below {{needs lists of names in 'z.without'}}
+module attributes {z.without = 1} {}

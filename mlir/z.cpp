@@ -63,6 +63,19 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
       return success();
     return op->emitOpError() << "needs no value in '" << name << "'";
   }
+  if (name == "z.needs" || name == "z.needs_globals") {
+    size_t count = 240;
+    if (name == "z.needs")
+      count =
+          op->hasAttr("z.never")
+              ? 1
+              : op->getNumOperands() + op->getNumResults() + isa<Dispatch>(op);
+    auto needs = dyn_cast<DenseI8ArrayAttr>(attr.getValue());
+    if (needs && size_t(needs.size()) == count)
+      return success();
+    return op->emitOpError()
+           << "needs " << count << " bytes in '" << name << "'";
+  }
   if (name == "z.from" || name == "z.apart") {
     if (list && llvm::all_of(list, isFact))
       return success();
@@ -81,6 +94,11 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
   if (isa<ModuleOp>(op)) {
     if (name == Version)
       return within(3, 8);
+    if (name == "z.without") {
+      if (isa<DictionaryAttr>(attr.getValue()))
+        return success();
+      return op->emitOpError() << "needs lists of names in '" << name << "'";
+    }
     if (name == "z.dynamic_end" || name == "z.static_end")
       return within(0, 1 << 16);
     if (name == "z.entry") {
