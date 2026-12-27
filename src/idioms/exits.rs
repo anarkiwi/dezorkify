@@ -185,7 +185,7 @@ pub fn find(whole: &Whole, words: &Words) -> Result<Exits, Error> {
         if !deeds.any(|deed| deed.act == Act::Enter) {
             continue;
         }
-        let directions = directions(whole, words, routine, &number, most);
+        let directions = directions(whole, words, (routine, at), &number, most);
         let mut reader = Reader {
             routine: whole.bodies[routine].address,
             at,
@@ -284,7 +284,7 @@ fn candidates<'a>(whole: &'a Whole) -> impl Iterator<Item = (usize, u32, Origins
 fn directions(
     whole: &Whole,
     words: &Words,
-    routine: usize,
+    (routine, at): (usize, u32),
     number: &Origins,
     most: u16,
 ) -> Vec<Direction> {
@@ -316,6 +316,47 @@ fn directions(
                 direction.words.push(word.text.clone());
             }
             direction.by.extend(&by);
+        }
+    }
+    if found.is_empty() {
+        return typed(whole, words, at, most);
+    }
+    found.into_values().collect()
+}
+
+/// The same by runs with each word: the number is a byte of its data if the reader gets that byte
+/// for every word with which a run comes to both.
+fn typed(whole: &Whole, words: &Words, at: u32, most: u16) -> Vec<Direction> {
+    let mut found: BTreeMap<u16, Direction> = BTreeMap::new();
+    let typed = words.typed(whole);
+    let Some((typed, asked)) = typed.and_then(|typed| Some((typed, typed.asked.get(&at)?))) else {
+        return Vec::new();
+    };
+    for (&(by, size, _), given) in &typed.data {
+        let of = |text: &String| {
+            let of = given.iter().filter(|(_, texts)| texts.contains(text));
+            of.map(|(&number, _)| number).collect::<BTreeSet<u16>>()
+        };
+        let pairs = asked.iter().flat_map(|(&number, texts)| {
+            let given = texts.iter().map(of).filter(|given| !given.is_empty());
+            given.map(move |given| given == BTreeSet::from([number]))
+        });
+        let same: BTreeSet<bool> = pairs.collect();
+        let fits = given.keys().all(|&number| number != 0 && number <= most);
+        if size != 1 || same != BTreeSet::from([true]) || !fits {
+            continue;
+        }
+        words.rests.get_or_init(|| ());
+        for (&number, texts) in given {
+            let direction = found.entry(number).or_insert_with(|| Direction {
+                number,
+                words: Vec::new(),
+                by: BTreeSet::new(),
+            });
+            direction.words.extend(texts.iter().cloned());
+            direction.words.sort();
+            direction.words.dedup();
+            direction.by.insert(by);
         }
     }
     found.into_values().collect()

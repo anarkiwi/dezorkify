@@ -389,7 +389,7 @@ fn lines_are_what_the_parser_reads() {
                 panic!("{:?}", grammar.choices)
             };
             assert_eq!(choice.routine, world.address("choose"));
-            assert_eq!(usize::from(choice.table), VERBS);
+            assert_eq!(choice.table.map(usize::from), Some(VERBS));
             assert_eq!(choice.kept, [[KEPT as u32 + 2], [KEPT as u32 + 4]]);
             for line in grammar.verbs.iter().flat_map(|verb| &verb.lines) {
                 let at = |at: u32| u16::from(story.bytes()[at as usize]);

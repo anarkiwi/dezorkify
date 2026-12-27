@@ -34,10 +34,13 @@ WORDS = Path("src/idioms/words.rs")
 EXITS = Path("src/idioms/exits.rs")
 LINES = Path("src/idioms/lines.rs")
 GRAMMAR = Path("src/idioms/grammar.rs")
+TYPED = Path("src/idioms/typed.rs")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
 LISTING_TESTS = "cargo test --release --locked --test audit --test decode".split()
 READER_TESTS = "cargo test --release --locked --test facts".split()
-IDIOM_TESTS = "cargo test --release --locked --test idioms --test grammar --no-fail-fast".split()
+IDIOM_TESTS = (
+    "cargo test --release --locked --test idioms --test grammar --test parser --no-fail-fast"
+).split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -826,6 +829,30 @@ CHANGES = [
     ("no object is looked for", GRAMMAR, "last.unwrap_or(0) as u16", "0"),
     ("any attribute is wanted", GRAMMAR, "whole.can_test(pc, read.value)", "true"),
     ("any word is a routine", GRAMMAR, "whole.is_routine(address)", "true"),
+    (
+        "a stack of the story has nothing",
+        WHOLE,
+        "push.at.iter().any(",
+        "push.at.iter().all(|_| false) && push.at.iter().any(",
+    ),
+    (
+        "no line is found for a second time",
+        GRAMMAR,
+        "lines.retain(|line| !known(line));",
+        "lines.clear();",
+    ),
+    ("the data of a word are the first address", GRAMMAR, "number.wrapping_add(offset)", "number"),
+    ("all bytes were read", GRAMMAR, "if !unread.is_empty() {", "if false {"),
+    ("a place without a preposition is no object", GRAMMAR, "last.map_or(0, |n| n as u16)", "0"),
+    ("an address is another use", GRAMMAR, "site.next.contains(&read.pc)", "false"),
+    (
+        "the reader can get another number",
+        EXITS,
+        "same != BTreeSet::from([true])",
+        "same.is_empty()",
+    ),
+    ("one key is enough", TYPED, "chain(b'a'..=b'z')", "chain(b'a'..=b'a')"),
+    ("a word stands for itself only", TYPED, "self.stands.insert(value.into());", ""),
 ]
 
 
@@ -837,7 +864,7 @@ def noticed(path: Path) -> str:
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
     others = {DESCENT: LISTING_TESTS, AUDIT: LISTING_TESTS, READER: READER_TESTS}
-    others |= dict.fromkeys([FLOW, WHOLE, WORDS, EXITS, LINES, GRAMMAR], IDIOM_TESTS)
+    others |= dict.fromkeys([FLOW, WHOLE, WORDS, EXITS, LINES, GRAMMAR, TYPED], IDIOM_TESTS)
     tests = PLUGIN_TESTS if plugin else others.get(path, TESTS)
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
