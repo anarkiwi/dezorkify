@@ -1,6 +1,7 @@
 //! Random stories that mix all operations with values at the edges.
 #![allow(dead_code)]
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
+use std::collections::BTreeSet;
 
 /// Dynamic memory: the header, globals, an object table, and tables that anything can write to.
 pub const GLOBALS: usize = 0x40;
@@ -523,4 +524,58 @@ pub fn main_that_calls_itself(version: u8) -> Vec<u8> {
 /// The packed address of the routine that the instruction can call.
 pub fn called(version: u8) -> u16 {
     (CALLED / [2, 4, 4, 4, 4, 8][usize::from(version) - 3]) as u16
+}
+
+/// A story that steps through random tables of its choice, each with the number of its entries in the
+/// first byte. They are in memory that cannot change if `fixed`. Returns all addresses and words that
+/// its last loadw can have too.
+pub fn tables(version: u8, seed: u64, fixed: bool) -> (Vec<u8>, BTreeSet<u16>, BTreeSet<u16>) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let (mut story, _) = single(version, forms(version)[0], 2, Way::Locals, 0, true);
+    let count = rng.random_range(1..=5u8);
+    let words = rng.random_range(1..=3u8);
+    let word = rng.random_range(0..words);
+    let index = if fixed { story.len() } else { TABLES };
+    let (mut data, mut starts) = (Vec::new(), Vec::new());
+    let (mut addresses, mut values) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 0..count {
+        let start = index + 2 * usize::from(count) + data.len();
+        starts.extend((start as u16).to_be_bytes());
+        let entries = rng.random_range(0..=6u8);
+        data.push(entries);
+        // The count is tested after a turn.
+        for _ in 0..entries.max(1) {
+            addresses.insert((index + 2 * usize::from(count) + data.len()) as u16);
+            for n in 0..words {
+                let value = rng.random_range(0..12u8);
+                data.extend([0, value]);
+                if n == word {
+                    values.insert(value.into());
+                }
+            }
+        }
+        // What is read past the end of a table.
+        data.extend([99; 3]);
+    }
+    let data = [starts, data].concat();
+    story.resize(story.len().max(index + data.len()), 0);
+    story[index..index + data.len()].copy_from_slice(&data);
+    let [high, low] = (index as u16 - 2).to_be_bytes();
+    let code = [
+        // store l3 40
+        &[0x0d, 3, 40][..],
+        // random count -> l1; loadw index l1 -> l1; loadb l1 0 -> l2; add l1 1 -> l1
+        &[0xe7, 0x7f, count, 1, 0xcf, 0x2f, high, low, 1, 1],
+        &[0x50, 1, 0, 2, 0x54, 1, 1, 1],
+        // loadw l1 word -> g05; add l1 size -> l1; dec_chk l2 1 ?~loadw
+        &[0x4f, 1, word, 21, 0x54, 1, 2 * words, 1],
+        &[0x04, 2, 1, 0x3f, 0xf5],
+        // dec_chk l3 1 ?~random; rtrue
+        &[0x04, 3, 1, 0x3f, 0xde, 0xb0],
+    ]
+    .concat();
+    let locals = if version < 5 { 10 } else { 0 };
+    story[SINGLE + 1 + locals..][..code.len()].copy_from_slice(&code);
+    story.resize(story.len().next_multiple_of(8), 0);
+    (story, addresses, values)
 }

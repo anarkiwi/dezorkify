@@ -176,3 +176,33 @@ func.func @second() -> i16 attributes {z.address = 2020 : i32} {
   return %ten : i16
 }
 }
+
+// -----
+
+// A loop runs to the number in a global, which a write is assumed to miss.
+// CHECK: module attributes {{.*}}z.without = {ALL = ["LEGAL"], NAMED = ["LEGAL"]}
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 1000 : i32, z.static_end = 1006 : i32,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %two = arith.constant 2 : i16
+  %first = arith.constant 1000 : i16
+  %last = arith.constant 1006 : i16
+  %most = arith.constant 32767 : i16
+  %any = z.random %most
+  %far = arith.muli %any, %any : i16
+  z.set 16, %last
+  z.storew %two, %far[%zero]
+  cf.br ^turn(%first : i16)
+^turn(%p: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<1000, 1002, 1004>, #z.numbers<0>], z.needs = array<i8: 4, 64, 4>, z.out = [#z.numbers<0>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %end = z.get 16
+  %more = arith.cmpi ne, %next, %end : i16
+  cf.cond_br %more, ^turn(%next : i16), ^end
+^end:
+  return %word : i16
+}
+}
