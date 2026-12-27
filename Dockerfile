@@ -56,4 +56,4 @@ COPY --from=wheel /wheels /wheels
 ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 RAYON_NUM_THREADS=2
 RUN pip install --no-cache-dir --no-deps /wheels/*.whl \
     && black --check python tools && pylint python tools && pysayme check --behaviour \
-    && pytest -n auto --dist=worksteal --cov --cov-report=term --cov-fail-under=85.01
+    && pytest -p no:pysayme -n auto --dist=worksteal --cov --cov-report=term --cov-fail-under=85.01

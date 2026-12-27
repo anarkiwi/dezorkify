@@ -49,6 +49,7 @@ source = ["dezorkify"]
 [tool.pysayme]
 roots = ["python", "tools"]
 behaviour = true
+vectorize = true
 strict-reasons = true
 strict-roots = true
 
