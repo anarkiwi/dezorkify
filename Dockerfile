@@ -18,11 +18,18 @@ RUN python3 -m venv /venv && python3 -c "import tomllib; p = tomllib.load(open('
 print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" >/requirements.txt \
     && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml
 
-FROM tools AS sources
+FROM tools AS manifests
 COPY Cargo.toml Cargo.lock ./
 COPY python/Cargo.toml python/
 RUN mkdir -p src python/src tests && touch src/lib.rs python/src/lib.rs tests/mlir.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
+
+FROM manifests AS sources
 COPY . .
+
+# All that the tests depend on, without the optimization of whole programs, of which there are many.
+FROM manifests AS dependencies
+ENV CARGO_PROFILE_RELEASE_LTO=off
+RUN cargo clippy --locked --workspace --all-targets && cargo llvm-cov --release --locked --no-report
 
 FROM tools AS llvm
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ \
@@ -49,8 +56,10 @@ RUN cargo test --release --locked --features mlir --test mlir -- --include-ignor
 FROM sources AS wheel
 RUN maturin build --release --locked --out /wheels
 
-FROM sources AS test
-RUN cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings
+FROM dependencies AS test
+COPY . .
+# Cargo goes by the time of a file, and those of the empty sources are later.
+RUN find . -name target -prune -o -name '*.rs' -exec touch {} + && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings
 RUN cargo llvm-cov --release --locked --fail-under-lines 85.01 -- --include-ignored
 COPY --from=wheel /wheels /wheels
 ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 RAYON_NUM_THREADS=2
