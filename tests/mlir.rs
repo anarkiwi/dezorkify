@@ -697,9 +697,12 @@ fn a_pointer_stays_in_the_tables_that_it_is_stepped_through() {
         let story = Story::new(bytes).unwrap();
         let (held, open) = hold("tables", &story, false, 10_000, &LINES);
         assert!(held > 400 && open.is_empty(), "{seed}: {held}");
-        let facts = analyze(&Module::new(&story, &[], false).text, &BTreeSet::new());
-        let loads = &facts.routines[&format!("r{:x}", make::SINGLE)];
-        let load = loads.iter().rfind(|f| f.name == "z.loadw").unwrap();
+        let facts = analyze(&story, &Module::new(&story, &[], false).text, "").all;
+        let single = facts
+            .iter()
+            .filter(|(key, _)| key.0 == Some(make::SINGLE as u32));
+        let load = single.map(|(_, fact)| fact).rfind(|f| f.name == "z.loadw");
+        let load = load.unwrap();
         if fixed {
             let found = [&load.operands[0], &load.results[0]];
             let found = found.map(|known| BTreeSet::from_iter(known.values()));
