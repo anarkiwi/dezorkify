@@ -1,0 +1,69 @@
+//===- objects.h - The object tables of a story file ------------*- C++ -*-===//
+//
+// Where the properties of all objects are and what they have in the file
+// (S 12). This holds for a run as long as nothing writes to the bytes that say
+// how the tables are laid out.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef Z_OBJECTS_H
+#define Z_OBJECTS_H
+
+#include "any.h"
+#include "llvm/ADT/BitVector.h"
+
+namespace z {
+
+class Objects {
+public:
+  /// The first word of the data of a property, or its byte if it has only one.
+  /// This is all that `z.prop` and `z.setprop` go to. The object of a default
+  /// is 0.
+  struct Cell {
+    int address, size, object, number;
+  };
+
+  Objects(llvm::ArrayRef<char> bytes, int version);
+
+  /// Whether the file has tables that are well formed.
+  explicit operator bool() const { return !cells.empty(); }
+  /// The greatest number of a property.
+  int numbers() const { return defaults; }
+
+  /// What the file gives for a property of these objects.
+  Any value(Sets &sets, Any objects, int number);
+  /// The address of its data, or 0 for an object that has none.
+  Any address(Sets &sets, Any objects, int number);
+  /// What a property can be after a value was written to that of one of them.
+  Any written(Sets &sets, Any objects, int number, Any value);
+
+  /// The cells that have a byte from one address to another.
+  llvm::ArrayRef<Cell> within(int low, int high) const;
+  /// Whether any of these bytes is one of the attributes or relatives of an
+  /// object.
+  bool isEntry(int low, int high) const {
+    return entry.find_first_in(low, high + 1) >= 0;
+  }
+  /// Whether any of these bytes says how the tables are laid out.
+  bool isShape(int low, int high) const {
+    return shape.find_first_in(low, high + 1) >= 0;
+  }
+
+private:
+  bool read(llvm::ArrayRef<char> bytes, int version);
+  /// Do something for the cell of each of the objects, or null if it has none.
+  void each(Any objects, int number,
+            llvm::function_ref<void(const Cell *)> act);
+
+  int defaults = 0, count = 0;
+  llvm::ArrayRef<char> bytes;
+  /// By address.
+  std::vector<Cell> cells;
+  llvm::DenseMap<std::pair<int, int>, const Cell *> places;
+  llvm::BitVector shape, entry;
+  llvm::DenseMap<std::pair<Any, int>, Any> values, addresses;
+};
+
+} // namespace z
+
+#endif

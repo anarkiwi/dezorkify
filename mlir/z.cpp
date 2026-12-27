@@ -63,6 +63,11 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
       return success();
     return op->emitOpError() << "needs no value in '" << name << "'";
   }
+  if (name == "z.from" || name == "z.apart") {
+    if (list && llvm::all_of(list, isFact))
+      return success();
+    return op->emitOpError() << "needs facts in '" << name << "'";
+  }
   if (name == "z.assumes") {
     if (list && llvm::all_of(list, llvm::IsaPred<StringAttr>))
       return success();

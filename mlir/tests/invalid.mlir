@@ -145,3 +145,19 @@ func.func @f(%a: i16) {
   %0 = z.div %a, %a {z.globals = [unit]}
   return
 }
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs facts in 'z.from'}}
+  %0 = z.div %a, %a {z.from = [1]}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs facts in 'z.apart'}}
+  %0 = z.div %a, %a {z.apart = [1]}
+  return
+}

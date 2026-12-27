@@ -8,6 +8,7 @@ exit status 1.
 
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -16,8 +17,11 @@ LIFT = Path("src/pcode.rs")
 SHOW = Path("src/pcode/show.rs")
 ANALYSIS = Path("mlir/analyze.cpp")
 SETS = Path("mlir/any.cpp")
+OBJECTS = Path("mlir/objects.cpp")
 DIALECT = Path("mlir/z.cpp")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
+# A broken analysis can go on for ever.
+SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
 
 # What is wrong then, the file, the code, and what replaces it.
@@ -137,6 +141,151 @@ CHANGES = [
     ("no test limits a cycle", ANALYSIS, "llvm::for_each(tests->numbers, bound);", ""),
     ("no value limits a cycle", ANALYSIS, "bound(any->low), bound(any->high);", "(void)any;"),
     ("a step down is one up", ANALYSIS, "down = in[1 - n]->low < 0;", "down = true;"),
+    (
+        "the layout of objects stays",
+        ANALYSIS,
+        "if (objects->isShape(span.low, span.last()))",
+        "if (false)",
+    ),
+    ("no fact needs the layout", ANALYSIS, "set(&Program::shaped);", ""),
+    (
+        "what is written to a property is lost",
+        ANALYSIS,
+        "sets.join(made, read<Known>(getLatticeAnchor<Property>(number))->any)",
+        "made",
+    ),
+    ("a part of a property is all of it", ANALYSIS, "other ? sets.all : value", "value"),
+    (
+        "a property is in no cycle",
+        ANALYSIS,
+        "node(set.getValue())->far.push_back(place);\n        });\n      } else if (isa<z::Storeb",
+        "(void)place;\n        });\n      } else if (isa<z::Storeb",
+    ),
+    (
+        "a table has nothing of the file",
+        ANALYSIS,
+        "Any made = content->file;",
+        "Any made = nullptr;",
+    ),
+    (
+        "what is written to a table is lost",
+        ANALYSIS,
+        "read<Known>(getLatticeAnchor<Table>(span.key()))->any",
+        "nullptr",
+    ),
+    (
+        "a property has no writes at its address",
+        ANALYSIS,
+        "sets.low(read<Known>(getLatticeAnchor<Property>(number))->any,",
+        "sets.low(nullptr,",
+    ),
+    ("the header is a table", ANALYSIS, "where->low >= HeaderBytes", "where->low >= 0"),
+    (
+        "a global with a number is in a table",
+        ANALYSIS,
+        "named.find_first_in(at, last + 1) >= 0",
+        "false",
+    ),
+    ("the extension of the header stays", ANALYSIS, "(extension && last", "(false && last"),
+    ("attributes are in a table", ANALYSIS, "objects->isEntry(at, last)", "false"),
+    ("a part of a property is in a table", ANALYSIS, "if (!cells.empty() &&", "if (false &&"),
+    (
+        "a store to a global is in no table",
+        ANALYSIS,
+        "write(address(base, index), value);\n      return",
+        "return",
+    ),
+    ("a high byte is a low one", ANALYSIS, "by == span.width - 1;", "by >= 0;"),
+    ("a low byte can be anything", ANALYSIS, "by == span.width - 1;", "false;"),
+    ("words overlap only from their start", ANALYSIS, "int by = 1 - width;", "int by = 0;"),
+    ("a search goes on after a lesser number", OBJECTS, "if (number < before) {", "if (true) {"),
+    ("steps have nothing in common", ANALYSIS, "std::gcd(step, span.step)", "1"),
+    ("a store to a range is lost", ANALYSIS, "write(*where, value);", "(void)value;"),
+    ("a range is written on its way", ANALYSIS, "if (where && !defer())", "if (where)"),
+    ("a write that goes too far is lost", ANALYSIS, "    if (hit)\n", "    if (false)\n"),
+    (
+        "a cell has one owner",
+        ANALYSIS,
+        "hit = bytes.find_first_in(at, at + width) >= 0;",
+        "hit = shares(owners);",
+    ),
+    (
+        "a base is in all of its tables",
+        ANALYSIS,
+        "return own ? sets.of(base->low)->from : from;",
+        "return from;",
+    ),
+    (
+        "other code writes to no table",
+        ANALYSIS,
+        "set(&Program::shapeless);\n    loseTables();",
+        "set(&Program::shapeless);",
+    ),
+    (
+        "an address that is not known has no table",
+        ANALYSIS,
+        "        write(all, sets.all);",
+        "        (void)all;",
+    ),
+    (
+        "attributes need no objects",
+        ANALYSIS,
+        "if (!*objects ||\n            (isa",
+        "if (false ||\n            (isa",
+    ),
+    (
+        "a property has its place without a layout",
+        ANALYSIS,
+        "             !hasObjects(op)))\n          loseTables();",
+        "             false))\n          loseTables();",
+    ),
+    (
+        "a stream is in no table",
+        ANALYSIS,
+        "writeFrom(op, origin(base, operand(1)->from));",
+        "(void)base;",
+    ),
+    (
+        "a stream can go nowhere",
+        ANALYSIS,
+        "set(&Program::printsToMemory);\n      loseTables();",
+        "set(&Program::printsToMemory);",
+    ),
+    ("a word of a line has one byte", ANALYSIS, "1 + part * count->high", "1 + count->high"),
+    (
+        "a buffer has the room that it can say",
+        ANALYSIS,
+        "bool open = sets.with",
+        "bool open = false && sets.with",
+    ),
+    ("no write says what it is apart from", ANALYSIS, "note(written, op, which, from);", ""),
+    ("no load says what it rests on", ANALYSIS, "note(origins, op, which, from);", ""),
+    (
+        "a counter in a property has no address",
+        ANALYSIS,
+        "node(&place)->far.push_back(node(&read));",
+        "",
+    ),
+    ("a property has no default", OBJECTS, "cell = places.lookup({0, number});", "return;"),
+    ("a byte has two", OBJECTS, "sets.low(value, cell->size)", "value"),
+    (
+        "only the first part of a sum is an address",
+        ANALYSIS,
+        "from = sets.joinFrom(operands[0]->from, operands[1]->from);",
+        "from = operands[0]->from;",
+    ),
+    (
+        "a table can start at a global",
+        ANALYSIS,
+        "llvm::none_of(base->from->few, one) && assume(op, Bounds)",
+        "assume(op, Bounds)",
+    ),
+    (
+        "a join has no address",
+        SETS,
+        "Any from = joinFrom(a->from, b->from);",
+        "Any from = nullptr;",
+    ),
     ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
     (
         "a quotient has the wrong corner",
@@ -155,9 +304,16 @@ def noticed(path: Path) -> str:
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
     tests = PLUGIN_TESTS if plugin else TESTS
-    done = subprocess.run(tests, capture_output=True, text=True, check=False)
-    failed = re.findall(r"^test (\w+) \.\.\. FAILED", done.stdout, re.M)
-    return ", ".join(failed) or ("nothing" if done.returncode == 0 else "the compiler")
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
+    with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
+        try:
+            output, ends = run.communicate(timeout=SECONDS)[0], []
+        except subprocess.TimeoutExpired:
+            # What the tests have started ends with them.
+            os.killpg(run.pid, signal.SIGKILL)
+            output, ends = run.communicate()[0], ["the time"]
+    failed = re.findall(r"^test (\w+) \.\.\. FAILED", output, re.M) + ends
+    return ", ".join(failed) or ("nothing" if run.returncode == 0 else "the compiler")
 
 
 def main() -> int:

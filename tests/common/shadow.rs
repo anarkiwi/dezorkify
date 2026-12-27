@@ -103,6 +103,21 @@ impl Function {
     }
 }
 
+/// The addresses that a base was computed from. None if they are not known.
+type Origin = Option<Vec<u16>>;
+
+/// One of the numbers that a base can be. If it is an address that the base comes from, it is that
+/// of its own table.
+fn origin(base: &Known, value: u16, from: &Known) -> Origin {
+    match (base, from) {
+        (Known::Numbers(_), Known::Numbers(all)) if all.contains(&(value as i16)) => {
+            Some(vec![value])
+        }
+        (_, Known::Numbers(all)) => Some(all.iter().map(|&n| n as u16).collect()),
+        _ => None,
+    }
+}
+
 pub struct Module {
     version: u8,
     entry: usize,
@@ -114,6 +129,13 @@ pub struct Module {
     /// to with `REFERRED`.
     globals: HashSet<u32>,
     referred: HashSet<u32>,
+    /// The bytes of the object tables that facts are about: what `z.prop` reads, and the layout.
+    objects: HashSet<u32>,
+    /// The bytes that facts say something of because they are in a table, with the addresses that
+    /// each of the bases comes from which they are read through.
+    tables: HashMap<u32, Vec<Origin>>,
+    /// The last object, if there are facts.
+    last: Option<u16>,
 }
 
 impl Module {
@@ -147,6 +169,9 @@ impl Module {
             text: String::new(),
             globals: HashSet::new(),
             referred: HashSet::new(),
+            tables: HashMap::new(),
+            last: None,
+            objects: HashSet::new(),
         };
         for line in lines {
             if let Some(line) = line.strip_prefix("func.func @") {
@@ -202,10 +227,34 @@ impl Module {
         let end = layout.length.min(1 << 16).min(*first) as usize;
         let mut named: HashSet<u16> = (0..end - 1).map(|at| word(bytes, at)).collect();
         let mut variables = HashSet::new();
+        let (mut properties, mut shaped) = (HashSet::new(), false);
+        let mut sets_properties = false;
         for (name, &number) in &self.names {
             let mut all = facts.routines.remove(name).unwrap();
             let constant = |fact: &Fact| fact.name == "arith.constant" || fact.name == "ub.poison";
             for fact in all.iter().filter(|fact| !fact.never) {
+                let of_property = ["z.prop", "z.propaddr"].contains(&fact.name.as_str());
+                if of_property && !fact.assumes.is_empty() {
+                    shaped = true;
+                    if let ("z.prop", Some(Known::Numbers(numbers))) =
+                        (fact.name.as_str(), fact.operands.get(1))
+                    {
+                        properties.extend(numbers.iter().map(|&n| n as u32));
+                    }
+                }
+                sets_properties |= fact.name == "z.setprop";
+                let cells = self.read_by(fact, layout.static_base);
+                if fact.assumes.iter().any(|a| a == "TABLES") && !cells.is_empty() {
+                    shaped = true;
+                    let numbers = self.numbers(story);
+                    properties.extend(cells.iter().filter_map(|(at, _)| numbers.get(at)));
+                }
+                for (at, origin) in cells {
+                    let all = self.tables.entry(at).or_default();
+                    if !all.contains(&origin) {
+                        all.push(origin);
+                    }
+                }
                 match (fact.name.as_str(), &fact.number, fact.operands.first()) {
                     ("arith.constant", &Some(number), _) => _ = named.insert(number as u16),
                     ("z.get", &Some(number), _) => _ = variables.insert(number as u16),
@@ -235,7 +284,92 @@ impl Module {
         self.globals = variables
             .map(|n| layout.globals + 2 * (u32::from(n) - 16))
             .collect();
+        // `z.setprop` writes to no table as long as the objects are laid out as they were.
+        if shaped || sets_properties && !self.tables.is_empty() {
+            self.objects = self.watched(story, &properties);
+        }
+        self.last = story.objects().ok().map(|all| all.len() as u16);
         self.referred = named.into_iter().map(|n| layout.routine(n)).collect();
+    }
+
+    /// The bytes that an operation reads of which its facts say something, with the origin of each.
+    fn read_by(&self, fact: &Fact, end: u32) -> Vec<(u32, Origin)> {
+        let mut all = Vec::new();
+        for (place, from) in fact.from.iter().enumerate() {
+            let base = &fact.operands[place];
+            if *from == Known::Any {
+                continue;
+            }
+            // Other operations read the first byte of a buffer.
+            let (indices, width) = match fact.name.as_str() {
+                "z.loadw" => (fact.operands[1].values(), 2),
+                "z.loadb" => (fact.operands[1].values(), 1),
+                _ => (vec![0], 1),
+            };
+            for value in base.values() {
+                let origin = origin(base, value, from);
+                for &index in &indices {
+                    let at = value.wrapping_add(index.wrapping_mul(width));
+                    let bytes = (0..width).map(|n| u32::from(at.wrapping_add(n)));
+                    let bytes = bytes.filter(|at| (64..end).contains(at));
+                    all.extend(bytes.map(|at| (at, origin.clone())));
+                }
+            }
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The number of the property whose data starts at an address, for all objects and defaults.
+    fn numbers(&self, story: &Story) -> HashMap<u32, u32> {
+        let defaults = if self.version == 3 { 31 } else { 63 };
+        let base = story.layout().objects;
+        let mut all: HashMap<_, _> = (1..=defaults).map(|n| (base + 2 * n - 2, n)).collect();
+        for object in story.objects().unwrap() {
+            let properties = object.properties.iter();
+            all.extend(properties.map(|p| (p.address, u32::from(p.id))));
+        }
+        all
+    }
+
+    /// Whether a write through a base that comes from some addresses is assumed to miss a byte.
+    fn misses(&self, at: u32, origin: &Origin) -> bool {
+        let shares = |other: &Origin| match (other, origin) {
+            (None, _) => true,
+            (_, None) => false,
+            (Some(a), Some(b)) => a.iter().any(|n| b.contains(n)),
+        };
+        let read = self.tables.get(&at);
+        read.is_some_and(|all| origin.is_none() || !all.iter().any(shares))
+    }
+
+    /// The first word of all properties with these numbers, their defaults, and the bytes that say how
+    /// the tables are laid out (S 12).
+    fn watched(&self, story: &Story, numbers: &HashSet<u32>) -> HashSet<u32> {
+        let (defaults, size) = if self.version == 3 { (31, 9) } else { (63, 14) };
+        let base = story.layout().objects;
+        let mut all: HashSet<u32> = numbers
+            .iter()
+            .flat_map(|n| [base + 2 * n - 2, base + 2 * n - 1])
+            .collect();
+        for object in story.objects().unwrap() {
+            let name = base + 2 * defaults + u32::from(object.id) * size - 2;
+            let table = u32::from(word(story.bytes(), name as usize));
+            let mut at = table + 1 + 2 * u32::from(story.bytes()[table as usize]);
+            all.extend([name, name + 1, table]);
+            for property in &object.properties {
+                // One or two bytes have the number and the size.
+                all.extend(at..property.address);
+                let length = property.data.len() as u32;
+                if numbers.contains(&property.id.into()) {
+                    all.extend(property.address..property.address + length.min(2));
+                }
+                at = property.address + length;
+            }
+            all.insert(at);
+        }
+        all
     }
 
     /// How many routines there are, and how many keep variables, by the cause.
@@ -290,9 +424,9 @@ pub struct State {
     left: VecDeque<(u16, usize)>,
     /// What was printed. None if it is not known or not asked for.
     pub printed: Option<String>,
-    /// The instructions that last sent what is printed to a table, and that last named a routine for
-    /// the interpreter to call.
-    stream: u32,
+    /// The instructions that opened the tables for what is printed, with what is assumed of each.
+    streams: Vec<(u32, bool, Option<Origin>)>,
+    /// The instruction that last named a routine for the interpreter to call.
     caller: u32,
 }
 
@@ -320,6 +454,8 @@ pub enum Lost {
     Routine(u32),
     /// What the facts assume of an instruction does not hold.
     Broken(u32),
+    /// An instruction for an object that there is not. All facts assume that there is none.
+    Object,
 }
 
 impl Observer for Shadow<'_> {
@@ -541,7 +677,7 @@ impl<'a> Shadow<'a> {
                 taken: false,
                 left: VecDeque::new(),
                 printed: Some(String::new()),
-                stream: 0,
+                streams: Vec::new(),
                 caller: 0,
             },
             agreed: 0,
@@ -878,12 +1014,38 @@ impl<'a> Shadow<'a> {
             let values: Vec<u16> = op.operands.iter().map_while(|&n| frame.values[n]).collect();
             self.held += hold(op, "an operand", &op.fact.operands, &values);
         }
+        let frame = self.state.frames.last().unwrap();
+        let values: Vec<u16> = op.operands.iter().map_while(|&n| frame.values[n]).collect();
+        // How far the interpreter writes to a buffer, whose first byte has its room.
+        let room = |place: usize, part: usize| {
+            let room = self.state.memory.get(usize::from(*values.get(place)?));
+            Some(1 + part * usize::from(*room?))
+        };
+        let rooms = [room(0, 1), room(1, 4)];
         self.perform(machine, op);
 
         let assumes = |what: &str| op.fact.assumes.iter().any(|a| a == what);
         let sys = |name: &str| op.name == "z.sys" && op.words[0] == name;
-        if sys("output_stream") && !op.fact.assumes.is_empty() {
-            self.state.stream = op.pc;
+        // Where what an operation writes through its operand comes from, if it can go too far.
+        let apart = |place: usize| match op.fact.apart.get(place)? {
+            Known::Any => None,
+            from => {
+                let base = op.fact.operands.get(place).unwrap_or(&Known::Any);
+                Some(origin(base, values[place], from))
+            }
+        };
+        let mut stream = self.state.streams.last().cloned();
+        if sys("output_stream") {
+            match values[0] as i16 {
+                3 => {
+                    let assumes = !op.fact.assumes.is_empty();
+                    self.state.streams.push((op.pc, assumes, apart(1)));
+                }
+                -3 => _ = self.state.streams.pop(),
+                _ => {}
+            }
+        } else if op.name != "z.print" {
+            stream = None;
         }
         if assumes("INTERRUPT") {
             self.state.caller = op.pc;
@@ -897,10 +1059,14 @@ impl<'a> Shadow<'a> {
                         let globals = &self.module.globals;
                         globals.contains(&at) || at > 0 && globals.contains(&(at - 1))
                     });
+                    // `z.setprop` writes to a property that it names.
+                    let mut bytes = at..at + u32::from(size);
+                    let object =
+                        op.name != "z.setprop" && bytes.any(|at| self.module.objects.contains(&at));
                     match op.name.as_str() {
-                        _ if !global => None,
+                        _ if !global && !object => None,
                         _ if interrupt && self.state.caller != 0 => Some(self.state.caller),
-                        "z.print" if self.state.stream != 0 => Some(self.state.stream),
+                        _ if stream.as_ref().is_some_and(|s| s.1) => stream.as_ref().map(|s| s.0),
                         _ => ["TABLES", "BOUNDS", "NAMED"]
                             .map(assumes)
                             .contains(&true)
@@ -913,7 +1079,25 @@ impl<'a> Shadow<'a> {
                 }
                 _ => None,
             };
-            if let Some(pc) = broken {
+            let table = match (event, &stream) {
+                (&Event::Write(at, size, _), Some((pc, _, Some(from)))) => {
+                    let missed = (at..at + u32::from(size)).any(|at| self.module.misses(at, from));
+                    missed.then_some(*pc)
+                }
+                (&Event::Write(at, size, _), None) => {
+                    let into = |place: usize| {
+                        let far = (at as u16).wrapping_sub(values[place]);
+                        op.name != "z.line" || rooms[place].is_some_and(|n| usize::from(far) <= n)
+                    };
+                    let origins = (0..op.fact.apart.len()).filter_map(|n| Some((n, apart(n)?)));
+                    let missed = origins.filter(|&(place, _)| into(place)).any(|(_, from)| {
+                        (at..at + u32::from(size)).any(|at| self.module.misses(at, &from))
+                    });
+                    missed.then_some(op.pc)
+                }
+                _ => None,
+            };
+            if let Some(pc) = broken.or(table) {
                 self.lost = Some(Lost::Broken(pc));
                 return;
             }
@@ -935,6 +1119,20 @@ impl<'a> Shadow<'a> {
         let x: Vec<u16> = (0..op.operands.len())
             .map(|n| slot(n).unwrap_or_else(unset))
             .collect();
+        let objects_of = match name {
+            "z.insert" => 2,
+            "z.attr" | "z.setattr" | "z.parent" | "z.sibling" | "z.child" | "z.remove"
+            | "z.prop" | "z.propaddr" | "z.propnext" | "z.setprop" => 1,
+            _ => 0,
+        };
+        if self
+            .module
+            .last
+            .is_some_and(|last| x[..objects_of].iter().any(|&n| n > last))
+        {
+            self.lost = Some(Lost::Object);
+            return;
+        }
         let signed = |n: usize| x[n] as i16;
         let number = |n: usize| op.numbers[n];
         let word_of = |n: usize| op.words[n].as_str();
