@@ -21,6 +21,18 @@ impl Known {
             }
         }
     }
+
+    /// All values.
+    pub fn values(&self) -> Vec<u16> {
+        match self {
+            Known::Any => (0..=u16::MAX).collect(),
+            Known::Numbers(all) => all.iter().map(|&n| n as u16).collect(),
+            &Known::Range { low, high, step } => (low.into()..=i32::from(high))
+                .step_by(step as usize)
+                .map(|n| n as u16)
+                .collect(),
+        }
+    }
 }
 
 /// What was found of an operation.
@@ -34,6 +46,10 @@ pub struct Fact {
     pub operands: Vec<Known>,
     pub results: Vec<Known>,
     pub assumes: Vec<String>,
+    /// For each operand that is the base of a table, the addresses that it comes from: of what the
+    /// facts say is read there, and of what is written there without a known end.
+    pub from: Vec<Known>,
+    pub apart: Vec<Known>,
     /// The globals before it, if the text has them there.
     pub globals: Vec<Known>,
     /// Whether no run comes to it.
@@ -130,6 +146,8 @@ impl Facts {
                 operands: known(line, "z.in"),
                 results: known(line, "z.out"),
                 assumes: words(line),
+                from: known(line, "z.from"),
+                apart: known(line, "z.apart"),
                 globals: known(line, "z.globals"),
                 never,
             };

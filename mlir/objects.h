@@ -39,6 +39,11 @@ public:
 
   /// The cells that have a byte from one address to another.
   llvm::ArrayRef<Cell> within(int low, int high) const;
+  /// Whether any of these bytes is one of the attributes or relatives of an
+  /// object.
+  bool isEntry(int low, int high) const {
+    return entry.find_first_in(low, high + 1) >= 0;
+  }
   /// Whether any of these bytes says how the tables are laid out.
   bool isShape(int low, int high) const {
     return shape.find_first_in(low, high + 1) >= 0;
@@ -55,7 +60,7 @@ private:
   /// By address.
   std::vector<Cell> cells;
   llvm::DenseMap<std::pair<int, int>, const Cell *> places;
-  llvm::BitVector shape;
+  llvm::BitVector shape, entry;
   llvm::DenseMap<std::pair<Any, int>, Any> values, addresses;
 };
 

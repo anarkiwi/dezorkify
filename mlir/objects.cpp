@@ -7,7 +7,7 @@ using namespace llvm;
 using namespace z;
 
 Objects::Objects(ArrayRef<char> bytes, int version)
-    : bytes(bytes), shape(1 << 16) {
+    : bytes(bytes), shape(1 << 16), entry(1 << 16) {
   if (!read(bytes, version)) {
     cells.clear();
     return;
@@ -48,6 +48,7 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
     if (at < first || at >= end)
       return false;
     least = std::min(least, at);
+    this->entry.set(entry, name);
     shape.set(name, name + 2);
     shape.set(at);
     at += 1 + 2 * byteAt(at);

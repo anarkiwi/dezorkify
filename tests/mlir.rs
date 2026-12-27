@@ -235,13 +235,16 @@ fn published_stories_pass() {
     }
 }
 
-/// A counter in a global or a property goes to a constant that is far away, before many blocks that
+/// A counter in a global, a property or a table goes to a constant that is far away, before many blocks that
 /// depend on it.
 #[test]
 fn the_time_does_not_depend_on_how_far_a_story_counts() {
     for (get, set) in [
-        ("z.get 20", "z.set 20"),
-        ("z.prop %one[%five]", "z.setprop %one[%five]"),
+        ("z.get 20", "z.set 20, %b"),
+        ("z.prop %one[%five]", "z.setprop %one[%five], %b"),
+        ("z.loadw %table[%one]", "z.storew %b, %table[%one]"),
+        ("z.loadw %table[%some]", "z.storew %b, %table[%some]"),
+        ("z.loadw %data[%one]", "z.setprop %one[%five], %b"),
     ] {
         counts(get, set);
     }
@@ -260,11 +263,14 @@ fn counts(get: &str, set: &str) {
         %one = arith.constant 1 : i16
         %five = arith.constant 5 : i16
         %last = arith.constant 30000 : i16
+        %table = arith.constant 1000 : i16
+        %data = arith.constant 135 : i16
+        %some = z.random %five
         cf.br ^b0
         ^b0:
         %a = {get}
         %b = arith.addi %a, %one : i16
-        {set}, %b
+        {set}
         %c = arith.cmpi eq, %b, %last : i16
         cf.br ^b1
         ",
@@ -354,58 +360,99 @@ fn facts_hold_in_fixtures_and_random_stories() {
     assert!(held > 5_000_000, "{held}");
 }
 
-/// A store through an address from a table writes to a global of which more is known. So nothing is
+/// Play a story of version 5 whose first routine has some code. Returns the instructions of which
+/// nothing is assumed after that, by their places in the code.
+fn opened(name: &str, story: &[u8], code: &[&[u8]]) -> Vec<usize> {
+    let (code, start) = (code.concat(), make::SINGLE + 1);
+    let mut bytes = story.to_vec();
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(bytes).unwrap();
+    let (_, open) = hold(name, &story, true, 100, &LINES);
+    open.into_iter().map(|pc| pc as usize - start).collect()
+}
+
+/// A story of version 5 with room for some code.
+fn room_for_code() -> Vec<u8> {
+    make::single(5, make::forms(5)[0], 2, make::Way::Locals, 0, true).0
+}
+
+/// scan_table word address 1 -> sp, which gives the address if the word is there. The analysis does
+/// not know that.
+fn find(bytes: &[u8], address: u16) -> [u8; 9] {
+    let at = usize::from(address);
+    let [high, low] = address.to_be_bytes();
+    [0xf7, 0x07, bytes[at], bytes[at + 1], high, low, 1, 0, 0xc2]
+}
+
+/// A store through an unknown address writes to a global of which more is known. So nothing is
 /// assumed of it any more, and all facts hold.
 #[test]
 fn an_assumption_that_is_broken_is_named() {
-    let form = make::forms(5)[0];
-    let (mut bytes, _) = make::single(5, form, 2, make::Way::Locals, 0, true);
-    let [table, global] = [make::TABLES as u16, make::GLOBALS as u16 + 10].map(u16::to_be_bytes);
-    bytes[make::TABLES..make::TABLES + 2].copy_from_slice(&global);
-    // store g05 5; loadw table 0 -> sp; storew sp 0 7; inc g05; rtrue
+    let mut story = room_for_code();
+    let global = make::GLOBALS + 10;
+    story[global..global + 2].copy_from_slice(&[0, 5]);
     let code = [
-        0x0d, 21, 5, 0xcf, 0x1f, table[0], table[1], 0, 0, 0xe1, 0x97, 0, 0, 7, 0x95, 21, 0xb0,
+        // store g05 5
+        &[0x0d, 21, 5][..],
+        &find(&story, global as u16),
+        // storew sp 0 7; inc g05; rtrue
+        &[0xe1, 0x97, 0, 0, 7, 0x95, 21, 0xb0],
     ];
-    let start = make::SINGLE + 1;
-    bytes[start..start + code.len()].copy_from_slice(&code);
-    let story = Story::new(bytes).unwrap();
-    let (_, open) = hold("a store", &story, true, 100, &LINES);
-    assert_eq!(open, [start as u32 + 9].into());
+    assert_eq!(opened("a store", &story, &code), [12]);
 }
 
-/// A store through an address from a table writes to a property that is read by its number.
+/// A store through an unknown address writes to a property that is read by its number.
 #[test]
 fn a_property_that_is_written_by_an_address_is_named() {
-    let form = make::forms(5)[0];
-    let (mut bytes, _) = make::single(5, form, 2, make::Way::Locals, 0, true);
-    let objects = Story::new(bytes.clone()).unwrap().objects().unwrap();
+    let story = room_for_code();
+    let objects = Story::new(story.clone()).unwrap().objects().unwrap();
     let property = &objects[0].properties[0];
-    bytes[make::TABLES..make::TABLES + 2].copy_from_slice(&(property.address as u16).to_be_bytes());
-    let table = (make::TABLES as u16).to_be_bytes();
-    // loadw table 0 -> sp; storeb sp 0 77; get_prop 1 property -> g05; rtrue
     let code = [
-        0xcf,
-        0x1f,
-        table[0],
-        table[1],
-        0,
-        0,
-        0xe2,
-        0x97,
-        0,
-        0,
-        77,
-        0x11,
-        1,
-        property.id,
-        21,
-        0xb0,
+        &find(&story, property.address as u16)[..],
+        // storeb sp 0 77; get_prop 1 property -> g05; rtrue
+        &[0xe2, 0x97, 0, 0, 77, 0x11, 1, property.id, 21, 0xb0],
     ];
-    let start = make::SINGLE + 1;
-    bytes[start..start + code.len()].copy_from_slice(&code);
-    let story = Story::new(bytes).unwrap();
-    let (_, open) = hold("a property", &story, true, 100, &LINES);
-    assert_eq!(open, [start as u32 + 6].into());
+    assert_eq!(opened("a property", &story, &code), [9]);
+    // The same, but loadb or loadw reads the property by its address.
+    let [high, low] = (property.address as u16).to_be_bytes();
+    let load = if property.data.len() == 1 { 0xd0 } else { 0xcf };
+    let code = [
+        &find(&story, property.address as u16)[..],
+        &[0xe2, 0x97, 0, 0, 77, load, 0x1f, high, low, 0, 21, 0xb0],
+    ];
+    assert_eq!(opened("a property by its address", &story, &code), [9]);
+}
+
+/// What is read from a table is written through something that is assumed to be apart from it: an
+/// unknown address, another table, a table for what is printed, and a buffer for a line.
+#[test]
+fn a_table_that_is_written_from_elsewhere_is_named() {
+    let mut story = room_for_code();
+    let (other, table) = (make::TABLES as u16, make::TABLES as u16 + 2);
+    story[make::TABLES..make::TABLES + 4].copy_from_slice(&[40, 0, 1, 2]);
+    let ([h, l], [oh, ol]) = (table.to_be_bytes(), other.to_be_bytes());
+    let find = find(&story, table);
+    // loadw table 0 -> g05; rtrue
+    let read = [0xcf, 0x1f, h, l, 0, 21, 0xb0];
+    // sub sp address -> sp
+    let less = |by: u16| [0xd5, 0x8f, 0, by.to_be_bytes()[0], by.to_be_bytes()[1], 0];
+    // storew sp 0 7
+    let code = [&find[..], &[0xe1, 0x97, 0, 0, 7], &read];
+    assert_eq!(opened("an address", &story, &code), [9]);
+    // storeb other sp 7
+    let store = [0xe2, 0x27, oh, ol, 0, 7];
+    let code = [&find[..], &less(other), &store, &read];
+    assert_eq!(opened("a table", &story, &code), [15]);
+    // output_stream 3 other; print_char 'x'; output_stream -3
+    let print = [
+        0xf3, 0x4f, 3, oh, ol, 0xe5, 0x7f, b'x', 0xf3, 0x3f, 0xff, 0xfd,
+    ];
+    assert_eq!(opened("a stream", &story, &[&print, &read]), [0]);
+    // storeb other sp 40, which leaves the size of the buffer; aread other 0 -> g06
+    let store = [0xe2, 0x27, oh, ol, 0, 40];
+    let line = [0xe4, 0x1f, oh, ol, 0, 22];
+    let code = [&find[..], &less(table), &store, &line, &read];
+    assert_eq!(opened("a line", &story, &code), [21]);
 }
 
 /// An attribute of what is no object is in a property, as the address of an entry wraps. No fact holds

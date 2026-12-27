@@ -1,6 +1,6 @@
 # P-code
 
-The lift and the dialect are implemented: `lift` in the library, `dezorkify pcode`, and the plugin in [mlir](../mlir) with the dialect and the first four lattices of the analysis. The other tables, effects and bounds are a design. See the [order of work](#order-of-work). S cites the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html). The [provenance rules](decoder.md#provenance) of the decoder hold here too.
+The lift and the dialect are implemented: `lift` in the library, `dezorkify pcode`, and the plugin in [mlir](../mlir) with the dialect and the first five lattices of the analysis. Effects and bounds are a design. See the [order of work](#order-of-work). S cites the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html). The [provenance rules](decoder.md#provenance) of the decoder hold here too.
 
 P-code gives the meaning of each routine as values and effects. It is a dialect of [MLIR](https://mlir.llvm.org), `z`, beside the standard dialects `func`, `cf` and `arith`. It follows from the instruction set alone: nothing in it depends on how a story is written. It is exact for runs that break no rule of the Standard, and the [virtual machine](vm.md) can check it. A program that explores or solves a story asks it which routines can change a place, what must hold in a routine to reach an instruction, and whether two routines can affect each other.
 
@@ -74,17 +74,22 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 | Value | each value | a range with a stride, or at most 16 numbers. Also the addresses that it was computed from, if they are at most 16 |
 | State | each point, through calls and returns | what each global can be. It is a dense analysis |
 | Property | each number of a property | what is written to it in any object, by `z.setprop` or through an address. What it can be is that and what the file has in the objects concerned |
-| Table (later) | each table | the ranges stored to it, by constant offset where the offset is one, joined with the bytes of the file |
+| Table | the addresses that one access can read, for each set of them that reached code reads | what is written there as numbers of the width of the access. What it can be is that and what the file has there. Also the addresses that those cells are read through, which are their owners |
 | Effects (later) | each routine | the places that it reads and writes, in terms of its arguments |
 
 1. **State follows the program.** A set replaces what a global can be, a call gives its state to the callee, and the return gives it back. The state also has what the routine itself can have written, and whether it can have left the value as it was. So a global that a callee does not write keeps the value of each caller, although a routine has one state for all of its callers. All open dispatches share one entry and one exit. One range for a global in all of the program is not enough: a counter that is stepped, used by a routine that is called, and only then tested would have no bound.
 2. **A test limits** the value and what it was read from, on each of its edges, as long as nothing has written there in between.
 3. **Widening.** A value can grow without an end only in a cycle of the flow of values, and only by arithmetic. So the operands of arithmetic in such a cycle, and nothing else, are widened: a bound that moves goes to the next bound that a test or an operation of the cycle sets, and then to the end of the type. The cycles are found without regard to order. Those within routines and globals come first, as arguments of common routines join most values to one cycle, whose tests say nothing of a counter. So there is no number of visits to choose, and the time does not depend on how far a story counts.
-4. **Writes with an unknown base** change globals only without the assumptions `BOUNDS` and `NAMED`. With the lattice of tables they go to the tables that the address can come from, which the lattice of values knows. If that is not known, they go to all of dynamic memory.
-5. **Properties.** `z.prop` and `z.setprop` go to the first word of the data, or to its byte. A write through an address goes to the properties whose first word it can reach, so the addresses that `z.propaddr` gives are those of the file. All of this needs the layout of the object tables: the pointers of the objects, and the bytes with numbers and sizes. If a write can go there, nothing is known of any property.
-6. **Addresses.** A constant, a word of the file and the address of a property can be the address of a table. Sums, differences and masks of it stay addresses in that table, however little is known of the offset. Products, quotients, shifts and bytes are counts. So a write through a base that nothing bounds still has its tables, and needs `BOUNDS` and not `NAMED`.
-7. **Not covered:** two counters that are stepped together of which only one is tested. That needs a relation of the two, or the number of turns of a loop, and no lattice here has it.
-8. Summaries use the call graph of the analysis. Where joining all callers loses a bound, a routine is taken apart by the constants that it is called with, up to a limit that the fact names.
+4. **Tables.** A load whose addresses are known, all in dynamic memory, gives what the file has there and what is written there. A store to known addresses gives its value to each cell of the same width that it can be, its low byte to a byte at the end of the word, and all numbers to any other cell that it overlaps. A store to a range waits until nothing else is left to visit: an index that grows without an end is a range on its way there, and what is written stays. Nothing is known of a load that can read
+   * the header, or its extension, where the interpreter writes;
+   * a global that some instruction names by its number. The state has more of it;
+   * attributes and relatives of an object;
+   * a part of the first word of a property. A load of all of it gives what the property can be.
+5. **Writes without a known end** go to the cells that share an owner with the base, or whose owners are not known. For all others that is `BOUNDS`. If it is not known what the base comes from, the write goes to none, which is `NAMED`. Globals, properties and the layout of the objects need the same assumptions. Without them such a write goes to all of dynamic memory. So does code that the text does not have, and an operation on objects where the file has no tables of them that are well formed. The buffers of `z.line` and `tokenise` have the room that their first byte says. Where that can be any number, the write has no known end.
+6. **Properties.** `z.prop` and `z.setprop` go to the first word of the data, or to its byte. A write through an address goes to the properties whose first word it can reach, so the addresses that `z.propaddr` gives are those of the file. All of this needs the layout of the object tables: the pointers of the objects, and the bytes with numbers and sizes. If a write can go there, nothing is known of any property.
+7. **Addresses.** A constant, a word of the file and the address of a property can be the address of a table. Sums, differences and masks of it stay addresses in that table, however little is known of the offset. Products, quotients, shifts and bytes are counts. So a write through a base that nothing bounds still has its tables, and needs `BOUNDS` and not `NAMED`.
+8. **Not covered:** two counters that are stepped together of which only one is tested. That needs a relation of the two, or the number of turns of a loop, and no lattice here has it.
+9. Summaries use the call graph of the analysis. Where joining all callers loses a bound, a routine is taken apart by the constants that it is called with, up to a limit that the fact names.
 
 The pass is `z-analyze`, after `mem2reg`:
 
@@ -107,6 +112,8 @@ It writes facts as attributes on the same text:
 | `z.never` | an operation | no run comes to it, nor to the rest of its block |
 | `z.globals` | the first operation of a block | what each of the 240 globals can be there. It is `unit` for one that no reached code reads by its number |
 | `z.assumes` | an operation | what was assumed of it |
+| `z.from` | a load, or an operation that reads the size of a buffer | for each operand that is a base, the addresses that it comes from, if what is known of the result rests on a table. The full range is an address that is not known, and `unit` says nothing of the operand |
+| `z.apart` | an operation that writes | for each operand that is a base, the addresses that it comes from, if the write has no known end. It is assumed to miss what `z.from` gives to other addresses. The full range is an address that is not known, whose write is assumed to miss all of it. If a base can be a few numbers, one that is itself in the list comes from itself alone, here and in `z.from` |
 | `z.assumes` | the module | all assumptions that the facts rest on. It is empty if nothing is known |
 
 An effect is a place or a set of places, and there is no place "anything":
@@ -140,7 +147,7 @@ The analysis makes those that are marked with *.
 | `LEGAL` * | the run breaks no rule of the Standard. A machine can go on after it, as Beyond Zork does when it asks for a property of what is no object, and nothing is known from there |
 | `TABLES` * | object tables are well formed and nothing else overlaps them |
 | `NEXT` | an access does not pass the start of the next known table |
-| `BOUNDS` * | an access through a table's base stays in the table. The analysis needs only that a write through a base that is not the address of a watched place writes to none. Watched are the globals and properties that code reads by their numbers, and the layout of the object tables if a fact rests on it. Published stories break this, so the fact names the accesses that it is assumed of |
+| `BOUNDS` * | an access through a table's base stays in the table. The analysis needs only that a write through a base that is not the address of a watched place writes to none. Watched are the globals and properties that code reads by their numbers, the layout of the object tables if a fact rests on it, and what is read from tables through other addresses. Published stories break this, so the fact names the accesses that it is assumed of |
 | `NAMED` * | a write through a base of which neither the range nor the tables that it comes from are known writes to no watched place |
 | `INTERRUPT` * | no routine that the interpreter calls comes in between, where the routine of a timer or of a new line is not known |
 | `REFERRED` * | an open dispatch goes to a routine whose packed address is a constant in reached code, or a word at any address before the first routine |
@@ -162,7 +169,7 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/pcode.rs`: generated programs with every operation and kind of operand in versions 3 to 8, against the virtual machine | Meanings that no story uses |
 | `tests/mlir.rs`: the verifier on all lifted stories, also with slots promoted, and the examples of `mlir/tests` for what it refuses, effects and ranges | Text that MLIR does not take |
 | `tests/mlir.rs`: exact facts of the small examples in `mlir/tests/analysis.mlir`, with all assumptions and with only `FOUND` | Facts that are too wide or too narrow |
-| `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact and whether what is assumed of each instruction holds. One that breaks that is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
+| `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact and whether what is assumed of each instruction holds. A write that hits what a fact read from a table, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
 | `tools/mutate.py`: mutations of the lift and of the analysis | Tests that prove nothing |
 | Later: each `InferIntRangeInterface` against the values of its operation on all bytes and on edge values | Ranges that are too narrow |
 | `tests/mlir.rs`: the resources that each operation reads and writes, against a table of their own | Missing effects |
@@ -176,5 +183,5 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 
 1. Done: the lift to text in Rust, with the verifier of the dialect and the runs in step with the machine. It is of use without any analysis.
 2. Done: the analysis in the plugin with the lattices of reached, value and state, with widening, and folding.
-3. Done: the values of properties. Next: other tables, dispatch with `CallOpInterface`, and basis for each fact.
+3. Done: the values of properties and of other tables. Next: dispatch with `CallOpInterface`, and basis for each fact.
 4. Effects and summaries, for the questions that other programs ask.
