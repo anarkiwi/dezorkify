@@ -92,7 +92,7 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 8. **Addresses.** A constant and a word of the file can be the address of a table, and the address of a property is one in its data. Sums, differences and masks of it stay addresses in that table, however little is known of the offset. Products, quotients, shifts and bytes are counts. So a write through a base that nothing bounds still has its tables, and needs `BOUNDS` and not `NAMED`.
 9. **Small loops are run.** No range relates a pointer to the count that is stepped with it. So a loop over a table that cannot change is evaluated [turn by turn](#runs-of-loops), which gives all addresses that the pointer can have.
 10. **Not covered:** two counters that are stepped together of which only one is tested, where a run does not end within 16 turns. Nor a loop that starts from more than 16 numbers, or from a table in dynamic memory. Nor what a test of an attribute says of an object, nor two reads that are equal although something else is written in between.
-11. **Not there yet:** where joining all callers of a routine loses a bound, it could be taken apart by the constants that it is called with, up to a limit that the fact names. So far a routine has one entry for all of its callers.
+11. **Routines are not taken apart** by the constants that they are called with. A dispatch that is not complete can call the original too, with any arguments, and an instruction has one entry in the file of facts for all copies. So what a copy knows is lost where they are joined.
 
 ### Runs of loops
 
@@ -239,7 +239,7 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 
 1. Done: the lift to text in Rust, with the verifier of the dialect and the runs in step with the machine. It is of use without any analysis.
 2. Done: the analysis in the plugin with the lattices of reached, value and state, with widening, and folding.
-3. Done: the values of properties and of other tables, the ends of tables, the targets of dispatches, and the basis of each fact. Not done: what the [method](#analysis) lists as not covered, and routines that are taken apart by the constants that they are called with.
+3. Done: the values of properties and of other tables, the ends of tables, the targets of dispatches, and the basis of each fact. Not done: what the [method](#analysis) lists as not covered.
 4. Done: the [file of facts](facts.md) and its reader, for programs without MLIR.
 5. Begun: an interpretation above the facts, which names [idioms](idioms.md) of the source. The exits and the grammar are done.
 6. Effects and summaries, for the questions that other programs ask.
