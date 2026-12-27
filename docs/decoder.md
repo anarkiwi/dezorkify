@@ -4,7 +4,7 @@ Specification of the parser, decoder and disassembler for Z-machine story files 
 
 ## Provenance
 
-The code is written from the Standard, story bytes and this document. Do not read or copy another interpreter, disassembler or analyzer, including the sibling project invisisolver and the sources of `txd` and Frotz. Running `txd`, `infodump`, `dfrotz` and Inform 6 as black boxes is allowed. Libraries from crates.io are allowed when they do not implement the Z-machine.
+The code is written from the Standard, story bytes and this document. Do not read or copy another interpreter, disassembler or analyzer, including the sibling project invisisolver and the sources of `txd` and Frotz. Running `txd`, `infodump`, `dfrotz`, Inform 6, ZILF and ZAPF as black boxes is allowed, and so is reading their manuals, but not the library, the samples or the source of ZILF. Libraries from crates.io are allowed when they do not implement the Z-machine.
 
 ## Scope
 

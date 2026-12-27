@@ -1,7 +1,7 @@
 //! Damaged stories give errors with addresses, never panics or endless work.
 mod common;
 use common::fixture;
-use dezorkify::{Story, audit};
+use dezorkify::{Story, ZapOptions, audit, disassemble, zap};
 use proptest::prelude::*;
 use std::sync::LazyLock;
 
@@ -26,6 +26,12 @@ fn exercise(bytes: Vec<u8>) {
     let found = audit(&story);
     let length = story.layout().length;
     assert_eq!(found.spans.iter().map(|s| s.length).sum::<u32>(), length);
+    let options = ZapOptions {
+        built: Some(&story),
+        ..ZapOptions::default()
+    };
+    let written = zap(&story, &disassemble(&story, &[], true), &options);
+    assert!(written.is_err() || story.layout().version == 3);
 }
 
 proptest! {

@@ -5,7 +5,7 @@ use crate::{
 };
 
 /// The number of abbreviations (S 3.3).
-const ABBREVIATIONS: u32 = 96;
+pub(crate) const ABBREVIATIONS: u32 = 96;
 
 /// The alphabets (S 3.5.3). The first two characters of the last have their own rules.
 const ALPHABETS: &[u8; 78] =
