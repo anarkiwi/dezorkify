@@ -626,3 +626,104 @@ func.func @last() -> i16 {
   return %five : i16
 }
 }
+
+// -----
+
+// An open dispatch without arguments. The local has the value of the file.
+// CHECK: module attributes {z.assumes = ["LEGAL", "REFERRED"],
+// PROVEN: module attributes {z.assumes = ["LEGAL", "FOUND"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %named = arith.constant 1000 : i16
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<1000>, #z.numbers<1000>]}
+  %0 = z.loadw %named[%named]
+  // CHECK: z.dispatch{{.*}}{z.assumes = ["REFERRED"], z.out = [#z.numbers<0>]}
+  // PROVEN: z.dispatch{{.*}}{z.assumes = ["FOUND"], z.out = [#z.numbers<0>]}
+  %1 = z.dispatch %0() []
+  // CHECK: return{{.*}}{z.in = [#z.numbers<0>]}
+  return %1 : i16
+}
+// CHECK-LABEL: func.func @named
+// PROVEN-LABEL: func.func @named
+func.func @named(%a: i16) -> i16 attributes {z.address = 2000 : i32} {
+  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<0>, #z.numbers<0>], z.out = [#z.range<0 to 255 by 1>]}
+  %0 = z.loadb %a[%a]
+  // CHECK: return{{.*}}{z.in = [#z.numbers<0>]}
+  return %a : i16
+}
+}
+
+// -----
+
+// A test of a value that a global had before a store that can go there.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %k = arith.constant 40 : i16
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<40>, #z.numbers<40>]}
+  %a = z.loadw %k[%k]
+  %one = arith.constant 1 : i16
+  %ten = arith.constant 10 : i16
+  %globals = arith.constant 256 : i16
+  z.set 16, %a
+  // CHECK: z.get 16{{[^{]*$}}
+  %0 = z.get 16
+  %b = arith.andi %a, %one : i16
+  z.storew %ten, %globals[%b]
+  %1 = arith.cmpi slt, %0, %ten : i16
+  cf.cond_br %1, ^less, ^more
+^less:
+  // CHECK: z.get 16{{[^{]*$}}
+  %2 = z.get 16
+  // CHECK: return{{[^{]*$}}
+  return %2 : i16
+^more:
+  // CHECK: z.get 17{{.*}}{z.out = [#z.numbers<0, 10>]}
+  %3 = z.get 17
+  // CHECK: return{{.*}}{z.in = [#z.numbers<0, 10>]}
+  return %3 : i16
+}
+}
+
+// -----
+
+// A loop that later starts from less. It only steps up, so that start is its least value.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %ten = arith.constant 10 : i16
+  %twenty = arith.constant 20 : i16
+  // CHECK: call{{.*}}{z.in = [#z.numbers<20>], z.out = [#z.numbers<61>]}
+  %0 = func.call @loop(%twenty) : (i16) -> i16
+  // CHECK: call{{.*}}{z.in = [#z.numbers<10>], z.out = [#z.numbers<61>]}
+  %1 = func.call @loop(%ten) : (i16) -> i16
+  // CHECK: return{{.*}}{z.in = [#z.numbers<61>]}
+  return %1 : i16
+}
+// CHECK-LABEL: func.func @loop
+// PROVEN-LABEL: func.func @loop
+func.func @loop(%from: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  %last = arith.constant 60 : i16
+  cf.br ^step(%from : i16)
+^step(%n: i16):
+  // CHECK: arith.addi{{.*}}{z.in = [#z.range<10 to 60 by 1>, #z.numbers<1>], z.out = [#z.range<11 to 61 by 1>]}
+  %0 = arith.addi %n, %one : i16
+  %1 = arith.cmpi sgt, %0, %last : i16
+  cf.cond_br %1, ^end, ^step(%0 : i16)
+^end:
+  // CHECK: return{{.*}}{z.in = [#z.numbers<61>]}
+  return %0 : i16
+}
+}

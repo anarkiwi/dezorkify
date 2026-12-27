@@ -240,7 +240,8 @@ fn published_stories_pass() {
 fn the_time_does_not_depend_on_how_far_a_story_counts() {
     let blocks = 1000;
     let mut text = String::from(
-        "module attributes {z.entry = @f, z.version = 3 : i32} {
+        "module attributes {z.entry = @f, z.version = 3 : i32,
+        z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
         func.func @f() -> i16 {
         %one = arith.constant 1 : i16
         %last = arith.constant 30000 : i16
