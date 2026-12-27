@@ -2082,3 +2082,77 @@ func.func @start() -> i16 {
   return %0 : i16
 }
 }
+
+// -----
+
+// A number that is that of one of two variables. The other one stays, and what was read before says
+// nothing of either.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %k = arith.constant 12 : i16
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<12>, #z.numbers<12>]}
+  %a = z.loadw %k[%k]
+  %one = arith.constant 1 : i16
+  %b = arith.andi %a, %one : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %first = arith.constant 16 : i16
+  z.set 16, %a
+  z.set 17, %five
+  %0 = z.get 16
+  %n = arith.addi %b, %first : i16
+  // CHECK: z.setvar{{.*}}{z.in = [#z.numbers<16, 17>, #z.numbers<7>]}
+  z.setvar %n, %seven
+  // CHECK: z.get 17{{.*}}{z.out = [#z.numbers<5, 7>]}
+  // PROVEN: z.get 17{{.*}}{z.out = [#z.numbers<5, 7>]}
+  %1 = z.get 17
+  %less = arith.cmpi slt, %0, %five : i16
+  cf.cond_br %less, ^less, ^more
+^less:
+  // CHECK: z.get 16{{[^{]*$}}
+  // PROVEN: z.get 16{{[^{]*$}}
+  %2 = z.get 16
+  return %2 : i16
+^more:
+  return %1 : i16
+}
+}
+
+// -----
+
+// A store to a global that gives another store the address of one.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %k = arith.constant 12 : i16
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<12>, #z.numbers<12>]}
+  %a = z.loadw %k[%k]
+  %one = arith.constant 1 : i16
+  %b = arith.andi %a, %one : i16
+  %zero = arith.constant 0 : i16
+  %nine = arith.constant 9 : i16
+  %globals = arith.constant 256 : i16
+  %table = arith.constant 1000 : i16
+  %third = arith.constant 260 : i16
+  z.set 16, %table
+  z.set 18, %zero
+  z.storew %third, %globals[%b]
+  // CHECK: z.get 16{{.*}}{z.out = [#z.numbers<260, 1000>]}
+  // PROVEN: z.get 16{{.*}}{z.out = [#z.numbers<260, 1000>]}
+  %0 = z.get 16
+  z.storew %nine, %0[%zero]
+  // CHECK: z.get 18{{.*}}{z.out = [#z.numbers<0, 9>]}
+  // PROVEN: z.get 18{{.*}}{z.out = [#z.numbers<0, 9>]}
+  %1 = z.get 18
+  return %1 : i16
+}
+}
