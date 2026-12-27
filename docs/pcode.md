@@ -137,7 +137,7 @@ The analysis makes those that are marked with *.
 
 | Assumption | The fact holds if |
 | --- | --- |
-| `LEGAL` * | the run breaks no rule of the Standard |
+| `LEGAL` * | the run breaks no rule of the Standard. A machine can go on after it, as Beyond Zork does when it asks for a property of what is no object, and nothing is known from there |
 | `TABLES` * | object tables are well formed and nothing else overlaps them |
 | `NEXT` | an access does not pass the start of the next known table |
 | `BOUNDS` * | an access through a table's base stays in the table. The analysis needs only that a write through a base that is not the address of a watched place writes to none. Watched are the globals and properties that code reads by their numbers, and the layout of the object tables if a fact rests on it. Published stories break this, so the fact names the accesses that it is assumed of |

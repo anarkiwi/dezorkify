@@ -408,6 +408,34 @@ fn a_property_that_is_written_by_an_address_is_named() {
     assert_eq!(open, [start as u32 + 6].into());
 }
 
+/// An attribute of what is no object is in a property, as the address of an entry wraps. No fact holds
+/// after that, so there is nothing to compare.
+#[test]
+fn nothing_is_known_after_what_is_no_object() {
+    let form = make::forms(5)[0];
+    let (mut bytes, _) = make::single(5, form, 2, make::Way::Locals, 0, true);
+    let story = Story::new(bytes.clone()).unwrap();
+    let objects = story.objects().unwrap();
+    let property = &objects[0].properties[0];
+    let entry = |object: u16| story.layout().objects + 126 + (u32::from(object) - 1) * 14;
+    let numbers = objects.len() as u16 + 1..=u16::MAX;
+    let mut places = numbers.flat_map(|object| (0..6).map(move |byte| (object, byte)));
+    let there = |&(object, byte): &(u16, u8)| {
+        (entry(object) + u32::from(byte)) % (1 << 16) == property.address
+    };
+    let (object, byte) = places.find(there).unwrap();
+    let attribute = 8 * byte + property.data[0].leading_ones() as u8;
+    let [high, low] = object.to_be_bytes();
+    // set_attr object attribute; get_prop 1 property -> g05; rtrue
+    let mut code = vec![0xcb, 0x1f, high, low, attribute];
+    code.extend([0x11, 1, property.id, 21, 0xb0]);
+    let start = make::SINGLE + 1;
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(bytes).unwrap();
+    let (_, open) = hold("no object", &story, true, 100, &LINES);
+    assert!(open.is_empty());
+}
+
 /// The stories of the manifest, and those whose paths are in `Z_STORIES`.
 #[test]
 #[ignore = "needs fixturecache fetch tests/stories.toml"]

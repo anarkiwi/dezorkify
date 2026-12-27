@@ -116,6 +116,8 @@ pub struct Module {
     referred: HashSet<u32>,
     /// The bytes of the object tables that facts are about: what `z.prop` reads, and the layout.
     objects: HashSet<u32>,
+    /// The last object, if there are facts.
+    last: Option<u16>,
 }
 
 impl Module {
@@ -149,6 +151,7 @@ impl Module {
             text: String::new(),
             globals: HashSet::new(),
             referred: HashSet::new(),
+            last: None,
             objects: HashSet::new(),
         };
         for line in lines {
@@ -251,6 +254,7 @@ impl Module {
         if shaped {
             self.objects = self.watched(story, &properties);
         }
+        self.last = story.objects().ok().map(|all| all.len() as u16);
         self.referred = named.into_iter().map(|n| layout.routine(n)).collect();
     }
 
@@ -364,6 +368,8 @@ pub enum Lost {
     Routine(u32),
     /// What the facts assume of an instruction does not hold.
     Broken(u32),
+    /// An instruction for an object that there is not. All facts assume that there is none.
+    Object,
 }
 
 impl Observer for Shadow<'_> {
@@ -983,6 +989,20 @@ impl<'a> Shadow<'a> {
         let x: Vec<u16> = (0..op.operands.len())
             .map(|n| slot(n).unwrap_or_else(unset))
             .collect();
+        let objects_of = match name {
+            "z.insert" => 2,
+            "z.attr" | "z.setattr" | "z.parent" | "z.sibling" | "z.child" | "z.remove"
+            | "z.prop" | "z.propaddr" | "z.propnext" | "z.setprop" => 1,
+            _ => 0,
+        };
+        if self
+            .module
+            .last
+            .is_some_and(|last| x[..objects_of].iter().any(|&n| n > last))
+        {
+            self.lost = Some(Lost::Object);
+            return;
+        }
         let signed = |n: usize| x[n] as i16;
         let number = |n: usize| op.numbers[n];
         let word_of = |n: usize| op.words[n].as_str();
