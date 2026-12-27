@@ -1,11 +1,10 @@
 //===- analyze.cpp - What the values and globals of a story can be --------===//
 //
-// The analysis of docs/pcode.md. One run of one DataFlowSolver has
+// The analysis of docs/pcode.md. A run of one DataFlowSolver has
 //
 //   * the edges of the control flow, which DeadCodeAnalysis finds,
 //   * for each value, what it can be,
-//   * for each block, what each global can be where it starts, through calls
-//     and returns,
+//   * for each version of a global, what it can be, through calls and returns,
 //   * for each number of a property, what is written to it anywhere.
 //
 // All of them only grow. A value grows without an end only where arithmetic is
@@ -30,7 +29,9 @@
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include <array>
+#include <bitset>
 #include <deque>
 #include <map>
 #include <numeric>
@@ -60,66 +61,51 @@ constexpr StringLiteral Legal = "LEGAL", Tables = "TABLES", Bounds = "BOUNDS",
 // Lattices
 //===----------------------------------------------------------------------===//
 
-/// What a variable can be at a point of a routine.
-struct Cell {
+using Variables = std::bitset<VariableCount>;
+
+/// What a variable can be from one place that sets it to the next. Those of a
+/// routine are the SSA form of the variables: its entry, each operation that
+/// writes one and each block where some come together have their own.
+struct Version {
+  uint8_t variable;
+  /// Whether it can be as it was when the routine was called.
+  bool kept = false;
+  /// Whether it waits to be passed on, and whether an operation reads it.
+  bool waits = false, isRead = false;
   Any value = nullptr;
   /// What it can be if the routine has written it.
   Any written = nullptr;
-  /// A value of the routine that it is equal to, and whether it can be as it
-  /// was when the routine was called.
-  llvm::PointerIntPair<Value, 1, bool> copy;
+  /// The version that a value of the routine is equal to and that this one is
+  /// too, but for tests. Null if nothing has come yet, and `other` if there is
+  /// none.
+  Version *same = nullptr;
+  /// Where it goes to.
+  SmallVector<const struct Edge *, 0> next;
 
-  bool operator==(const Cell &other) const {
-    return value == other.value && written == other.written &&
-           copy == other.copy;
-  }
+  Version(unsigned variable) : variable(variable) {}
 };
+using Versions = std::array<Version *, VariableCount>;
 
-/// All variables at a point, and the values that go along with a call or a
-/// return there.
-struct Flow {
-  bool live = false;
-  std::array<Cell, VariableCount> variables;
-  /// The arguments of a call, or the value of a return.
-  std::array<Any, MostArguments> passed = {};
-  /// The fewest arguments of a call.
-  unsigned fewest = MostArguments;
-
-  bool join(const Flow &other, z::Sets &sets) {
-    Flow before = *this;
-    if (!live) {
-      *this = other;
-      return other.live;
-    }
-    for (auto [mine, theirs] : llvm::zip_equal(variables, other.variables)) {
-      if (mine == theirs)
-        continue;
-      mine.value = sets.join(mine.value, theirs.value);
-      mine.written = sets.join(mine.written, theirs.written);
-      bool kept = mine.copy.getInt() || theirs.copy.getInt();
-      if (mine.copy.getPointer() != theirs.copy.getPointer())
-        mine.copy.setPointer(Value());
-      mine.copy.setInt(kept);
-    }
-    for (auto [mine, theirs] : llvm::zip_equal(passed, other.passed))
-      mine = sets.join(mine, theirs);
-    fewest = std::min(fewest, other.fewest);
-    return variables != before.variables || passed != before.passed ||
-           fewest != before.fewest;
-  }
-
-  void write(unsigned variable, Any value, Value copy = {}) {
-    Cell &cell = variables[variable];
-    cell.value = cell.written = value;
-    cell.copy = {copy, false};
-  }
-
-  void mayWrite(unsigned variable, Any value, z::Sets &sets) {
-    Cell &cell = variables[variable];
-    cell.value = sets.join(cell.value, value);
-    cell.written = sets.join(cell.written, value);
-    cell.copy.setPointer(Value());
-  }
+/// A way from one version to another. Those of an operation come from the ones
+/// before it, and go to none if it does not make one.
+struct Edge {
+  enum Kind : uint8_t {
+    /// It stays the same, but for the test of a branch.
+    Along,
+    /// A routine is called with it.
+    Into,
+    /// It is as `callee`, the version at the end of a routine, leaves it.
+    Back,
+    /// It is what any routine wrote since the one that caught was called.
+    Thrown
+  };
+  Kind kind;
+  /// Which successor of a branch it goes to.
+  uint8_t successor;
+  Version *from, *to;
+  Version *callee = nullptr;
+  /// The branch, if its condition can say something of the version.
+  Operation *fork = nullptr;
 };
 
 class Analyzer;
@@ -138,13 +124,6 @@ public:
   using Tracked::Tracked;
   void print(raw_ostream &os) const override { os << "known"; }
   Any any = nullptr;
-};
-
-class State : public Tracked {
-public:
-  using Tracked::Tracked;
-  void print(raw_ostream &os) const override { os << "state"; }
-  Flow flow;
 };
 
 /// All that is written to the properties with a number.
@@ -512,9 +491,27 @@ struct Options {
 /// A test that is behind a block, and whether it holds.
 using Test = std::pair<Value, bool>;
 
+/// A test, the tests that it is made of and all that they compare.
+static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
+  llvm::SmallSetVector<Value, 8> parts;
+  parts.insert(test);
+  for (size_t n = 0; n < parts.size(); ++n)
+    if (Operation *op = parts[n].getDefiningOp();
+        parts[n].getType().isInteger(1) &&
+        isa_and_present<arith::CmpIOp, arith::OrIOp, arith::AndIOp>(op))
+      parts.insert(op->operand_begin(), op->operand_end());
+  return parts;
+}
+
+/// The variables that operations were found to write where the text does not
+/// say it.
+using Strays = llvm::DenseMap<Operation *, Variables>;
+
 class Analyzer : public DataFlowAnalysis {
 public:
-  Analyzer(DataFlowSolver &solver, ModuleOp module, const Options &options);
+  /// Those of `strays` have versions from the start, and others are added.
+  Analyzer(DataFlowSolver &solver, ModuleOp module, const Options &options,
+           Strays &strays);
 
   LogicalResult initialize(Operation *top) override;
   LogicalResult visit(ProgramPoint *point) override;
@@ -524,6 +521,8 @@ public:
       solver->enqueue({programPoint, this});
   }
 
+  /// Whether something can run that the text does not have.
+  bool isLost() { return program()->lost; }
   /// Write what was found to the operations.
   void annotate();
 
@@ -540,10 +539,6 @@ private:
     if (!writing)
       state->readers.insert(here);
     return state;
-  }
-  template <typename AnchorT> void join(AnchorT anchor, const Flow &flow) {
-    State *state = get<State>(anchor);
-    change(state, state->flow.join(flow, sets));
   }
   void change(AnalysisState *state, bool changed) {
     if (!writing)
@@ -574,27 +569,85 @@ private:
   Any computeRange(Operation *op, ArrayRef<Any> operands);
 
   // Operations. They return whether the run goes on after them.
-  bool step(Operation *op, Flow &now);
+  bool step(Operation *op);
+  bool act(Operation *op);
+  /// A routine or a gate: where it is entered and left, and the versions of the
+  /// variables there. It has none of those that it does not touch, and at the
+  /// end none of those that it does not write.
+  struct Callee {
+    ProgramPoint *enters, *leaves;
+    Versions entry = {}, exit = {};
+  };
   /// Where dispatches enter that can go to the same routines, and where they
   /// return to.
-  struct Gate {
-    ProgramPoint *entry, *exit;
+  struct Gate : Callee {
     /// The routines, or all that are referred to if it is open.
     llvm::BitVector targets;
     bool open = false;
+    /// What the arguments can be, and the fewest that are given.
+    std::array<Any, MostArguments> passed = {};
+    unsigned fewest = MostArguments;
   };
   Gate *gateTo(ArrayRef<unsigned> targets);
   Gate *makeGate(ProgramPoint *entry, ProgramPoint *exit);
   bool call(Operation *op, std::optional<unsigned> target, Gate *gate,
-            ArrayRef<Value> arguments, unsigned given, bool nothing, Flow &now);
-  void enter(unsigned function, const Flow &now, ArrayRef<Any> arguments);
-  bool dispatch(Operation *op, Value address, ValueRange arguments, Flow &now);
-  void branch(BranchOpInterface op, Flow &now);
-  void system(z::Sys op, Flow &now);
-  Any load(Operation *op, unsigned which, Any base, Any index, int width,
-           const Flow &now);
+            ArrayRef<Value> arguments, unsigned given, bool nothing);
+  void enter(unsigned function, ArrayRef<Any> arguments);
+  bool dispatch(Operation *op, Value address, ValueRange arguments);
+  void branch(BranchOpInterface op);
+  void reach(Block *block);
+
+  // Versions.
+  void findEffects();
+  std::pair<Variables, Variables> effectsOf(Operation *op);
+  void makeVersions(func::FuncOp function);
+  Version *make(unsigned variable) { return &versions.emplace_back(variable); }
+  void join(Version *version, Any value, Any written, bool kept,
+            Version *same = nullptr);
+  void flow(const Edge &edge);
+  void connect(const Edge &edge) { follow(edges.emplace_back(edge)); }
+  void follow(const Edge &edge);
+  void settle();
+  void finish();
+  Any limited(Any any, const Version *version, Value test, bool holds);
+
+  /// Whether this is the first time that an operation leads somewhere.
+  bool isFirst(const void *from, const void *to, bool back = false) {
+    return !writing && ways.insert({from, to, int(back)}).second;
+  }
+  Any look(Version *version) {
+    if (!writing) {
+      readers[version].insert(here);
+      version->isRead = true;
+    }
+    return version->value;
+  }
+  /// What an operation reads from a variable. If the text does not say that it
+  /// does, that is all that the variable ever is.
+  Any valueOf(Operation *op, unsigned variable) {
+    for (const Edge &link : links[op])
+      if (link.from->variable == variable)
+        return sets.join(look(link.from), look(stray[variable]));
+    return look(ever[variable]);
+  }
+  /// Write to a variable, for sure or not. If the operation has no version for
+  /// that, all that read the variable can read it.
+  void assign(Operation *op, unsigned variable, Any value, bool sure = false) {
+    Version *to = nullptr;
+    for (const Edge &link : links[op])
+      if (link.to && link.to->variable == variable)
+        to = link.to;
+    if (!to && !writing)
+      strays[op].set(variable);
+    if (to && sure)
+      replaced = to;
+    for (Version *version : {to ? to : stray[variable], ever[variable]})
+      join(version, value, value, false);
+  }
+  void system(z::Sys op);
+  Any load(Operation *op, unsigned which, Any base, Any index, int width);
   void store(Operation *op, unsigned which, Any base, Any index, int width,
-             Any value, Flow &now);
+             Any value);
   bool staysApart(Operation *op, Any base);
   bool isGlobal(int address);
   bool isWatched(int low, int high);
@@ -650,7 +703,7 @@ private:
   bool isWatchedAt(int address);
   Any content(Operation *op, const Span &span, Any from);
   void loseTables() { set(&Program::tableless); }
-  void fillBuffer(Operation *op, unsigned which, Any base, int part, Flow &now);
+  void fillBuffer(Operation *op, unsigned which, Any base, int part);
   /// Say of an operand which addresses it comes from. One that a system
   /// operation lacks has no place for that.
   void note(SmallVectorImpl<Attribute> &all, Operation *op, unsigned which,
@@ -667,18 +720,20 @@ private:
   Any property(Operation *op, Any objects, Any numbers);
   void refer(const llvm::BitVector &targets);
   /// Write some bytes from an address on.
-  void fill(Operation *op, unsigned which, Any base, int size, Flow &now) {
+  void fill(Operation *op, unsigned which, Any base, int size) {
     if (size > 0)
-      store(op, which, base, sets.range(0, size - 1, 1), 1, sets.all, now);
+      store(op, which, base, sets.range(0, size - 1, 1), 1, sets.all);
   }
   /// Other code can run, which sets the globals.
-  void clobber(Flow &now) {
+  void clobber(Operation *op) {
+    if (!isFirst(op, &stray))
+      return;
     for (unsigned global = FirstGlobal; global < VariableCount; ++global)
-      now.write(global, sets.all);
+      assign(op, global, sets.all);
   }
   /// Something writes anywhere.
-  void forget(Flow &now) {
-    clobber(now);
+  void forget(Operation *op) {
+    clobber(op);
     set(&Program::shapeless);
     loseTables();
   }
@@ -707,6 +762,7 @@ private:
   DataFlowSolver &solver;
   ModuleOp module;
   const Options &options;
+  Strays &strays;
   z::Sets sets;
   std::optional<z::Objects> objects;
   DominanceInfo dominance;
@@ -728,6 +784,31 @@ private:
   /// Which point to visit first: callees before callers, and what a block goes
   /// to after it. So most of what a block takes has come when it is visited.
   DenseMap<ProgramPoint *, unsigned> order;
+  std::deque<Version> versions;
+  std::deque<Edge> edges;
+  std::deque<Version *> grown;
+  DenseMap<Operation *, SmallVector<Edge, 0>> links;
+  DenseMap<const Version *, SmallVector<Value, 1>> results;
+  DenseMap<const Version *, llvm::SmallSetVector<ProgramPoint *, 1>> readers;
+  /// What each routine touches and writes with all that it can call, and the
+  /// same of all that a dispatch can go to.
+  std::vector<std::pair<Variables, Variables>> effects;
+  std::pair<Variables, Variables> dispatched;
+  std::vector<Callee> callees;
+  std::vector<std::pair<Operation *, Callee *>> callers;
+  /// The versions that are equal to a value of the routine.
+  DenseMap<Value, SmallVector<Version *, 1>> equal;
+  /// What is written where the text does not say that it is, and all that a
+  /// variable ever is.
+  Versions stray, ever;
+  Version other{0};
+  /// The version that the visited operation surely gives a new value.
+  const Version *replaced = nullptr;
+  std::array<Any, VariableCount> atStart = {};
+  /// The versions where blocks start, for `globals`.
+  DenseMap<Block *, Versions> starts;
+  llvm::DenseSet<Block *> reached;
+  llvm::DenseSet<std::tuple<const void *, const void *, int>> ways;
   /// The gates by their targets and by their two points. Those of the closed
   /// ones are in blocks without operations.
   std::deque<Gate> gates;
@@ -772,9 +853,9 @@ void Tracked::onUpdate(DataFlowSolver *solver) const {
 }
 
 Analyzer::Analyzer(DataFlowSolver &solver, ModuleOp module,
-                   const Options &options)
+                   const Options &options, Strays &strays)
     : DataFlowAnalysis(solver), solver(solver), module(module),
-      options(options), dominance(module) {
+      options(options), strays(strays), dominance(module) {
   registerAnchorKind<Property>();
   registerAnchorKind<Table>();
   auto number = [&](StringRef name, int otherwise) {
@@ -858,12 +939,6 @@ LogicalResult Analyzer::initialize(Operation *top) {
     if (auto found = packed.find(wordAt(address)); found != packed.end())
       all->named.set(found->second);
 
-  for (func::FuncOp function : functions)
-    for (Block &block : function.getBody()) {
-      here = getProgramPointBefore(&block);
-      read<State>(here);
-    }
-
   // Each routine comes after those that it calls, but for recursion.
   llvm::BitVector seen(functions.size());
   std::function<void(unsigned)> sort = [&](unsigned number) {
@@ -881,23 +956,29 @@ LogicalResult Analyzer::initialize(Operation *top) {
   for (unsigned number = 0; number < functions.size(); ++number)
     sort(number);
   order[settling] = UINT_MAX;
+  findEffects();
   openGate = makeGate(getProgramPointBefore(body), getProgramPointAfter(body));
   openGate->open = true;
+  for (func::FuncOp function : functions)
+    makeVersions(function);
 
-  Flow start;
-  start.live = true;
+  auto entry = module->getAttrOfType<FlatSymbolRefAttr>("z.entry");
+  unsigned first = entry ? names.lookup(entry.getAttr()) : 0;
   for (unsigned global = FirstGlobal; global < VariableCount; ++global) {
     int address = (globals + 2 * (global - FirstGlobal)) & UINT16_MAX;
     // The interpreter writes to the header (S 11).
     bool known = address >= 64 && address + 1 < staticEnd;
-    start.variables[global].value = known ? sets.of(wordAt(address)) : sets.all;
+    Any value = known ? sets.of(wordAt(address)) : sets.all;
+    join(ever[global], value, nullptr, true);
+    if (Version *version = callees[first].entry[global])
+      join(version, value, nullptr, true);
+    atStart[global] = value;
   }
-  auto entry = module->getAttrOfType<FlatSymbolRefAttr>("z.entry");
-  unsigned first = entry ? names.lookup(entry.getAttr()) : 0;
   SmallVector<Any> locals;
   for (unsigned n = 0; n < functions[first].getNumArguments(); ++n)
     locals.push_back(initial(first, n));
-  enter(first, start, locals);
+  enter(first, locals);
+  settle();
   return success();
 }
 
@@ -968,18 +1049,6 @@ Any Analyzer::at(Value value) {
   return any;
 }
 
-/// Whether a test says something of a value.
-static bool concerns(Value test, Value value) {
-  Operation *op = test.getDefiningOp();
-  if (test == value)
-    return true;
-  if (!test.getType().isInteger(1) ||
-      !isa_and_present<arith::CmpIOp, arith::OrIOp, arith::AndIOp>(op))
-    return false;
-  return llvm::any_of(op->getOperands(),
-                      [&](Value operand) { return concerns(operand, value); });
-}
-
 /// The tests of a value on the edges that all paths to a block take.
 ArrayRef<Test> Analyzer::testsOf(Block *block, Value value) {
   auto found = tests.find({block, value});
@@ -994,7 +1063,7 @@ ArrayRef<Test> Analyzer::testsOf(Block *block, Value value) {
     auto fork = before ? dyn_cast<cf::CondBranchOp>(before->getTerminator())
                        : cf::CondBranchOp();
     if (fork && fork.getTrueDest() != fork.getFalseDest() &&
-        concerns(fork.getCondition(), value))
+        partsOf(fork.getCondition()).contains(value))
       made.push_back({fork.getCondition(), fork.getTrueDest() == block});
   }
   return tests[{block, value}] = std::move(made);
@@ -1345,7 +1414,7 @@ Any Analyzer::content(Operation *op, const Span &span, Any from) {
 }
 
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
-                   int width, const Flow &now) {
+                   int width) {
   Any other = width == 2 ? sets.all : sets.range(0, UINT8_MAX, 1);
   Any made = nullptr, from = base->from;
   bool rests = false;
@@ -1366,7 +1435,7 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       int address = uint16_t(base->low + width * index->low);
       int from = address - globals;
       if (width == 2 && from % 2 == 0 && isGlobal(address)) {
-        made = sets.join(made, now.variables[FirstGlobal + from / 2].value);
+        made = sets.join(made, valueOf(op, FirstGlobal + from / 2));
         return;
       }
       base = sets.of(int16_t(address));
@@ -1383,12 +1452,12 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
 }
 
 void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
-                     int width, Any value, Flow &now) {
+                     int width, Any value) {
   auto change = [&](const Span &span, Any value) {
     int end = globals + GlobalBytes - 1;
     for (int at = std::max(span.low, globals); at <= std::min(span.last(), end);
          ++at)
-      now.mayWrite(FirstGlobal + (at - globals) / 2, sets.all, sets);
+      assign(op, FirstGlobal + (at - globals) / 2, sets.all);
     touch(span, value);
   };
   Any from = base->from;
@@ -1407,7 +1476,7 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
   if (one(base) && one(index))
     if (auto global = word(base, index)) {
       write(address(base, index), value);
-      return now.write(*global, value);
+      return assign(op, *global, value, true);
     }
   if (auto inside = inData(op, base, index, width)) {
     if (!inside->proven)
@@ -1437,7 +1506,7 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
       if ((!global && !isWatched(where->low, where->last())) || defer())
         return;
       if (global)
-        return now.mayWrite(*global, value, sets);
+        return assign(op, *global, value);
       if (single || !staysApart(op, base))
         change(*where, value);
       return;
@@ -1710,47 +1779,396 @@ void Analyzer::writeFrom(Operation *op, Any from) {
 
 /// Write to a buffer, whose first byte says how many parts it has room for. If
 /// that is not known, it is assumed that the buffer has the room.
-void Analyzer::fillBuffer(Operation *op, unsigned which, Any base, int part,
-                          Flow &now) {
+void Analyzer::fillBuffer(Operation *op, unsigned which, Any base, int part) {
   Any any = sets.range(0, UINT8_MAX, 1);
-  Any count = load(op, which, base, sets.of(0), 1, now);
+  Any count = load(op, which, base, sets.of(0), 1);
   if (!count)
     return;
   bool open = sets.with(count, nullptr) == any && staysApart(op, base);
   store(op, which, base,
-        open ? sets.all : sets.range(1, 1 + part * count->high, 1), 1, sets.all,
-        now);
+        open ? sets.all : sets.range(1, 1 + part * count->high, 1), 1,
+        sets.all);
+}
+
+//===----------------------------------------------------------------------===//
+// Versions of the variables
+//===----------------------------------------------------------------------===//
+
+/// The variables that an operation touches and those that it writes, as far as
+/// the text says it.
+std::pair<Variables, Variables> Analyzer::effectsOf(Operation *op) {
+  std::pair<Variables, Variables> made;
+  auto one = [&](unsigned variable, bool writes) {
+    made.first.set(variable);
+    made.second[variable] = writes;
+  };
+  APInt number;
+  if (auto global = globalOf(op))
+    one(*global, op->getNumResults() == 0);
+  else if (isa<z::Getvar, z::Setvar>(op)) {
+    if (matchPattern(op->getOperand(0), m_ConstantInt(&number)))
+      one(number.getZExtValue() % VariableCount, isa<z::Setvar>(op));
+    else
+      made = {~Variables(), isa<z::Setvar>(op) ? ~Variables() : Variables()};
+  } else if (auto call = dyn_cast<func::CallOp>(op))
+    made = effects[names.lookup(call.getCalleeAttr().getAttr())];
+  else if (isa<z::Dispatch>(op))
+    made = dispatched;
+  else if (isa<z::Throw>(op) && !catching.empty())
+    made.first.set();
+  else if (auto found = strays.find(op); found != strays.end())
+    made = {found->second, found->second};
+  return made;
+}
+
+/// Find what each routine can touch and write. A dispatch can go to all.
+void Analyzer::findEffects() {
+  Variables locals;
+  for (unsigned n = 0; n < FirstGlobal; ++n)
+    locals.set(n);
+  effects.resize(functions.size());
+  for (unsigned function : catching)
+    effects[function] = {~locals, ~locals};
+  SmallVector<std::pair<unsigned, Operation *>> calls;
+  auto add = [&](auto &to, const auto &from) {
+    auto before = to;
+    to.first |= from.first & ~locals;
+    to.second |= from.second & ~locals;
+    return to != before;
+  };
+  for (auto [number, function] : llvm::enumerate(functions))
+    function.walk([&, number = number](Operation *op) {
+      if (isa<func::CallOp, z::Dispatch>(op))
+        calls.push_back({number, op});
+      else
+        add(effects[number], effectsOf(op));
+    });
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto [number, op] : calls)
+      changed |= add(effects[number], effectsOf(op));
+    for (unsigned number : routines.set_bits())
+      changed |= add(dispatched, effects[number]);
+  }
+  for (unsigned n = 0; n < VariableCount; ++n) {
+    stray[n] = make(n);
+    ever[n] = make(n);
+  }
+  for (auto [number, function] : llvm::enumerate(functions)) {
+    Callee &callee = callees.emplace_back();
+    callee.enters = getProgramPointBefore(&function.getBody().front());
+    callee.leaves = exitOf(function);
+    for (unsigned n = 0; n < VariableCount; ++n) {
+      if (effects[number].first[n] || n < FirstGlobal) {
+        callee.entry[n] = make(n);
+        callee.entry[n]->kept = true;
+        callee.entry[n]->same = &other;
+      }
+      // Nothing is known of a local before the routine sets it.
+      if (n < FirstGlobal)
+        callee.entry[n]->value = sets.all;
+      if (effects[number].second[n])
+        callee.exit[n] = make(n);
+    }
+  }
+}
+
+/// Make the versions of a routine. Besides the blocks where versions come
+/// together, those behind the tests of one have their own.
+void Analyzer::makeVersions(func::FuncOp function) {
+  Region &body = function.getBody();
+  Callee &callee = callees[numbers[function]];
+  DenseMap<Block *, Variables> writes, joins, asked;
+  // A read whose value is tested starts a version that is equal to that.
+  auto isTested = [](Operation *op) {
+    return isa<z::Get>(op) &&
+           llvm::any_of(op->getUsers(), llvm::IsaPred<arith::CmpIOp>);
+  };
+  DenseMap<Block *, SmallVector<Block *, 2>> frontier;
+  auto above = [&](Block *block) {
+    auto *node = dominance.getNode(block)->getIDom();
+    return node ? node->getBlock() : nullptr;
+  };
+  auto tested = [&](Value test) {
+    Variables all;
+    for (Value value : partsOf(test)) {
+      if (auto get = value.getDefiningOp<z::Get>())
+        all.set(get.getVariable());
+      for (Operation *user : value.getUsers())
+        if (isa<z::Set, z::Setvar>(user))
+          if (Variables one = effectsOf(user).second; one.count() == 1)
+            all |= one;
+    }
+    return all;
+  };
+  SmallVector<Block *> work;
+  for (Block &block : body) {
+    if (!dominance.isReachableFromEntry(&block))
+      continue;
+    work.push_back(&block);
+    if (!body.hasOneBlock())
+      for (Operation &op : block) {
+        auto [touched, written] = effectsOf(&op);
+        writes[&block] |= isTested(&op) ? touched : written;
+      }
+    if (auto fork = dyn_cast<cf::CondBranchOp>(block.getTerminator());
+        fork && fork.getTrueDest() != fork.getFalseDest()) {
+      Variables all = asked[&block] = tested(fork.getCondition());
+      for (Block *to : fork->getSuccessors())
+        joins[to] |= all;
+    }
+    if (block.hasNoPredecessors() || block.getSinglePredecessor())
+      continue;
+    for (Block *from : block.getPredecessors())
+      for (Block *at = dominance.isReachableFromEntry(from) ? from : nullptr;
+           at && at != above(&block); at = above(at))
+        if (!llvm::is_contained(frontier[at], &block))
+          frontier[at].push_back(&block);
+  }
+  while (!work.empty()) {
+    Block *block = work.pop_back_val();
+    Variables all = writes.lookup(block) | joins.lookup(block);
+    for (Block *to : frontier.lookup(block)) {
+      Variables &have = joins[to];
+      if ((have | all) == have)
+        continue;
+      have |= all;
+      work.push_back(to);
+    }
+  }
+  DenseMap<Block *, SmallVector<Version *, 0>> made;
+  for (auto &[block, all] : joins)
+    for (unsigned n = 0; n < VariableCount; ++n)
+      if (all[n] && callee.entry[n])
+        made[block].push_back(make(n));
+
+  std::function<void(Block *, Versions)> name = [&](Block *block,
+                                                    Versions now) {
+    for (Version *version : made.lookup(block))
+      now[version->variable] = version;
+    if (options.globals)
+      starts[block] = now;
+    for (Operation &op : *block) {
+      auto [touched, written] = effectsOf(&op);
+      bool leaves = isa<func::ReturnOp>(op);
+      if (leaves)
+        touched = effects[numbers[function]].second;
+      if (isTested(&op))
+        written = touched;
+      if (touched.any()) {
+        auto &all = links[&op];
+        for (unsigned n = 0; n < VariableCount; ++n)
+          if (touched[n] && now[n]) {
+            Version *after = leaves       ? callee.exit[n]
+                             : written[n] ? make(n)
+                                          : nullptr;
+            all.push_back({Edge::Along, 0, now[n], after});
+            if (written[n])
+              now[n] = after;
+          }
+      }
+      if (isa<z::Get, z::Set, z::Setvar>(op) && written.count() == 1) {
+        Version *version = links[&op].front().to;
+        Value value = isa<z::Get>(op) ? op.getResult(0)
+                                      : op.getOperand(op.getNumOperands() - 1);
+        version->same = version;
+        equal[value].push_back(version);
+      }
+    }
+    Operation *end = block->getTerminator();
+    for (auto [n, to] : llvm::enumerate(end->getSuccessors()))
+      for (Version *version : made.lookup(to))
+        links[end].push_back(
+            {Edge::Along, uint8_t(n), now[version->variable], version, nullptr,
+             asked.lookup(block)[version->variable] ? end : nullptr});
+    if (!body.hasOneBlock())
+      for (DominanceInfoNode *child : dominance.getNode(block)->children())
+        name(child->getBlock(), now);
+  };
+  name(&body.front(), callee.entry);
+}
+
+void Analyzer::join(Version *version, Any value, Any written, bool kept,
+                    Version *same) {
+  if (writing)
+    return;
+  value = sets.join(version->value, value);
+  written = sets.join(version->written, written);
+  kept |= version->kept;
+  if (version->same == version)
+    same = version;
+  else if (!same || (version->same && version->same != same))
+    same = &other;
+  if (value == version->value && written == version->written &&
+      kept == version->kept && same == version->same)
+    return;
+  version->same = same;
+  version->value = value;
+  version->written = written;
+  version->kept = kept;
+  if (!std::exchange(version->waits, true))
+    grown.push_back(version);
+}
+
+/// What is left of a version if a test holds or not.
+Any Analyzer::limited(Any any, const Version *version, Value test, bool holds) {
+  for (Value value : partsOf(test))
+    if (auto found = equal.find(value); found != equal.end())
+      if (llvm::any_of(found->second, [&](const Version *other) {
+            return other == version->same;
+          }))
+        any = limit(any, value, test, holds);
+  return any;
+}
+
+void Analyzer::flow(const Edge &edge) {
+  Any value = edge.from->value, written = edge.from->written;
+  bool kept = edge.from->kept;
+  Version *same = nullptr;
+  switch (edge.kind) {
+  case Edge::Along:
+    same = edge.from->same;
+    if (edge.fork) {
+      llvm::SaveAndRestore at(here,
+                              getProgramPointBefore(edge.fork->getBlock()));
+      bool holds = edge.successor == 0;
+      Value test = edge.fork->getOperand(0);
+      value = limited(value, edge.from, test, holds);
+      written = limited(written, edge.from, test, holds);
+      kept &= value != nullptr;
+    }
+    break;
+  case Edge::Into:
+    written = nullptr;
+    kept = true;
+    break;
+  case Edge::Back:
+    for (Any *any : {&value, &written})
+      *any = edge.callee->kept ? sets.join(*any, edge.callee->written)
+                               : edge.callee->written;
+    kept &= edge.callee->kept;
+    if (!edge.callee->written)
+      same = edge.from->same;
+    break;
+  case Edge::Thrown:
+    written = value;
+    kept = false;
+    break;
+  }
+  join(edge.to, value, written, kept, same);
+}
+
+/// Pass on what a version is now and will be. The edge has to stay in place.
+void Analyzer::follow(const Edge &edge) {
+  edge.from->next.push_back(&edge);
+  if (edge.callee)
+    edge.callee->next.push_back(&edge);
+  flow(edge);
+}
+
+/// Pass on what has grown.
+void Analyzer::settle() {
+  while (!grown.empty()) {
+    Version *version = grown.front();
+    grown.pop_front();
+    version->waits = false;
+    for (const Edge *edge : version->next)
+      flow(*edge);
+    if (!version->isRead)
+      continue;
+    for (Value result : results.lookup(version))
+      give(result, version->value);
+    for (ProgramPoint *point : readers.lookup(version))
+      again(point, &solver);
+  }
+}
+
+/// Find the globals that routines do not touch, which are as in their callers.
+void Analyzer::finish() {
+  const llvm::BitVector &named = program()->variables;
+  DenseMap<Callee *, Variables> added;
+  auto complete = [&](Callee &callee) {
+    for (unsigned n = FirstGlobal; n < VariableCount; ++n)
+      if (named.test(n) && !callee.entry[n]) {
+        callee.entry[n] = make(n);
+        added[&callee].set(n);
+      }
+  };
+  llvm::for_each(callees, complete);
+  llvm::for_each(gates, complete);
+  auto pass = [&](const Versions &now, Callee *to) {
+    const Variables &all = added[to];
+    for (unsigned n = FirstGlobal; n < VariableCount; ++n)
+      if (all[n])
+        connect({Edge::Into, 0, now[n], to->entry[n]});
+  };
+  DenseMap<Operation *, SmallVector<Callee *, 2>> to;
+  for (auto [op, callee] : callers)
+    to[op].push_back(callee);
+  for (auto [number, function] : llvm::enumerate(functions))
+    for (Block &block : function.getBody()) {
+      if (!reached.contains(&block))
+        continue;
+      Versions &start = starts[&block];
+      for (unsigned n = FirstGlobal; n < VariableCount; ++n)
+        if (!start[n])
+          start[n] = callees[number].entry[n];
+      Versions now = start;
+      for (Operation &op : block.without_terminator()) {
+        for (Callee *callee : to.lookup(&op))
+          if (!isa<z::Sys>(op))
+            pass(now, callee);
+          else
+            for (Version *entry : callee->entry)
+              if (entry)
+                join(entry, sets.all, nullptr, true);
+        for (const Edge &link : links.lookup(&op))
+          if (link.to)
+            now[link.to->variable] = link.to;
+      }
+    }
+  for (Gate &gate : gates)
+    for (Callee &callee : callees)
+      if (ways.contains({&gate, &callee, 0}))
+        pass(gate.entry, &callee);
+  auto entry = module->getAttrOfType<FlatSymbolRefAttr>("z.entry");
+  Callee &first = callees[entry ? names.lookup(entry.getAttr()) : 0];
+  for (unsigned n = FirstGlobal; n < VariableCount; ++n)
+    if (first.entry[n])
+      join(first.entry[n], atStart[n], nullptr, true);
+  settle();
 }
 
 //===----------------------------------------------------------------------===//
 // Calls
 //===----------------------------------------------------------------------===//
 
-void Analyzer::enter(unsigned function, const Flow &now,
-                     ArrayRef<Any> arguments) {
+void Analyzer::reach(Block *block) {
+  if (!writing && reached.insert(block).second)
+    again(getProgramPointBefore(block), &solver);
+}
+
+void Analyzer::enter(unsigned function, ArrayRef<Any> arguments) {
   Block *block = &functions[function].getBody().front();
-  Flow flow;
-  flow.live = true;
-  for (auto [number, cell] : llvm::enumerate(flow.variables)) {
-    // Nothing reads a local before the routine sets it.
-    cell.value = number < FirstGlobal ? sets.all : now.variables[number].value;
-    cell.copy.setInt(true);
-  }
   for (auto [parameter, any] : llvm::zip(block->getArguments(), arguments))
     give(parameter, any);
-  join(getProgramPointBefore(block), flow);
-  auto *reached =
-      getOrCreate<dataflow::Executable>(getProgramPointBefore(block));
+  reach(block);
+  auto *live = getOrCreate<dataflow::Executable>(getProgramPointBefore(block));
   if (!writing)
-    propagateIfChanged(reached, reached->setToLive());
+    propagateIfChanged(live, live->setToLive());
 }
 
 Analyzer::Gate *Analyzer::makeGate(ProgramPoint *entry, ProgramPoint *exit) {
-  Gate *gate = &gates.emplace_back(Gate{entry, exit, {}});
+  Gate *gate = &gates.emplace_back();
+  gate->enters = entry;
+  gate->leaves = exit;
   for (ProgramPoint *point : {entry, exit}) {
     order[point] = order.size();
     gateAt[point] = gate;
-    get<State>(entry)->readers.insert(point);
+  }
+  for (unsigned n = 0; n < VariableCount; ++n) {
+    gate->entry[n] = dispatched.first[n] ? make(n) : nullptr;
+    gate->exit[n] = dispatched.second[n] ? make(n) : nullptr;
   }
   return gate;
 }
@@ -1771,60 +2189,62 @@ Analyzer::Gate *Analyzer::gateTo(ArrayRef<unsigned> targets) {
 /// Call a routine or those of a gate. `nothing` says that the address can be 0,
 /// which does nothing and gives 0.
 bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
-                    ArrayRef<Value> arguments, unsigned given, bool nothing,
-                    Flow &now) {
-  Flow after;
-  Any result = nullptr;
-  auto comeBack = [&](const Flow &from) {
-    if (!from.live)
-      return;
-    Flow back = now;
-    for (auto [number, mine] : llvm::enumerate(back.variables)) {
-      const Cell &theirs = from.variables[number];
-      if (number < FirstGlobal || !theirs.written)
-        continue;
-      bool kept = theirs.copy.getInt();
-      for (Any *any : {&mine.value, &mine.written})
-        *any = kept ? sets.join(*any, theirs.written) : theirs.written;
-      mine.copy = {Value(), mine.copy.getInt() && kept};
-    }
-    after.join(back, sets);
-    result = sets.join(result, from.passed[0]);
-  };
-  if (nothing) {
-    after.join(now, sets);
-    result = sets.of(0);
-  }
+                    ArrayRef<Value> arguments, unsigned given, bool nothing) {
+  Any result = nothing ? sets.of(0) : nullptr;
+  if (nothing && isFirst(op, nullptr))
+    for (const Edge &link : links[op])
+      if (link.to)
+        follow(link);
   SmallVector<Any> values;
   for (Value value : arguments)
     values.push_back(at(value));
+  auto lead = [&](Callee &to) {
+    if (isFirst(op, &to)) {
+      callers.push_back({op, &to});
+      for (const Edge &link : links[op])
+        if (Version *entry = to.entry[link.from->variable])
+          connect({Edge::Into, 0, link.from, entry});
+      // The interpreter calls it at any time.
+      for (Version *entry : to.entry)
+        if (isa<z::Sys>(op) && entry)
+          join(entry, sets.all, nullptr, true);
+    }
+    Any back = read<Known>(to.leaves)->any;
+    result = sets.join(result, back);
+    if (!back || !isFirst(op, &to, true))
+      return;
+    for (const Edge &link : links[op])
+      if (Version *exit = to.exit[link.from->variable]; exit && link.to)
+        connect({Edge::Back, 0, link.from, link.to, exit});
+      else if (link.to)
+        follow(link);
+  };
   if (target) {
     unsigned most = functions[*target].getNumArguments();
     values.truncate(std::min<size_t>(values.size(), most));
     while (values.size() < most)
       values.push_back(initial(*target, values.size()));
-    enter(*target, now, values);
-    comeBack(read<State>(exitOf(functions[*target]))->flow);
+    enter(*target, values);
+    lead(callees[*target]);
   }
   if (gate) {
-    Flow entry = now;
-    for (Cell &cell : entry.variables)
-      cell.written = nullptr, cell.copy = {};
-    llvm::copy(values, entry.passed.begin());
-    entry.fewest = given;
-    join(gate->entry, entry);
-    comeBack(read<State>(gate->exit)->flow);
+    auto before = std::make_pair(gate->passed, gate->fewest);
+    for (auto [all, value] : llvm::zip(gate->passed, values))
+      all = sets.join(all, value);
+    gate->fewest = std::min(gate->fewest, given);
+    if (!writing && (isFirst(gate, nullptr) ||
+                     before != std::make_pair(gate->passed, gate->fewest)))
+      again(gate->enters, &solver);
+    lead(*gate);
   }
-  if (!after.live)
+  if (!result)
     return false;
-  now = after;
   if (op->getNumResults())
     give(op->getResult(0), result);
   return true;
 }
 
-bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments,
-                        Flow &now) {
+bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments) {
   Any any = at(address);
   SmallVector<unsigned> targets;
   bool open = any->all().empty(), lost = false;
@@ -1853,7 +2273,7 @@ bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments,
     only = targets[0];
   Gate *gate = open ? openGate : targets.size() > 1 ? gateTo(targets) : nullptr;
   return call(op, only, gate, llvm::to_vector(arguments), arguments.size(),
-              any->contains(0), now);
+              any->contains(0));
 }
 
 /// An open dispatch can go to these routines.
@@ -1868,7 +2288,7 @@ void Analyzer::refer(const llvm::BitVector &targets) {
 // Operations
 //===----------------------------------------------------------------------===//
 
-void Analyzer::branch(BranchOpInterface op, Flow &now) {
+void Analyzer::branch(BranchOpInterface op) {
   Block *block = op->getBlock();
   // DeadCodeAnalysis wants to know which operands are constant.
   for (Value operand : op->getOperands()) {
@@ -1892,19 +2312,16 @@ void Analyzer::branch(BranchOpInterface op, Flow &now) {
     if (fork && fork.getTrueDest() != fork.getFalseDest())
       test = fork.getCondition();
     auto after = [&](Any any, Value value) {
-      return test && concerns(test, value) ? limit(any, value, test, n == 0)
-                                           : any;
+      return test && partsOf(test).contains(value)
+                 ? limit(any, value, test, n == 0)
+                 : any;
     };
-    Flow next = now;
     bool possible = true;
-    for (Cell &cell : next.variables) {
-      Value copy = cell.copy.getPointer();
-      if (!copy)
-        continue;
-      cell.value = after(cell.value, copy);
-      cell.written = after(cell.written, copy);
-      possible &= cell.value != nullptr;
-    }
+    auto isOn = [&, n = n](const Edge &link) { return link.successor == n; };
+    for (const Edge &link : llvm::make_filter_range(links[op], isOn))
+      if (Any any = link.fork ? look(link.from) : nullptr;
+          any && !limited(any, link.from, test, n == 0))
+        possible &= look(stray[link.from->variable]) != nullptr;
     SmallVector<Any> given;
     for (Value operand : op.getSuccessorOperands(n).getForwardedOperands())
       given.push_back(after(at(operand), operand));
@@ -1912,12 +2329,18 @@ void Analyzer::branch(BranchOpInterface op, Flow &now) {
       continue;
     for (auto [parameter, any] : llvm::zip_equal(to->getArguments(), given))
       give(parameter, any);
-    join(getProgramPointBefore(to), next);
+    bool isNew = isFirst(op, to, n);
+    for (const Edge &link : llvm::make_filter_range(links[op], isOn))
+      if (isNew)
+        follow(link);
+      else if (link.fork)
+        flow(link);
+    reach(to);
   }
 }
 
 /// What an instruction of the interpreter does to memory and to the flow.
-void Analyzer::system(z::Sys op, Flow &now) {
+void Analyzer::system(z::Sys op) {
   ValueRange values = op.getValues();
   auto operand = [&](size_t n) {
     return n < values.size() ? at(values[n]) : sets.of(0);
@@ -1931,9 +2354,7 @@ void Analyzer::system(z::Sys op, Flow &now) {
     if (address->low || address->high) {
       if (!assume(op, Interrupt))
         set(&Program::lost);
-      Flow then = now;
-      clobber(then);
-      dispatch(op, routine, {}, then);
+      dispatch(op, routine, {});
     }
   }
   if (!op.getWrites())
@@ -1960,23 +2381,35 @@ void Analyzer::system(z::Sys op, Flow &now) {
     if (values.size() > 1 && name == "restore")
       store(op, 0, operand(0),
             operand(1)->low < 0 ? sets.all : sets.range(0, operand(1)->high, 1),
-            1, sets.all, now);
+            1, sets.all);
   } else if (name == "tokenise") {
-    fillBuffer(op, 1, operand(1), 4, now);
+    fillBuffer(op, 1, operand(1), 4);
   } else if (name == "encode_text") {
-    fill(op, 3, operand(3), 6, now);
+    fill(op, 3, operand(3), 6);
   } else if (name == "get_cursor") {
-    fill(op, 0, operand(0), 4, now);
+    fill(op, 0, operand(0), 4);
   } else if (name == "picture_data") {
-    fill(op, 1, operand(1), 4, now);
+    fill(op, 1, operand(1), 4);
   } else if (name == "read_mouse") {
-    fill(op, 0, operand(0), 8, now);
+    fill(op, 0, operand(0), 8);
   } else if (name != "save_undo" && name != "restore_undo") {
-    forget(now);
+    forget(op);
   }
 }
 
-bool Analyzer::step(Operation *op, Flow &now) {
+bool Analyzer::step(Operation *op) {
+  replaced = nullptr;
+  bool goesOn = act(op);
+  // What it does not surely write stays as it is.
+  if (goesOn && !isa<func::CallOp, z::Dispatch>(op) && !links[op].empty() &&
+      isFirst(op, replaced))
+    for (const Edge &link : links[op])
+      if (link.to && link.to != replaced)
+        follow(link);
+  return goesOn;
+}
+
+bool Analyzer::act(Operation *op) {
   // Each use of a value that cannot be is in code that cannot run.
   SmallVector<Any, 4> in;
   for (Value operand : op->getOperands())
@@ -2007,14 +2440,19 @@ bool Analyzer::step(Operation *op, Flow &now) {
         return true;
       })
       .Case([&](z::Get op) {
-        Cell &cell = now.variables[op.getVariable()];
         name(&Program::variables, int(op.getVariable()));
-        give(op.getValue(), cell.value);
-        cell.copy.setPointer(op.getValue());
+        Version *version = links[op].front().from;
+        for (Version *from : {version, stray[op.getVariable()]}) {
+          if (isFirst(op, from)) {
+            results[from].push_back(op.getValue());
+            from->isRead = true;
+          }
+          give(op.getValue(), from->value);
+        }
         return true;
       })
       .Case([&](z::Set op) {
-        now.write(op.getVariable(), in[0], op.getValue());
+        assign(op, op.getVariable(), in[0], true);
         return true;
       })
       .Case([&](z::Getvar op) {
@@ -2022,17 +2460,13 @@ bool Analyzer::step(Operation *op, Flow &now) {
         Any made = in[0]->few.empty() ? sets.all : nullptr;
         for (int number : in[0]->few) {
           unsigned n = uint8_t(number);
-          made = sets.join(made, n ? now.variables[n].value : sets.all);
+          made = sets.join(made, n ? valueOf(op, n) : sets.all);
         }
         give(op.getValue(), made);
         return true;
       })
       .Case([&](z::Setvar op) {
         ArrayRef<int> few = in[0]->few;
-        if (few.size() == 1) {
-          now.write(uint8_t(few[0]), in[1], op.getValue());
-          return true;
-        }
         llvm::BitVector can(VariableCount);
         for (int number : few)
           can.set(uint8_t(number));
@@ -2044,16 +2478,16 @@ bool Analyzer::step(Operation *op, Flow &now) {
             assume(op, Named))
           can.reset(FirstGlobal, VariableCount);
         for (unsigned n : can.set_bits())
-          now.mayWrite(n, in[1], sets);
+          assign(op, n, in[1], few.size() == 1);
         return true;
       })
       .Case<z::Loadb, z::Loadw>([&](auto op) {
         give(op.getValue(),
-             load(op, 0, in[0], in[1], isa<z::Loadw>(op) ? 2 : 1, now));
+             load(op, 0, in[0], in[1], isa<z::Loadw>(op) ? 2 : 1));
         return true;
       })
       .Case<z::Storeb, z::Storew>([&](auto op) {
-        store(op, 1, in[1], in[2], isa<z::Storew>(op) ? 2 : 1, in[0], now);
+        store(op, 1, in[1], in[2], isa<z::Storew>(op) ? 2 : 1, in[0]);
         return true;
       })
       .Case([&](z::Copy op) {
@@ -2062,9 +2496,9 @@ bool Analyzer::step(Operation *op, Flow &now) {
         bool open = sets.with(in[2], nullptr) == sets.anywhere;
         auto write = [&](unsigned which, Any to) {
           if (open)
-            store(op, which, to, sets.all, 1, sets.all, now);
+            store(op, which, to, sets.all, 1, sets.all);
           else
-            fill(op, which, to, size, now);
+            fill(op, which, to, size);
         };
         if (in[1]->contains(0))
           write(0, in[0]);
@@ -2074,9 +2508,9 @@ bool Analyzer::step(Operation *op, Flow &now) {
       })
       .Case([&](z::Line op) {
         // A letter has a byte and a word has four (S 15 read).
-        fillBuffer(op, 0, in[0], 1, now);
+        fillBuffer(op, 0, in[0], 1);
         if (Any words = sets.without(in[1], 0))
-          fillBuffer(op, 1, words, 4, now);
+          fillBuffer(op, 1, words, 4);
         give(op.getKey(), sets.range(0, UINT8_MAX, 1));
         give(op.getLate(), sets.truth);
         return true;
@@ -2088,11 +2522,11 @@ bool Analyzer::step(Operation *op, Flow &now) {
       })
       .Case([&](z::Print op) {
         if (read<Program>(programPoint)->printsToMemory)
-          forget(now);
+          forget(op);
         return true;
       })
       .Case([&](z::Sys op) {
-        system(op, now);
+        system(op);
         other();
         return true;
       })
@@ -2115,7 +2549,7 @@ bool Analyzer::step(Operation *op, Flow &now) {
              !hasObjects(op)))
           loseTables();
         if (!assume(op, Tables))
-          forget(now);
+          forget(op);
         else if (isa<z::Setprop>(op))
           for (int number = 1; number <= objects->numbers(); ++number)
             if (in[1]->contains(number))
@@ -2125,27 +2559,26 @@ bool Analyzer::step(Operation *op, Flow &now) {
       })
       .Case([&](func::CallOp op) {
         return call(op, names.lookup(op.getCalleeAttr().getAttr()), nullptr,
-                    llvm::to_vector(op.getOperands()), 0, false, now);
+                    llvm::to_vector(op.getOperands()), 0, false);
       })
       .Case([&](z::Dispatch op) {
-        return dispatch(op, op.getAddress(), op.getArguments(), now);
+        return dispatch(op, op.getAddress(), op.getArguments());
       })
       .Case([&](func::ReturnOp op) {
-        for (Cell &cell : now.variables)
-          cell.copy.setPointer(Value());
-        now.passed[0] = in[0];
-        join(exitOf(op->getParentOfType<func::FuncOp>()), now);
+        if (isFirst(op, nullptr))
+          for (const Edge &link : links[op])
+            follow(link);
+        give(exitOf(op->getParentOfType<func::FuncOp>()), in[0]);
         return false;
       })
       .Case([&](z::Throw op) {
-        // All that any routine wrote since the one that caught was called.
-        for (Cell &cell : now.variables) {
-          cell.written = cell.value;
-          cell.copy = {};
+        for (unsigned function : catching) {
+          if (isFirst(op, &callees[function]))
+            for (const Edge &link : links[op])
+              if (Version *exit = callees[function].exit[link.from->variable])
+                connect({Edge::Thrown, 0, link.from, exit});
+          give(exitOf(functions[function]), in[0]);
         }
-        now.passed[0] = in[0];
-        for (unsigned function : catching)
-          join(exitOf(functions[function]), now);
         return false;
       })
       .Case([&](z::Jump op) {
@@ -2156,7 +2589,7 @@ bool Analyzer::step(Operation *op, Flow &now) {
       })
       .Case([&](z::Stop) { return false; })
       .Case([&](BranchOpInterface op) {
-        branch(op, now);
+        branch(op);
         return false;
       })
       .Default([&](Operation *op) {
@@ -2164,7 +2597,7 @@ bool Analyzer::step(Operation *op, Flow &now) {
             !isa<z::Pop, z::Push, z::RandomOp, z::Arguments, z::Catch, z::Scan,
                  z::Attr, z::Parent, z::Sibling, z::Child, z::Propnext,
                  z::Proplen>(op))
-          forget(now);
+          forget(op);
         other();
         return true;
       });
@@ -2191,33 +2624,45 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
     return success();
   }
   if (Gate *gate = gateAt.lookup(point)) {
-    const Flow &flow = read<State>(gate->entry)->flow;
-    if (!flow.live)
-      return success();
     const llvm::BitVector &targets =
         gate->open ? read<Program>(programPoint)->named : gate->targets;
     for (unsigned function : targets.set_bits()) {
-      if (point == gate->exit) {
-        join(point, read<State>(exitOf(functions[function]))->flow);
+      Callee &to = callees[function];
+      if (point == gate->leaves) {
+        Any back = read<Known>(to.leaves)->any;
+        if (back && isFirst(gate, &to, true)) {
+          for (Version *exit : gate->exit)
+            if (exit && to.exit[exit->variable])
+              connect({Edge::Along, 0, to.exit[exit->variable], exit});
+            else if (exit)
+              join(exit, nullptr, nullptr, true);
+        }
+        give(point, back);
         continue;
+      }
+      if (isFirst(gate, &to)) {
+        for (Version *entry : gate->entry)
+          if (entry && to.entry[entry->variable])
+            connect({Edge::Into, 0, entry, to.entry[entry->variable]});
       }
       SmallVector<Any> arguments;
       for (unsigned n = 0; n < functions[function].getNumArguments(); ++n) {
-        Any any = flow.passed[n];
-        if (n >= flow.fewest)
+        Any any = gate->passed[n];
+        if (n >= gate->fewest)
           any = sets.join(any, initial(function, n));
         arguments.push_back(any);
       }
-      enter(function, flow, arguments);
+      enter(function, arguments);
     }
+    if (point == gate->enters)
+      again(gate->leaves, &solver);
+    settle();
     return success();
   }
-  Block *block = point->getBlock();
-  Flow now = read<State>(point)->flow;
-  if (now.live)
-    for (Operation &op : *block)
-      if (!step(&op, now))
-        break;
+  for (Operation &op : *point->getBlock())
+    if (!step(&op))
+      break;
+  settle();
   return success();
 }
 
@@ -2236,6 +2681,8 @@ Attribute Analyzer::fact(Any any) {
 }
 
 void Analyzer::annotate() {
+  if (options.globals && !program()->lost)
+    finish();
   writing = true;
   Builder builder(module.getContext());
   if (program()->lost) {
@@ -2246,13 +2693,14 @@ void Analyzer::annotate() {
   for (func::FuncOp function : functions)
     for (Block &block : function.getBody()) {
       here = getProgramPointBefore(&block);
-      Flow now = get<State>(here)->flow;
-      bool live = now.live;
+      bool live = reached.contains(&block);
       if (live && options.globals) {
         SmallVector<Attribute> all;
         const llvm::BitVector &named = program()->variables;
         for (unsigned n = FirstGlobal; n < VariableCount; ++n)
-          all.push_back(fact(named.test(n) ? now.variables[n].value : nullptr));
+          all.push_back(fact(named.test(n) ? sets.join(starts[&block][n]->value,
+                                                       stray[n]->value)
+                                           : nullptr));
         block.front().setAttr("z.globals", builder.getArrayAttr(all));
       }
       for (Operation &op : block) {
@@ -2266,7 +2714,7 @@ void Analyzer::annotate() {
         reasons.clear();
         origins.clear();
         written.clear();
-        live = step(&op, now);
+        live = step(&op);
         auto write = [&](StringRef name, ArrayRef<Any> all) {
           SmallVector<Attribute> facts;
           for (Any any : all)
@@ -2314,12 +2762,20 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
 
   /// Write the facts to a module.
   static LogicalResult analyze(ModuleOp module, const Options &options) {
-    DataFlowSolver solver;
-    solver.load<dataflow::DeadCodeAnalysis>();
-    auto *analyzer = solver.load<Analyzer>(module, options);
-    if (failed(solver.initializeAndRun(module)))
-      return failure();
-    analyzer->annotate();
+    // A write that only the analysis finds has no place in the order of the
+    // first run. That finds all of them, so the second one has the places.
+    Strays strays;
+    for (bool again : {false, true}) {
+      DataFlowSolver solver;
+      solver.load<dataflow::DeadCodeAnalysis>();
+      auto *analyzer = solver.load<Analyzer>(module, options, strays);
+      if (failed(solver.initializeAndRun(module)))
+        return failure();
+      if (!again && !strays.empty() && !analyzer->isLost())
+        continue;
+      analyzer->annotate();
+      break;
+    }
     return success();
   }
 
