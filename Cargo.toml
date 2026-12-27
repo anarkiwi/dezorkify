@@ -39,6 +39,7 @@ thread_local = "1.1.10"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+indicatif = { version = "0.18", features = ["rayon"] }
 proptest = "1"
 rand = "0.9"
 tempfile = "3"

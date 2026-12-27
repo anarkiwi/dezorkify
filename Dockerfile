@@ -36,7 +36,7 @@ ENV PATH=/usr/lib/llvm-22/bin:$PATH
 
 FROM llvm AS dialect
 COPY mlir mlir
-RUN clang-format --style=LLVM --dry-run -Werror mlir/z.cpp && mlir/build.sh /dialect
+RUN clang-format --style=LLVM --dry-run -Werror mlir/*.cpp mlir/*.h && mlir/build.sh /dialect
 
 FROM llvm AS mlir
 COPY --from=sources /usr/local/cargo/registry /usr/local/cargo/registry

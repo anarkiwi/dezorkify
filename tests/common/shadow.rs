@@ -2,7 +2,12 @@
 //! Standard, and only what is outside of p-code is taken from the machine: input, random numbers and
 //! the results of `z.sys`.
 #![allow(dead_code)]
-use dezorkify::{Branch, Insn, Machine, Observer, Stop, Story, disassemble, lift};
+#[path = "facts.rs"]
+mod facts;
+use super::play::seeded;
+use dezorkify::{Branch, Input, Insn, Machine, Observer, Program, Stop, Story, disassemble, lift};
+pub use facts::{Fact, Facts, Known};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// An operation by its text: the values, numbers and words in it, in order.
@@ -17,6 +22,8 @@ struct Operation {
     pc: u32,
     /// The places of the stack that are slots before the instruction.
     depth: usize,
+    /// What the analysis found of it.
+    fact: Fact,
 }
 
 #[derive(Default)]
@@ -63,6 +70,7 @@ impl Function {
             targets: Vec::new(),
             pc: pc.parse().unwrap(),
             depth: depth.parse().unwrap(),
+            fact: Fact::default(),
         };
         let mut of_label = false;
         while let Some(first) = rest.chars().next() {
@@ -102,6 +110,10 @@ pub struct Module {
     names: HashMap<String, usize>,
     addresses: HashMap<u32, usize>,
     pub text: String,
+    /// The globals that facts are about, by their addresses, and the routines that a dispatch can go
+    /// to with `REFERRED`.
+    globals: HashSet<u32>,
+    referred: HashSet<u32>,
 }
 
 impl Module {
@@ -133,6 +145,8 @@ impl Module {
             names: HashMap::new(),
             addresses: HashMap::new(),
             text: String::new(),
+            globals: HashSet::new(),
+            referred: HashSet::new(),
         };
         for line in lines {
             if let Some(line) = line.strip_prefix("func.func @") {
@@ -176,6 +190,52 @@ impl Module {
         }
         module.text = text;
         module
+    }
+
+    /// Take the facts of all operations. Those that the analysis was given have the same order
+    /// without slots, and can have more constants and `ub.poison`, the value of an empty slot.
+    pub fn attach(&mut self, story: &Story, mut facts: Facts) {
+        let layout = story.layout();
+        let bytes = story.bytes();
+        // The words before all routines are data.
+        let first = self.addresses.keys().min().unwrap_or(&u32::MAX);
+        let end = layout.length.min(1 << 16).min(*first) as usize;
+        let mut named: HashSet<u16> = (0..end - 1).map(|at| word(bytes, at)).collect();
+        let mut variables = HashSet::new();
+        for (name, &number) in &self.names {
+            let mut all = facts.routines.remove(name).unwrap();
+            let constant = |fact: &Fact| fact.name == "arith.constant" || fact.name == "ub.poison";
+            for fact in all.iter().filter(|fact| !fact.never) {
+                match (fact.name.as_str(), &fact.number, fact.operands.first()) {
+                    ("arith.constant", &Some(number), _) => _ = named.insert(number as u16),
+                    ("z.get", &Some(number), _) => _ = variables.insert(number as u16),
+                    ("z.getvar", _, Some(Known::Numbers(numbers))) => {
+                        variables.extend(numbers.iter().map(|&n| n as u16 % 256));
+                    }
+                    _ => {}
+                }
+            }
+            // What holds at a constant holds at the operation after it.
+            for at in 1..all.len() {
+                if constant(&all[at - 1]) && !all[at - 1].globals.is_empty() {
+                    all[at].globals = std::mem::take(&mut all[at - 1].globals);
+                }
+            }
+            let mut all = all.into_iter().filter(|fact| !constant(fact));
+            for operation in &mut self.functions[number].operations {
+                if operation.name != "arith.constant" && !operation.name.starts_with("memref.") {
+                    operation.fact = all.next().unwrap();
+                    let same = operation.name.trim_start_matches("func.");
+                    assert_eq!(operation.fact.name, same, "{name}");
+                }
+            }
+            assert!(all.next().is_none(), "{name} has more operations");
+        }
+        let variables = variables.into_iter().filter(|&n| n >= 16);
+        self.globals = variables
+            .map(|n| layout.globals + 2 * (u32::from(n) - 16))
+            .collect();
+        self.referred = named.into_iter().map(|n| layout.routine(n)).collect();
     }
 
     /// How many routines there are, and how many keep variables, by the cause.
@@ -230,6 +290,10 @@ pub struct State {
     left: VecDeque<(u16, usize)>,
     /// What was printed. None if it is not known or not asked for.
     pub printed: Option<String>,
+    /// The instructions that last sent what is printed to a table, and that last named a routine for
+    /// the interpreter to call.
+    stream: u32,
+    caller: u32,
 }
 
 pub struct Shadow<'a> {
@@ -242,6 +306,8 @@ pub struct Shadow<'a> {
     seen: usize,
     /// Why the rest cannot be compared.
     pub lost: Option<Lost>,
+    /// How often a value was in a fact that does not have all numbers.
+    pub held: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,6 +318,8 @@ pub enum Lost {
     Dynamic,
     /// A call of a routine that the module does not have.
     Routine(u32),
+    /// What the facts assume of an instruction does not hold.
+    Broken(u32),
 }
 
 impl Observer for Shadow<'_> {
@@ -388,6 +456,76 @@ impl Objects {
     }
 }
 
+/// Look whether values are in their facts. Returns how many facts say something.
+fn hold(op: &Operation, what: &str, facts: &[Known], values: &[u16]) -> u64 {
+    for (known, &value) in facts.iter().zip(values) {
+        let (pc, name) = (op.pc, &op.name);
+        assert!(
+            known.has(value),
+            "{pc}: {what} of {name} is {value} and not in {known:?}"
+        );
+    }
+    let all = facts.iter().zip(values);
+    all.filter(|(known, _)| **known != Known::Any).count() as u64
+}
+
+/// Run a story and its p-code with random budgets, inputs and returns to old states, and with
+/// changes of memory if they are asked for. Returns how many instructions agreed and how many facts
+/// held.
+pub fn agree_with(
+    module: &Module,
+    story: &Story,
+    seed: u64,
+    steps: u64,
+    lines: &[&str],
+    changes: bool,
+) -> Result<(u64, u64), Lost> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let program = Program::interpreted(Story::new(story.bytes().to_vec()).unwrap());
+    let mut machine = Machine::new(program, seeded(seed as u32));
+    let mut shadow = Shadow::new(module, story, &machine);
+    shadow.state.printed = None;
+    let mut old: Vec<(_, State)> = vec![(machine.snapshot(), shadow.state.clone())];
+    let mut returns = 0;
+    while machine.steps() < steps && returns < 1000 {
+        let stop = shadow.run(&mut machine, rng.random_range(1..400));
+        let input = match (shadow.lost, stop) {
+            (Some(lost @ (Lost::Routine(_) | Lost::Broken(_))), _) => return Err(lost),
+            (None, Stop::Line { timer: Some(_), .. } | Stop::Key { timer: Some(_) })
+                if rng.random_range(0..2) == 0 =>
+            {
+                Input::Timeout
+            }
+            (None, Stop::Line { room, .. }) => {
+                let line = lines[rng.random_range(0..lines.len())];
+                Input::Line(line.chars().take(room.into()).collect())
+            }
+            (None, Stop::Key { .. }) => Input::Key(rng.random_range(b' '..127)),
+            (None, Stop::Budget) if shadow.depth() < 200 && rng.random_range(0..32) > 0 => {
+                if rng.random_range(0..8) == 0 && old.len() < 32 {
+                    old.push((machine.snapshot(), shadow.state.clone()));
+                }
+                continue;
+            }
+            _ => {
+                let (snapshot, state) = &old[rng.random_range(0..old.len())];
+                machine.restore(snapshot).unwrap();
+                (shadow.state, shadow.lost) = (state.clone(), None);
+                if changes {
+                    let end = snapshot.memory().len();
+                    let (at, value) = (rng.random_range(0x40..end), rng.random_range(0..32));
+                    machine.poke(at as u32, &[value]).unwrap();
+                    shadow.state.memory[at] = value;
+                }
+                returns += 1;
+                continue;
+            }
+        };
+        machine.give(&input).unwrap();
+    }
+    Ok((shadow.agreed, shadow.held))
+}
+
 impl<'a> Shadow<'a> {
     pub fn new(module: &'a Module, story: &'a Story, machine: &Machine) -> Self {
         let mut shadow = Shadow {
@@ -402,10 +540,13 @@ impl<'a> Shadow<'a> {
                 taken: false,
                 left: VecDeque::new(),
                 printed: Some(String::new()),
+                stream: 0,
+                caller: 0,
             },
             agreed: 0,
             seen: 0,
             lost: None,
+            held: 0,
         };
         shadow.begin(machine);
         shadow
@@ -637,6 +778,7 @@ impl<'a> Shadow<'a> {
         if !frame.interrupt {
             let call = &self.module.functions[caller.function].operations[caller.at - 1];
             caller.values[call.results[0]] = Some(value);
+            self.held += hold(call, "the result", &call.fact.results, &[value]);
         }
     }
 
@@ -720,7 +862,64 @@ impl<'a> Shadow<'a> {
         self.text(text);
     }
 
+    /// Do an operation, and look whether its facts and what they assume hold.
     fn execute(&mut self, machine: &Machine, op: &Operation) {
+        let (first, interrupt) = (self.seen, self.state.frames.iter().any(|f| f.interrupt));
+        assert!(!op.fact.never, "{:x}: {} is never reached", op.pc, op.name);
+        for (variable, known) in (0..).zip(&op.fact.globals) {
+            let at = self.story.layout().globals + 2 * variable;
+            let value = word(&self.state.memory, at as usize);
+            let known = std::slice::from_ref(known);
+            self.held += hold(op, &format!("global {}", variable + 16), known, &[value]);
+        }
+        if !op.fact.operands.is_empty() {
+            let frame = self.state.frames.last().unwrap();
+            let values: Vec<u16> = op.operands.iter().map_while(|&n| frame.values[n]).collect();
+            self.held += hold(op, "an operand", &op.fact.operands, &values);
+        }
+        self.perform(machine, op);
+
+        let assumes = |what: &str| op.fact.assumes.iter().any(|a| a == what);
+        let sys = |name: &str| op.name == "z.sys" && op.words[0] == name;
+        if sys("output_stream") && !op.fact.assumes.is_empty() {
+            self.state.stream = op.pc;
+        }
+        if assumes("INTERRUPT") {
+            self.state.caller = op.pc;
+        }
+        let end = self.seen.min(self.state.events.len());
+        for event in self.state.events.get(first..end).unwrap_or_default() {
+            let broken = match *event {
+                Event::Write(at, size, _) => {
+                    let mut bytes = at..at + u32::from(size);
+                    let global = bytes.any(|at| {
+                        let globals = &self.module.globals;
+                        globals.contains(&at) || at > 0 && globals.contains(&(at - 1))
+                    });
+                    match op.name.as_str() {
+                        _ if !global => None,
+                        _ if interrupt && self.state.caller != 0 => Some(self.state.caller),
+                        "z.print" if self.state.stream != 0 => Some(self.state.stream),
+                        _ => ["TABLES", "BOUNDS", "NAMED"]
+                            .map(assumes)
+                            .contains(&true)
+                            .then_some(op.pc),
+                    }
+                }
+                Event::Call(routine, _) => {
+                    let open = op.name == "z.dispatch" && assumes("REFERRED");
+                    (open && !self.module.referred.contains(&routine)).then_some(op.pc)
+                }
+                _ => None,
+            };
+            if let Some(pc) = broken {
+                self.lost = Some(Lost::Broken(pc));
+                return;
+            }
+        }
+    }
+
+    fn perform(&mut self, machine: &Machine, op: &Operation) {
         let objects = self.objects();
         let frame = self.state.frames.last_mut().unwrap();
         let slot = |n: usize| frame.values[op.operands[n]];
@@ -1043,6 +1242,7 @@ impl<'a> Shadow<'a> {
         let frame = self.state.frames.last_mut().unwrap();
         if let Some(value) = result {
             frame.values[op.results[0]] = Some(value);
+            self.held += hold(op, "the result", &op.fact.results, &[value]);
         }
         if let Some((label, arguments)) = jump {
             let (at, parameters) = &self.module.functions[frame.function].blocks[label];

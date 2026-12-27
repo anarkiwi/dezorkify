@@ -105,3 +105,43 @@ func.func @f() {
   z.stop quit
   return
 }
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs 2 facts in 'z.in'}}
+  %0 = z.div %a, %a {z.in = [unit]}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs 1 facts in 'z.out'}}
+  %0 = z.div %a, %a {z.out = [1]}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs no value in 'z.never'}}
+  %0 = z.div %a, %a {z.never = 1}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs names in 'z.assumes'}}
+  %0 = z.div %a, %a {z.assumes = [1]}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
+  // expected-error @below {{needs 240 facts in 'z.globals'}}
+  %0 = z.div %a, %a {z.globals = [unit]}
+  return
+}

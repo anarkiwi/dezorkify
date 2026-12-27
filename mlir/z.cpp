@@ -1,51 +1,29 @@
 //===- z.cpp - The dialect of the Z-machine as a plugin of mlir-opt -------===//
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "z.h"
 #include "mlir/IR/Builders.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
-#include "mlir/IR/SymbolTable.h"
-#include "mlir/Interfaces/InferIntRangeInterface.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Tools/Plugins/DialectPlugin.h"
+#include "mlir/Tools/Plugins/PassPlugin.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Config/llvm-config.h"
 
 using namespace mlir;
 
-namespace z {
-template <typename Derived>
-using Resource = SideEffects::Resource::Base<Derived>;
-#define RESOURCE(NAME)                                                         \
-  struct NAME : Resource<NAME> {                                               \
-    StringRef getName() final { return #NAME; }                                \
-  };
-RESOURCE(Memory)
-RESOURCE(Globals)
-RESOURCE(Attributes)
-RESOURCE(Links)
-RESOURCE(Properties)
-RESOURCE(Frame)
-RESOURCE(Random)
-RESOURCE(Input)
-RESOURCE(Output)
-#undef RESOURCE
-} // namespace z
-
-#include "ZDialect.h.inc"
-#include "ZEnums.h.inc"
-
-#define GET_OP_CLASSES
-#include "Z.h.inc"
-
 #include "ZDialect.cpp.inc"
 #include "ZEnums.cpp.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "ZAttrs.cpp.inc"
 
 #define GET_OP_CLASSES
 #include "Z.cpp.inc"
 
 void z::ZDialect::initialize() {
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "ZAttrs.cpp.inc"
+      >();
   addOperations<
 #define GET_OP_LIST
 #include "Z.cpp.inc"
@@ -68,6 +46,33 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
     return op->emitOpError()
            << "needs '" << name << "' from " << low << " to " << high;
   };
+  // What the analysis finds.
+  auto isFact = [](Attribute fact) {
+    return isa<z::NumbersAttr, z::RangeAttr, UnitAttr>(fact);
+  };
+  auto list = dyn_cast<ArrayAttr>(attr.getValue());
+  if (name == "z.in" || name == "z.out") {
+    size_t count = name == "z.in" ? op->getNumOperands() : op->getNumResults();
+    if (list && list.size() == count && llvm::all_of(list, isFact))
+      return success();
+    return op->emitOpError()
+           << "needs " << count << " facts in '" << name << "'";
+  }
+  if (name == "z.never") {
+    if (isa<UnitAttr>(attr.getValue()))
+      return success();
+    return op->emitOpError() << "needs no value in '" << name << "'";
+  }
+  if (name == "z.assumes") {
+    if (list && llvm::all_of(list, llvm::IsaPred<StringAttr>))
+      return success();
+    return op->emitOpError() << "needs names in '" << name << "'";
+  }
+  if (name == "z.globals") {
+    if (list && list.size() == 240 && llvm::all_of(list, isFact))
+      return success();
+    return op->emitOpError() << "needs 240 facts in '" << name << "'";
+  }
   if (isa<ModuleOp>(op)) {
     if (name == Version)
       return within(3, 8);
@@ -171,12 +176,18 @@ void z::Loadb::inferResultRanges(ArrayRef<ConstantIntRanges>,
   set(getValue(), upTo(255));
 }
 
-/// Object numbers are bytes in version 3 (S 12.3.1).
-static void setObject(Operation *op, SetIntRangeFn set) {
+/// The most that a number about objects can be in version 3, or in any.
+static void upTo(Operation *op, SetIntRangeFn set, unsigned old,
+                 unsigned most) {
   auto module = op->getParentOfType<ModuleOp>();
   auto version =
       module ? module->getAttrOfType<IntegerAttr>(Version) : IntegerAttr();
-  set(op->getResult(0), upTo(version && version.getInt() == 3 ? 255 : 65535));
+  set(op->getResult(0), upTo(version && version.getInt() == 3 ? old : most));
+}
+
+/// Object numbers are bytes in version 3 (S 12.3.1).
+static void setObject(Operation *op, SetIntRangeFn set) {
+  upTo(op, set, 255, 65535);
 }
 
 void z::Parent::inferResultRanges(ArrayRef<ConstantIntRanges>,
@@ -194,14 +205,16 @@ void z::Child::inferResultRanges(ArrayRef<ConstantIntRanges>,
   setObject(*this, set);
 }
 
+/// A size byte of version 3 has 5 bits for the number and 3 for the size, and a
+/// later one has 6 for each (S 12.4).
 void z::Propnext::inferResultRanges(ArrayRef<ConstantIntRanges>,
                                     SetIntRangeFn set) {
-  set(getValue(), upTo(63));
+  upTo(*this, set, 31, 63);
 }
 
 void z::Proplen::inferResultRanges(ArrayRef<ConstantIntRanges>,
                                    SetIntRangeFn set) {
-  set(getSize(), upTo(64));
+  upTo(*this, set, 8, 64);
 }
 
 void z::Arguments::inferResultRanges(ArrayRef<ConstantIntRanges>,
@@ -225,6 +238,19 @@ void z::RandomOp::inferResultRanges(ArrayRef<ConstantIntRanges> in,
   APInt zero(16, 0), low(16, in[0].smin().isStrictlyPositive());
   set(getValue(), ConstantIntRanges::fromSigned(
                       low, llvm::APIntOps::smax(in[0].smax(), zero)));
+}
+
+/// Towards 0 as the divisor grows, and in order of the dividend, so that the
+/// ends are at corners. A divisor that is 0 breaks a rule.
+void z::Div::inferResultRanges(ArrayRef<ConstantIntRanges> in,
+                               SetIntRangeFn set) {
+  if (!in[1].smin().isStrictlyPositive())
+    return set(getValue(), ConstantIntRanges::maxRange(16));
+  APInt low = in[0].smin().sdiv(in[0].smin().isNegative() ? in[1].smin()
+                                                          : in[1].smax());
+  APInt high = in[0].smax().sdiv(in[0].smax().isNegative() ? in[1].smax()
+                                                           : in[1].smin());
+  set(getValue(), ConstantIntRanges::fromSigned(low, high));
 }
 
 /// The remainder is nearer to 0 than the divisor, no further than the dividend,
@@ -267,8 +293,62 @@ void z::Ash::inferResultRanges(ArrayRef<ConstantIntRanges> in,
     set(getValue(), ConstantIntRanges::maxRange(16));
 }
 
+//===----------------------------------------------------------------------===//
+// Constants
+//===----------------------------------------------------------------------===//
+
+Operation *z::ZDialect::materializeConstant(OpBuilder &builder, Attribute value,
+                                            Type type, Location loc) {
+  return arith::ConstantOp::materialize(builder, value, type, loc);
+}
+
+/// The value of an operation on two constants, if it has one.
+static Attribute foldNumbers(Attribute lhs, Attribute rhs,
+                             function_ref<std::optional<int>(int, int)> with) {
+  auto a = dyn_cast_if_present<IntegerAttr>(lhs);
+  auto b = dyn_cast_if_present<IntegerAttr>(rhs);
+  if (!a || !b)
+    return {};
+  auto value = with(a.getInt(), b.getInt());
+  return value ? IntegerAttr::get(a.getType(), int16_t(*value)) : Attribute();
+}
+
+OpFoldResult z::Div::fold(FoldAdaptor in) {
+  return foldNumbers(in.getLhs(), in.getRhs(), [](int a, int b) {
+    return b ? std::optional(a / b) : std::nullopt;
+  });
+}
+
+OpFoldResult z::Rem::fold(FoldAdaptor in) {
+  return foldNumbers(in.getLhs(), in.getRhs(), [](int a, int b) {
+    return b ? std::optional(a % b) : std::nullopt;
+  });
+}
+
+/// Shift by at most 16 places, after which no more changes.
+static int shift(int value, int places) {
+  return places < 0 ? value >> std::min(-places, 16)
+                    : int(int64_t(value) << std::min(places, 16));
+}
+
+OpFoldResult z::Lsh::fold(FoldAdaptor in) {
+  return foldNumbers(in.getLhs(), in.getRhs(), [](int a, int b) {
+    return std::optional(shift(uint16_t(a), b));
+  });
+}
+
+OpFoldResult z::Ash::fold(FoldAdaptor in) {
+  return foldNumbers(in.getLhs(), in.getRhs(),
+                     [](int a, int b) { return std::optional(shift(a, b)); });
+}
+
 extern "C" LLVM_ATTRIBUTE_WEAK DialectPluginLibraryInfo
 mlirGetDialectPluginInfo() {
   return {MLIR_PLUGIN_API_VERSION, "z", LLVM_VERSION_STRING,
           [](DialectRegistry *registry) { registry->insert<z::ZDialect>(); }};
+}
+
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo mlirGetPassPluginInfo() {
+  return {MLIR_PLUGIN_API_VERSION, "z", LLVM_VERSION_STRING,
+          z::registerAnalysis};
 }

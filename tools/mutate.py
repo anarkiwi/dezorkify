@@ -1,10 +1,12 @@
-"""Break the lift to p-code in one place at a time, and list the tests that notice.
+"""Break the lift to p-code or its analysis in one place at a time, and list the tests that notice.
 
-Run it from the root of a clean checkout, with the names of changes or with none for all. Each file
+Run it from the root of a clean checkout, with the names of changes or files, or with none for all.
+Changes of the plugin need what `tests/mlir.rs` needs, and LLVM to build it to `Z_PLUGIN`. Each file
 is as before when it ends. A change that no test notices, or that no longer fits the code, gives
 exit status 1.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -12,7 +14,11 @@ from pathlib import Path
 
 LIFT = Path("src/pcode.rs")
 SHOW = Path("src/pcode/show.rs")
+ANALYSIS = Path("mlir/analyze.cpp")
+SETS = Path("mlir/any.cpp")
+DIALECT = Path("mlir/z.cpp")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
+PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
 
 # What is wrong then, the file, the code, and what replaces it.
 CHANGES = [
@@ -53,12 +59,97 @@ CHANGES = [
     ("the first depth stays", SHOW, "depth < depths[to]", "depths[to] == usize::MAX"),
     ("a peek needs nothing", SHOW, "after.max(1)", "after"),
     ("one value is dropped", SHOW, "before - usize::from(*count)", "before - 1"),
+    (
+        "a write is always one",
+        ANALYSIS,
+        "bool kept = theirs.copy.getInt();",
+        "bool kept = false;",
+    ),
+    (
+        "a write is never sure",
+        ANALYSIS,
+        "bool kept = theirs.copy.getInt();",
+        "bool kept = true;",
+    ),
+    (
+        "no return is waited for",
+        ANALYSIS,
+        "comeBack(read<State>(exitOf(functions[target]))->flow);",
+        "comeBack(get<State>(exitOf(functions[target]))->flow);",
+    ),
+    (
+        "a callee knows no global",
+        ANALYSIS,
+        "? sets.all : now.variables[number].value",
+        "? sets.all : sets.all",
+    ),
+    (
+        "an open dispatch calls nothing",
+        ANALYSIS,
+        "  if (open) {\n    Flow entry",
+        "  if (false) {\n    Flow entry",
+    ),
+    ("no dispatch goes to 0", ANALYSIS, "any->contains(0), now);", "false, now);"),
+    ("absent arguments are given", ANALYSIS, "if (n >= flow.fewest)", "if (false)"),
+    ("a throw changes nothing", ANALYSIS, "cell.written = cell.value;", "(void)cell;"),
+    (
+        "a test holds on the other edge",
+        ANALYSIS,
+        "fork.getTrueDest() == block",
+        "fork.getTrueDest() != block",
+    ),
+    ("a test has one direction", ANALYSIS, "compared(any, swapped(how),", "compared(any, how,"),
+    ("more is one too much", ANALYSIS, "other->low + 1, z::Most", "other->low + 2, z::Most"),
+    (
+        "a write leaves the old value",
+        ANALYSIS,
+        "cell.written = sets.join(cell.written, value);\n    cell.copy.setPointer(Value());",
+        "cell.written = sets.join(cell.written, value);",
+    ),
+    (
+        "a call leaves the old value",
+        ANALYSIS,
+        "mine.copy = {Value(), mine",
+        "mine.copy = {mine.copy.getPointer(), mine",
+    ),
+    (
+        "one of two stores is sure",
+        ANALYSIS,
+        "return now.mayWrite(*global, value, sets);",
+        "return now.write(*global, value);",
+    ),
+    ("no store goes too far", ANALYSIS, "if (!staysApart(op, base))", "if (false)"),
+    ("an assumption has no name", ANALYSIS, "reasons.push_back(name);", "(void)name;"),
+    ("what is printed goes nowhere", ANALYSIS, "    if (toMemory)", "    if (false)"),
+    ("dynamic memory stays", ANALYSIS, "where->low >= dynamicEnd", "where->low >= 0"),
+    (
+        "nothing is widened",
+        ANALYSIS,
+        "before[n] = sets.widen(before[n], in[n], limits, down, up);",
+        "before[n] = sets.join(before[n], in[n]);",
+    ),
+    ("no test limits a cycle", ANALYSIS, "llvm::for_each(tests->numbers, bound);", ""),
+    ("no value limits a cycle", ANALYSIS, "bound(any->low), bound(any->high);", "(void)any;"),
+    ("a step down is one up", ANALYSIS, "down = in[1 - n]->low < 0;", "down = true;"),
+    ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
+    (
+        "a quotient has the wrong corner",
+        DIALECT,
+        "isNegative() ? in[1].smin()",
+        "isNegative() ? in[1].smax()",
+    ),
 ]
 
 
-def noticed() -> str:
+def noticed(path: Path) -> str:
     """The tests that fail, or that there is nothing to run."""
-    done = subprocess.run(TESTS, capture_output=True, text=True, check=False)
+    plugin = path.parts[0] == "mlir"
+    if plugin:
+        build = ["mlir/build.sh", str(Path(os.environ["Z_PLUGIN"]).parent)]
+        if subprocess.run(build, capture_output=True, check=False).returncode:
+            return "the compiler"
+    tests = PLUGIN_TESTS if plugin else TESTS
+    done = subprocess.run(tests, capture_output=True, text=True, check=False)
     failed = re.findall(r"^test (\w+) \.\.\. FAILED", done.stdout, re.M)
     return ", ".join(failed) or ("nothing" if done.returncode == 0 else "the compiler")
 
@@ -66,14 +157,14 @@ def noticed() -> str:
 def main() -> int:
     """Try the changes that are asked for."""
     missed = 0
-    wanted = [change for change in CHANGES if change[0] in sys.argv[1:] or not sys.argv[1:]]
+    wanted = [c for c in CHANGES if not sys.argv[1:] or {c[0], str(c[1])} & set(sys.argv[1:])]
     for number, (name, path, old, new) in enumerate(wanted, 1):
         text = path.read_text(encoding="utf-8")
         found = "not there"
         if text.count(old) == 1:
             try:
                 path.write_text(text.replace(old, new), encoding="utf-8")
-                found = noticed()
+                found = noticed(path)
             finally:
                 path.write_text(text, encoding="utf-8")
         missed += found in ("not there", "nothing", "the compiler")

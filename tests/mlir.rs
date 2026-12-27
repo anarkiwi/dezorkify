@@ -6,14 +6,19 @@
 mod make;
 #[path = "common/play.rs"]
 mod play;
+#[path = "common/shadow.rs"]
+mod shadow;
 use dezorkify::{Story, disassemble, lift};
-use indicatif::ProgressIterator;
+use indicatif::{ParallelProgressIterator, ProgressIterator};
+use rayon::prelude::*;
+use shadow::{Facts, Lost, Module, agree_with};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    time::Instant,
 };
 
 const PROMOTE: &str = "--pass-pipeline=builtin.module(func.func(mem2reg))";
@@ -22,6 +27,7 @@ fn mlir_opt() -> Command {
     let plugin = std::env::var("Z_PLUGIN").expect("Z_PLUGIN is the path of the plugin");
     let mut command = Command::new("mlir-opt");
     command.arg(format!("--load-dialect-plugin={plugin}"));
+    command.arg(format!("--load-pass-plugin={plugin}"));
     command
 }
 
@@ -43,11 +49,11 @@ fn output(command: &mut Command) -> Vec<u8> {
     stdout
 }
 
-/// Give the output of `mlir-opt` to `FileCheck` with the comments of the file.
-fn check(file: &str, options: &[&str]) {
+/// Give the output of `mlir-opt` to `FileCheck` with the comments of the file that have a prefix.
+fn check(file: &str, prefix: &str, options: &[&str]) {
     let found = output(mlir_opt().arg(file).args(options));
     let mut check = Command::new("FileCheck")
-        .arg(file)
+        .args([file, "--check-prefix", prefix])
         .stdin(Stdio::piped())
         .spawn()
         .expect("FileCheck is required");
@@ -63,8 +69,20 @@ fn dialect_refuses_what_has_no_meaning() {
 
 #[test]
 fn dialect_has_effects_and_ranges() {
-    check("mlir/tests/effects.mlir", &["--cse"]);
-    check("mlir/tests/ranges.mlir", &["--int-range-optimizations"]);
+    check("mlir/tests/effects.mlir", "CHECK", &["--cse"]);
+    let options = ["--int-range-optimizations"];
+    check("mlir/tests/ranges.mlir", "CHECK", &options);
+    check("mlir/tests/folds.mlir", "CHECK", &["--canonicalize"]);
+}
+
+/// Exact facts of small examples, with all assumptions and with only one.
+#[test]
+fn analysis_finds_what_can_be() {
+    for (prefix, options) in [("CHECK", ""), ("PROVEN", "{assume=FOUND}")] {
+        let passes = format!("--pass-pipeline=builtin.module(z-analyze{options})");
+        let options = ["--split-input-file", &passes];
+        check("mlir/tests/analysis.mlir", prefix, &options);
+    }
 }
 
 /// Each operation with the resources that it reads and those that it writes, by their first letters.
@@ -215,4 +233,157 @@ fn published_stories_pass() {
         let bytes = std::fs::read(play::cached(id)).unwrap();
         verify(id, &Story::new(bytes).unwrap(), true);
     }
+}
+
+/// A counter goes to a constant that is far away, before many blocks that depend on it.
+#[test]
+fn the_time_does_not_depend_on_how_far_a_story_counts() {
+    let blocks = 1000;
+    let mut text = String::from(
+        "module attributes {z.entry = @f, z.version = 3 : i32} {
+        func.func @f() -> i16 {
+        %one = arith.constant 1 : i16
+        %last = arith.constant 30000 : i16
+        cf.br ^b0
+        ^b0:
+        %a = z.get 20
+        %b = arith.addi %a, %one : i16
+        z.set 20, %b
+        %c = arith.cmpi eq, %b, %last : i16
+        cf.br ^b1
+        ",
+    );
+    for n in 1..=blocks {
+        text += &format!("^b{n}:\n%n{n} = z.get 20\ncf.br ^b{}\n", n + 1);
+    }
+    text += &format!(
+        "^b{}:\ncf.cond_br %c, ^end, ^b0\n^end:\nreturn %b : i16\n}}\n}}\n",
+        blocks + 1
+    );
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("far.mlir");
+    std::fs::write(&path, text).unwrap();
+    let start = Instant::now();
+    let passes = "--pass-pipeline=builtin.module(z-analyze)";
+    output(mlir_opt().arg(passes).arg(&path));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// Analyze p-code with nothing assumed of some instructions.
+fn analyze(text: &str, open: &BTreeSet<u32>) -> Facts {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("lifted.mlir");
+    std::fs::write(&path, text).unwrap();
+    let open: Vec<String> = open.iter().map(u32::to_string).collect();
+    let open = match open.is_empty() {
+        true => String::new(),
+        false => format!(" open={}", open.join(",")),
+    };
+    let passes = format!("builtin.module(func.func(mem2reg),z-analyze{{globals=true{open}}})");
+    let mut command = mlir_opt();
+    command.arg(format!("--pass-pipeline={passes}"));
+    command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]);
+    Facts::read(&String::from_utf8(output(command.arg(&path))).unwrap())
+}
+
+/// Play a story with its facts. All values that the machine has have to be in them. An instruction
+/// that breaks what is assumed of it is analyzed again without that. Returns how many facts held and
+/// those instructions.
+fn hold(
+    name: &str,
+    story: &Story,
+    sweep: bool,
+    steps: u64,
+    lines: &[&str],
+) -> (u64, BTreeSet<u32>) {
+    let (mut roots, mut open) = (Vec::new(), BTreeSet::new());
+    loop {
+        let mut module = Module::new(story, &roots, sweep);
+        let facts = analyze(&module.text, &open);
+        module.attach(story, facts);
+        match agree_with(&module, story, 1, steps, lines, false) {
+            Ok((_, held)) => return (held, open),
+            Err(Lost::Routine(address)) => roots.push(address),
+            Err(Lost::Broken(pc)) => {
+                assert!(open.insert(pc), "{name}: nothing is assumed of {pc}");
+            }
+            Err(lost) => panic!("{name}: {lost:?}"),
+        }
+    }
+}
+
+const LINES: [&str; 8] = ["ball foo ball", "c", "r", "n", "m", "f", "z", "look"];
+
+#[test]
+fn facts_hold_in_fixtures_and_random_stories() {
+    let fixtures = (3..=8)
+        .map(|v| ("play", v))
+        .chain([5, 6, 8].map(|v| ("keys", v)));
+    let fixtures = fixtures.map(|(name, v)| (format!("{name} {v}"), play::compile(name, v)));
+    let random = (0..90u64).map(|seed| {
+        let version = 3 + (seed % 6) as u8;
+        (
+            format!("{seed} {version}"),
+            make::random_story(version, seed),
+        )
+    });
+    let all: Vec<_> = fixtures.chain(random).collect();
+    let all = all.into_par_iter().progress().map(|(name, bytes)| {
+        let story = Story::new(bytes).unwrap();
+        let (held, open) = hold(&name, &story, true, 100_000, &LINES);
+        println!("{name}: {held} facts held, nothing assumed of {open:?}");
+        held
+    });
+    let held: u64 = all.sum();
+    assert!(held > 5_000_000, "{held}");
+}
+
+/// A store through an address from a table writes to a global of which more is known. So nothing is
+/// assumed of it any more, and all facts hold.
+#[test]
+fn an_assumption_that_is_broken_is_named() {
+    let form = make::forms(5)[0];
+    let (mut bytes, _) = make::single(5, form, 2, make::Way::Locals, 0, true);
+    let [table, global] = [make::TABLES as u16, make::GLOBALS as u16 + 10].map(u16::to_be_bytes);
+    bytes[make::TABLES..make::TABLES + 2].copy_from_slice(&global);
+    // store g05 5; loadw table 0 -> sp; storew sp 0 7; inc g05; rtrue
+    let code = [
+        0x0d, 21, 5, 0xcf, 0x1f, table[0], table[1], 0, 0, 0xe1, 0x97, 0, 0, 7, 0x95, 21, 0xb0,
+    ];
+    let start = make::SINGLE + 1;
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(bytes).unwrap();
+    let (_, open) = hold("a store", &story, true, 100, &LINES);
+    assert_eq!(open, [start as u32 + 9].into());
+}
+
+/// The stories of the manifest, and those whose paths are in `Z_STORIES`.
+#[test]
+#[ignore = "needs fixturecache fetch tests/stories.toml"]
+fn facts_hold_in_published_stories() {
+    let manifest = std::fs::read_to_string("tests/stories.toml").unwrap();
+    let ids = manifest.lines();
+    let ids = ids.filter_map(|l| l.strip_prefix("[fixtures.")?.strip_suffix(']'));
+    let words = [
+        "look",
+        "inventory",
+        "take all",
+        "north",
+        "yes",
+        "wait",
+        "open door",
+        "all",
+        "undo",
+    ];
+    let others = std::env::var("Z_STORIES").unwrap_or_default();
+    let others = others.split(':').filter(|path| !path.is_empty());
+    let all: Vec<_> = ids.map(|id| (id, play::cached(id))).collect();
+    let all = others.map(|path| (path, path.into())).chain(all);
+    let all: Vec<_> = all.collect();
+    all.into_par_iter().progress().for_each(|(id, path)| {
+        let story = Story::new(std::fs::read(path).unwrap()).unwrap();
+        let (held, open) = hold(id, &story, true, 1_500_000, &words);
+        println!("{id}: {held} facts held, nothing assumed of {open:?}");
+        assert!(held > 5_000, "{id}: {held}");
+    });
 }

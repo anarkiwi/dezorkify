@@ -5,6 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/EnumAttr.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
@@ -15,6 +16,26 @@ def ZDialect : Dialect {
   let name = "z";
   let cppNamespace = "::z";
   let hasOperationAttrVerify = 1;
+  let useDefaultAttributePrinterParser = 1;
+  let hasConstantMaterializer = 1;
+  let dependentDialects = ["::mlir::arith::ArithDialect"];
+}
+
+//===----------------------------------------------------------------------===//
+// Facts
+//===----------------------------------------------------------------------===//
+
+def Numbers : AttrDef<ZDialect, "Numbers"> {
+  let summary = "The numbers that a value can be, in order";
+  let mnemonic = "numbers";
+  let parameters = (ins ArrayRefParameter<"int32_t">:$numbers);
+  let assemblyFormat = "`<` $numbers `>`";
+}
+def Range : AttrDef<ZDialect, "Range"> {
+  let summary = "A value is a multiple of the stride from the least one";
+  let mnemonic = "range";
+  let parameters = (ins "int32_t":$low, "int32_t":$high, "int32_t":$stride);
+  let assemblyFormat = "`<` $low `to` $high `by` $stride `>`";
 }
 
 //===----------------------------------------------------------------------===//
@@ -53,20 +74,20 @@ def Ranged : DeclareOpInterfaceMethods<InferIntRangeInterface,
 class ZOp<string name, list<Trait> traits = []> : Op<ZDialect, name, traits>;
 
 class Binary<string name, string text, list<Trait> traits = []>
-    : ZOp<name, [Pure] # traits> {
+    : ZOp<name, [Pure, Ranged] # traits> {
   let summary = text;
+  let hasFolder = 1;
   let arguments = (ins I16:$lhs, I16:$rhs);
   let results = (outs I16:$value);
   let assemblyFormat = "$lhs `,` $rhs attr-dict";
 }
 def Div : Binary<"div", "Signed quotient towards 0. -32768 / -1 is -32768">;
-def Rem : Binary<"rem", "Signed remainder with the sign of the dividend",
-                 [Ranged]>;
+def Rem : Binary<"rem", "Signed remainder with the sign of the dividend">;
 def Lsh : Binary<"lsh", "Shift left, or right with zeros if the places are "
-                        "negative. 0 from 16 places", [Ranged]>;
+                        "negative. 0 from 16 places">;
 def Ash : Binary<"ash", "Shift left, or right with the sign if the places are "
                         "negative. 0 from 16 places to the left, 0 or -1 to "
-                        "the right", [Ranged]>;
+                        "the right">;
 
 //===----------------------------------------------------------------------===//
 // Memory. Addresses are modulo 65536

@@ -10,7 +10,7 @@ use make::{CALLED, EDGES, GLOBALS, SINGLE, TABLES, Way, called, forms, random_st
 use play::{cached, compile, seeded};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
-use shadow::{Lost, Module, Shadow, State};
+use shadow::{Lost, Module, Shadow, agree_with};
 
 const LINES: [&str; 8] = ["ball foo ball", "c", "r", "n", "m", "f", "z", "look"];
 
@@ -25,63 +25,13 @@ fn agree(bytes: &[u8], seed: u64, steps: u64, lines: &[&str]) -> u64 {
     let mut roots = Vec::new();
     loop {
         let module = Module::new(&story, &roots, false);
-        match agree_with(&module, &story, seed, steps, lines) {
-            Ok(agreed) => return agreed,
+        match agree_with(&module, &story, seed, steps, lines, true) {
+            Ok((agreed, _)) => return agreed,
             // Only a value names this routine.
-            Err(routine) => roots.push(routine),
+            Err(Lost::Routine(address)) => roots.push(address),
+            Err(lost) => panic!("{lost:?}"),
         }
     }
-}
-
-fn agree_with(
-    module: &Module,
-    story: &Story,
-    seed: u64,
-    steps: u64,
-    lines: &[&str],
-) -> Result<u64, u32> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let program = Program::interpreted(open(story.bytes()));
-    let mut machine = Machine::new(program, seeded(seed as u32));
-    let mut shadow = Shadow::new(module, story, &machine);
-    shadow.state.printed = None;
-    let mut old: Vec<(_, State)> = vec![(machine.snapshot(), shadow.state.clone())];
-    let mut returns = 0;
-    while machine.steps() < steps && returns < 1000 {
-        let stop = shadow.run(&mut machine, rng.random_range(1..400));
-        let input = match (shadow.lost, stop) {
-            (Some(Lost::Routine(address)), _) => return Err(address),
-            (None, Stop::Line { timer: Some(_), .. } | Stop::Key { timer: Some(_) })
-                if rng.random_range(0..2) == 0 =>
-            {
-                Input::Timeout
-            }
-            (None, Stop::Line { room, .. }) => {
-                let line = lines[rng.random_range(0..lines.len())];
-                Input::Line(line.chars().take(room.into()).collect())
-            }
-            (None, Stop::Key { .. }) => Input::Key(rng.random_range(b' '..127)),
-            (None, Stop::Budget) if shadow.depth() < 200 && rng.random_range(0..32) > 0 => {
-                if rng.random_range(0..8) == 0 && old.len() < 32 {
-                    old.push((machine.snapshot(), shadow.state.clone()));
-                }
-                continue;
-            }
-            _ => {
-                let (snapshot, state) = &old[rng.random_range(0..old.len())];
-                machine.restore(snapshot).unwrap();
-                (shadow.state, shadow.lost) = (state.clone(), None);
-                let end = snapshot.memory().len();
-                let (at, value) = (rng.random_range(0x40..end), rng.random_range(0..32));
-                machine.poke(at as u32, &[value]).unwrap();
-                shadow.state.memory[at] = value;
-                returns += 1;
-                continue;
-            }
-        };
-        machine.give(&input).unwrap();
-    }
-    Ok(shadow.agreed)
 }
 
 /// Run a story of one instruction with operands in its globals. Returns how often the
@@ -223,7 +173,7 @@ fn published_stories_agree() {
     ids.collect::<Vec<_>>().into_par_iter().for_each(|id| {
         let story = open(&std::fs::read(cached(id)).unwrap());
         let module = Module::new(&story, &[], true);
-        let agreed = agree_with(&module, &story, 1, 1_500_000, &words).unwrap();
+        let (agreed, _) = agree_with(&module, &story, 1, 1_500_000, &words, true).unwrap();
         println!("{id}: {:?} routines, {agreed} instructions", module.count());
         assert!(agreed > 5_000, "{id}: {agreed}");
     });
