@@ -424,10 +424,9 @@ pub struct State {
     left: VecDeque<(u16, usize)>,
     /// What was printed. None if it is not known or not asked for.
     pub printed: Option<String>,
-    /// The instructions that last sent what is printed to a table, and that last named a routine for
-    /// the interpreter to call.
     /// The instructions that opened the tables for what is printed, with what is assumed of each.
     streams: Vec<(u32, bool, Option<Origin>)>,
+    /// The instruction that last named a routine for the interpreter to call.
     caller: u32,
 }
 

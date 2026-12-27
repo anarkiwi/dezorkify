@@ -673,8 +673,8 @@ private:
   DenseMap<Span::Key, std::optional<Content>> contents;
   /// The bytes of globals that the text names by their numbers.
   llvm::BitVector named{MemoryBytes};
-  /// The bytes that are read through an address, for a number of spans.
-  DenseMap<Any, std::pair<size_t, llvm::BitVector>> owned;
+  /// The bytes that are read through some addresses, until another span is.
+  DenseMap<Any, llvm::BitVector> owned;
 
   bool writing = false;
   llvm::SmallSetVector<StringRef, 8> used;
@@ -1454,7 +1454,7 @@ void Analyzer::writeFrom(Operation *op, Any from) {
            llvm::any_of(owners->few,
                         [&](int address) { return from->contains(address); });
   };
-  auto &[count, bytes] = owned[from];
+  llvm::BitVector &bytes = owned[from];
   if (bytes.empty()) {
     bytes.resize(MemoryBytes);
     for (auto &[key, owners] : tables->spans) {

@@ -235,8 +235,8 @@ fn published_stories_pass() {
     }
 }
 
-/// A counter in a global, a property or a table goes to a constant that is far away, before many blocks that
-/// depend on it.
+/// A counter in a global, a property or a table goes to a constant that is far away, before many
+/// blocks that depend on it.
 #[test]
 fn the_time_does_not_depend_on_how_far_a_story_counts() {
     for (get, set) in [
