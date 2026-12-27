@@ -42,12 +42,12 @@ This example is for a story with two routines. `columns` has 240 rows, of which 
 
 ```json
 {
-  "version": [1, 0],
+  "version": [1, 1],
   "dezorkify": "0.3.0",
   "story": {"sha256": "SHA256", "release": 1, "serial": "261227", "checksum": 4660},
-  "options": {"assume": ["BOUNDS", "FOUND", "TABLES"], "open": [2100], "globals": true, "basis": true},
-  "assumes": ["LEGAL", "BOUNDS", "TABLES"],
-  "without": {"ALL": ["LEGAL"], "BOUNDS": ["LEGAL", "TABLES"], "TABLES": ["LEGAL", "BOUNDS"]},
+  "options": {"assume": ["BOUNDS", "FOUND", "NEXT", "TABLES"], "open": [2100], "globals": true, "basis": true},
+  "assumes": ["LEGAL", "BOUNDS", "TABLES", "NEXT"],
+  "without": {"ALL": ["LEGAL"], "BOUNDS": ["LEGAL", "TABLES", "NEXT"], "NEXT": ["LEGAL", "BOUNDS", "TABLES"], "TABLES": ["LEGAL", "BOUNDS", "NEXT"]},
   "needs": [
     {"assumptions": [], "proven": true},
     {"assumptions": ["BOUNDS"], "proven": false},
@@ -64,7 +64,8 @@ This example is for a story with two routines. `columns` has 240 rows, of which 
     {"name": "cf.br"},
     {"name": "z.loadw", "in": [0, 1], "out": [2], "from": [3, 0], "assumes": ["BOUNDS"]},
     {"name": "z.dispatch", "in": [1], "targets": [2112], "needs": 1},
-    {"name": "z.storew", "in": [4, 0, 1], "apart": [0, 3, 0], "assumes": ["BOUNDS"]},
+    {"name": "z.storew", "in": [4, 0, 1], "apart": [0, 3, 0], "assumes": ["BOUNDS", "NEXT"],
+     "ends": [{"why": "next", "start": 1536, "end": 1600, "least": 1540, "most": 2048}]},
     {"name": "func.return", "never": true, "needs": 0}
   ],
   "routines": [
@@ -105,6 +106,7 @@ A fact has these keys. All but `name` can be absent, which says that there is no
 | `needs` | `z.needs` | what `never` or `targets` needs |
 | `assumes` | `z.assumes` | what was assumed of it |
 | `from`, `apart` | `z.from`, `z.apart` | the addresses that each base comes from, as values without needs. 65536 plus a number is the data of all properties with that number |
+| `ends` | `z.ends` | the tables that an access is assumed to stay in: `why` each ends, its `start` and its `end`, and the `least` and the `most` that the [end](pcode.md#bounds) can be. Since version 1.1 |
 
 A fact and what it needs are one value, so that no reader takes one without the other. Without `basis` no value has `needs`, and each fact rests on `assumes`. What can be anything needs nothing.
 

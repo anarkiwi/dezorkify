@@ -53,6 +53,10 @@ public:
   /// Whether an address is in the data of a property with the number.
   bool isIn(int number, int address) const;
 
+  /// Give where the tables, and in them the data of each property, start and
+  /// end.
+  void bounds(llvm::function_ref<void(int)> give) const;
+
   /// The cells that have a byte from one address to another.
   llvm::ArrayRef<Cell> within(int low, int high) const;
   /// Whether any of these bytes is one of the attributes or relatives of an

@@ -172,6 +172,16 @@ Any Objects::written(Sets &sets, Any objects, int number, Any value) {
   return made;
 }
 
+void Objects::bounds(function_ref<void(int)> give) const {
+  give(cells.front().address);
+  for (const BitVector *bytes : {&entry, &shape})
+    for (int at = bytes->find_first(); at >= 0;) {
+      int end = bytes->find_next_unset(at);
+      give(at), give(end);
+      at = bytes->find_next(end);
+    }
+}
+
 ArrayRef<Objects::Cell> Objects::within(int low, int high) const {
   auto *first = llvm::partition_point(ArrayRef(cells), [&](const Cell &cell) {
     return cell.address + cell.size <= low;

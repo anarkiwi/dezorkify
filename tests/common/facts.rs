@@ -1,7 +1,7 @@
 //! The facts of a story as the tests use them, from the file of the plugin, or from its text.
 #![allow(dead_code)]
 pub use dezorkify::Known;
-use dezorkify::{Needs, Operation, Story, Value};
+use dezorkify::{Needs, Operation, Story, TableEnd, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     str::FromStr,
@@ -10,13 +10,14 @@ use std::{
 pub const DATA: u32 = Known::DATA as u32;
 
 /// The assumptions that the analysis can go without, in the order of their bits in what a fact needs.
-pub const ASSUMPTIONS: [&str; 6] = [
+pub const ASSUMPTIONS: [&str; 7] = [
     "TABLES",
     "BOUNDS",
     "NAMED",
     "INTERRUPT",
     "REFERRED",
     "FOUND",
+    "NEXT",
 ];
 /// The bit of what is found without any of them but `FOUND`.
 pub const PROVEN: u8 = 1 << ASSUMPTIONS.len();
@@ -45,6 +46,8 @@ pub struct Fact {
     /// facts say is read there, and of what is written there without a known end.
     pub from: Vec<Known>,
     pub apart: Vec<Known>,
+    /// The tables that an access goes to and can leave.
+    pub ends: Vec<TableEnd>,
     /// The globals before it, if it has them.
     pub globals: Vec<Known>,
     /// Whether no run comes to it.
@@ -84,6 +87,7 @@ impl From<Operation<'_>> for Fact {
             targets: operation.targets().map(<[u32]>::to_vec),
             from: known(&operation.from()),
             apart: known(&operation.apart()),
+            ends: operation.ends().to_vec(),
             globals: known(&globals),
             never: operation.never(),
             needs: Needed {
@@ -127,7 +131,27 @@ fn bytes(line: &str, name: &str) -> Vec<u8> {
     let found = line.split_once(&format!("{name} = array<i8: "));
     let all = found.map_or("", |(_, rest)| rest.split_once('>').unwrap().0);
     let all = all.split(", ").filter(|one| !one.is_empty());
-    all.map(|one| one.parse().unwrap()).collect()
+    all.map(|one| one.parse::<i8>().unwrap() as u8).collect()
+}
+
+fn ends(line: &str) -> Vec<TableEnd> {
+    let all = list(line, "z.ends").split("#z.end<").skip(1);
+    all.map(|one| {
+        let (why, rest) = one.split_once(' ').unwrap();
+        let numbers = rest.split(|c: char| !c.is_ascii_digit());
+        let mut numbers = numbers.filter_map(|n| n.parse().ok());
+        let [start, end, least, most] = std::array::from_fn(|_| numbers.next().unwrap());
+        let why = why.into();
+        TableEnd {
+            why,
+            start,
+            end,
+            least,
+            most,
+            others: Default::default(),
+        }
+    })
+    .collect()
 }
 
 /// The addresses of the routines of a dispatch that has all of them.
@@ -282,6 +306,7 @@ impl Facts {
                 targets,
                 from: known(line, "z.from"),
                 apart: known(line, "z.apart"),
+                ends: ends(line),
                 globals: std::mem::take(&mut globals),
                 never,
                 needs,

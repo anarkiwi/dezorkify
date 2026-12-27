@@ -14,6 +14,7 @@
 
 #include "any.h"
 #include "basis.h"
+#include "ends.h"
 #include "equal.h"
 #include "facts.h"
 #include "loops.h"
@@ -58,7 +59,7 @@ constexpr int HeaderBytes = 64, ExtensionBytes = 14, MemoryBytes = 1 << 16;
 
 constexpr StringLiteral Legal = "LEGAL", Tables = "TABLES", Bounds = "BOUNDS",
                         Named = "NAMED", Referred = "REFERRED", Found = "FOUND",
-                        Interrupt = "INTERRUPT";
+                        Interrupt = "INTERRUPT", Next = "NEXT";
 
 //===----------------------------------------------------------------------===//
 // Lattices
@@ -495,8 +496,7 @@ struct Options {
   bool globals = false;
 };
 
-/// A test that is behind a block, and whether it holds.
-using Test = std::pair<Value, bool>;
+using z::Test;
 
 /// The property that a value was read from, if it is one.
 static z::Prop propertyOf(Value value) {
@@ -527,8 +527,9 @@ using Strays = llvm::DenseMap<Operation *, Variables>;
 class Analyzer : public DataFlowAnalysis {
 public:
   /// Those of `strays` have versions from the start, and others are added.
+  /// `limits` has the ends of tables from a completed run.
   Analyzer(DataFlowSolver &solver, ModuleOp module, const Options &options,
-           Strays &strays);
+           Strays &strays, const z::Ends *limits);
 
   LogicalResult initialize(Operation *top) override;
   LogicalResult visit(ProgramPoint *point) override;
@@ -540,8 +541,12 @@ public:
 
   /// Whether something can run that the text does not have.
   bool isLost() { return program()->lost; }
-  /// Write what was found to the operations.
-  void annotate();
+  /// Write what was found to the operations, with the ends of tables.
+  void annotate(const z::Ends &tables);
+  /// Where the tables end that reached code goes to.
+  z::Ends ends();
+  /// The dispatches that a run comes to whose routines are not known, or are.
+  SmallVector<Operation *> dispatches(bool open);
 
 private:
   // States and those who read them.
@@ -691,6 +696,8 @@ private:
     bool more = false;
   };
   const std::optional<Content> &contentOf(const Span &span);
+  bool hasCells(const Span &span) const;
+  bool deferRead(const Span &span);
   Any table(Operation *op, const Span &span, Any from);
   void write(const Span &span, Any value);
   void writeFrom(Operation *op, Any from);
@@ -727,7 +734,7 @@ private:
     /// Whether nothing is assumed for that.
     bool proven;
   };
-  std::optional<Inside> inData(Operation *op, Any base, Any index, int width);
+  std::optional<Inside> inTables(Operation *op, Any base, Any index, int width);
   bool isWatchedAt(int address);
   Any content(Operation *op, const Span &span, Any from);
   void loseTables() { set(&Program::tableless); }
@@ -775,6 +782,9 @@ private:
   /// says so.
   bool assume(Operation *op, StringRef what);
   bool mayAssume(Operation *op, StringRef what) const;
+  bool isOpen(Operation *op) const;
+  bool stays(Operation *op, Any from, z::EndKind why);
+  ArrayRef<z::End> endsOf(const z::Ends *ends, Operation *op, Any base);
 
   // Addresses.
   std::optional<Span> span(Any base, Any index, int width);
@@ -797,6 +807,7 @@ private:
   ModuleOp module;
   const Options &options;
   Strays &strays;
+  const z::Ends *limits;
   z::Sets sets;
   std::optional<z::Objects> objects;
   DominanceInfo dominance;
@@ -811,6 +822,8 @@ private:
   DenseMap<Block *, Runs> loops;
 
   int version = 5, dynamicEnd = 0, staticEnd = 0, globals = 0;
+  /// Where the globals end that the text names by constant numbers.
+  int lastGlobal = 0;
   std::vector<char> bytes;
   SmallVector<func::FuncOp> functions;
   DenseMap<Operation *, unsigned> numbers;
@@ -864,6 +877,8 @@ private:
   ProgramPoint *settling;
   llvm::SmallSetVector<ProgramPoint *, 0> late;
   bool settled = false;
+  /// How many turns in a row had only that left.
+  unsigned turns = 0;
 
   DenseMap<std::pair<Block *, Value>, SmallVector<Test, 1>> tests;
   DenseMap<Operation *, SmallVector<Any, 2>> widened;
@@ -884,6 +899,9 @@ private:
   /// can, until code reads another span.
   llvm::DenseSet<Any> spread;
 
+  /// What the operations on tables go to, as far as it is found.
+  llvm::MapVector<Operation *, z::Access> accesses;
+
   bool writing = false;
   llvm::SmallSetVector<StringRef, 8> used;
   SmallVector<Attribute> reasons;
@@ -898,9 +916,10 @@ void Tracked::onUpdate(DataFlowSolver *solver) const {
 }
 
 Analyzer::Analyzer(DataFlowSolver &solver, ModuleOp module,
-                   const Options &options, Strays &strays)
+                   const Options &options, Strays &strays,
+                   const z::Ends *limits)
     : DataFlowAnalysis(solver), solver(solver), module(module),
-      options(options), strays(strays), dominance(module) {
+      options(options), strays(strays), limits(limits), dominance(module) {
   registerAnchorKind<Property>();
   registerAnchorKind<Table>();
   auto number = [&](StringRef name, int otherwise) {
@@ -915,7 +934,7 @@ Analyzer::Analyzer(DataFlowSolver &solver, ModuleOp module,
   bytes.resize(std::max<size_t>(bytes.size(), 1 << 16));
   dynamicEnd = number("z.dynamic_end", 1 << 16);
   staticEnd = number("z.static_end", 1 << 16);
-  globals = uint16_t(wordAt(0x0c));
+  lastGlobal = globals = uint16_t(wordAt(0x0c));
   objects.emplace(bytes, version);
   module.walk([&](Operation *op) {
     int from = FirstGlobal, to = VariableCount;
@@ -933,6 +952,8 @@ Analyzer::Analyzer(DataFlowSolver &solver, ModuleOp module,
          at < std::min<int>(globals + 2 * (to - FirstGlobal), MemoryBytes);
          ++at)
       named.set(at);
+    if (to - from == 1)
+      lastGlobal = std::max(lastGlobal, globals + 2 * (to - int(FirstGlobal)));
   });
 
   int scale = version == 3 ? 2 : version == 8 ? 8 : 4;
@@ -1080,10 +1101,13 @@ Any Analyzer::resultOf(Operation *op) {
   return computeRange(op, in);
 }
 
-bool Analyzer::mayAssume(Operation *op, StringRef what) const {
+bool Analyzer::isOpen(Operation *op) const {
   auto place = dyn_cast<FileLineColLoc>(op->getLoc());
-  return options.assumed.contains(what) &&
-         !options.open.contains(place ? place.getLine() : 0);
+  return options.open.contains(place ? place.getLine() : 0);
+}
+
+bool Analyzer::mayAssume(Operation *op, StringRef what) const {
+  return options.assumed.contains(what) && !isOpen(op);
 }
 
 bool Analyzer::assume(Operation *op, StringRef what) {
@@ -1476,22 +1500,56 @@ template <typename Do> static void each(z::Sets &sets, Any a, Any b, Do &&act) {
       act(m, n);
 }
 
-/// The parts of an access through the address of a property that are in its
-/// data, where all of it is assumed to be. None if the base can be another
-/// address.
-std::optional<Analyzer::Inside> Analyzer::inData(Operation *op, Any base,
-                                                 Any index, int width) {
+/// Whether an operation is assumed to stay in a table with such an end, or in
+/// the data of a property.
+bool Analyzer::stays(Operation *op, Any from, z::EndKind why) {
+  return (why != z::EndKind::Format || assume(op, Tables)) &&
+         assume(op, from->low >= z::DataOf ? Bounds : Next);
+}
+
+/// The table that has an address, or null.
+static const z::End *tableOf(ArrayRef<z::End> tables, int address) {
+  auto *found = llvm::find_if(tables, [&](const z::End &table) {
+    return table.start <= address && address < table.end;
+  });
+  return found == tables.end() ? nullptr : found;
+}
+
+/// The tables with an end that an access goes to. The run that found them can
+/// have known less of where the base comes from. If it comes from another
+/// address too, they do not say where the access stays.
+ArrayRef<z::End> Analyzer::endsOf(const z::Ends *ends, Operation *op,
+                                  Any base) {
   Any from = base->from;
-  if (!from || from == sets.anywhere || from->low < z::DataOf ||
-      !hasObjects(op))
+  if (!ends || !from || from == sets.anywhere || z::canBeHeader(base))
+    return {};
+  ArrayRef<z::End> tables = ends->of(op);
+  bool all = llvm::all_of(from->few, [&](int address) {
+    return address >= z::DataOf || tableOf(tables, uint16_t(address));
+  });
+  return all ? tables : ArrayRef<z::End>();
+}
+
+/// The parts of an access that are in the tables that its base comes from,
+/// where all of it is assumed to be. None if one of these has no known end.
+std::optional<Analyzer::Inside> Analyzer::inTables(Operation *op, Any base,
+                                                   Any index, int width) {
+  Any from = base->from;
+  if (!from || from == sets.anywhere)
+    return std::nullopt;
+  ArrayRef<z::End> ends = endsOf(limits, op, base);
+  if ((from->low < z::DataOf && ends.empty()) ||
+      (from->high >= z::DataOf && !hasObjects(op)))
     return std::nullopt;
   SmallVector<Part> parts;
-  bool inside = true;
+  llvm::SmallSetVector<z::EndKind, 2> left;
   // The cells of some data that the access can go to. Without a span they are
   // `step` apart from the address `at`.
-  auto add = [&](const z::Objects::Data &data, const std::optional<Span> &where,
-                 int at, int step, Any from) {
-    int low = data.address, high = data.address + data.size - width;
+  auto add = [&](int start, int end, z::EndKind why,
+                 const std::optional<Span> &where, int at, int step, Any from) {
+    if (!where || where->low < start || where->last() >= end)
+      left.insert(why);
+    int low = start, high = end - width;
     if (where)
       at = where->low, step = std::max(where->step, 1);
     low += ((at - low) % step + step) % step;
@@ -1504,62 +1562,99 @@ std::optional<Analyzer::Inside> Analyzer::inData(Operation *op, Any base,
     high -= (high - low) % step;
     parts.push_back({{low, high, low == high ? 0 : step, width}, from});
   };
-  auto each = [&](Any base, int at, int step, const z::Objects::Data *only) {
+  auto addData = [&](const z::Objects::Data &data,
+                     const std::optional<Span> &where, int at, int step,
+                     Any from) {
+    add(data.address, data.address + data.size, z::EndKind::Format, where, at,
+        step, from);
+  };
+  auto addTable = [&](const z::End &table, const std::optional<Span> &where,
+                      int at, int step, Any from) {
+    add(table.start, table.end, table.why, where, at, step, from);
+  };
+  bool known = true;
+  // The parts through one number of the base, or through any.
+  auto each = [&](Any base, int at, int step) {
     SmallVector<Any> indices;
     for (int number : index->few)
       indices.push_back(sets.of(number));
     if (indices.empty())
       indices.push_back(index);
+    const z::Objects::Data *data = nullptr;
+    const z::End *table = nullptr;
+    if (base->low == base->high) {
+      for (int address : from->few)
+        if (address >= z::DataOf && !data)
+          data = objects->startingAt(address - z::DataOf, at);
+      table = data ? nullptr : tableOf(ends, at);
+    }
     for (Any index : indices) {
       auto where = span(base, index, width);
-      inside &= only && where && where->low >= only->address &&
-                where->last() < only->address + only->size;
-      if (only)
-        add(*only, where, at, step, sets.of(base->low)->from);
-      else
-        for (int address : from->few)
+      if (data)
+        addData(*data, where, at, step, sets.of(base->low)->from);
+      else if (table)
+        addTable(*table, where, at, step, origin(base, from));
+      for (int address : data || table ? ArrayRef<int>() : from->few) {
+        const z::End *one = tableOf(ends, uint16_t(address));
+        if (address >= z::DataOf)
           for (auto &data : objects->data(address - z::DataOf))
-            add(data, where, at, step, from);
+            addData(data, where, at, step, from);
+        else if (one)
+          addTable(*one, where, at, step, from);
+        else
+          known = false;
+      }
     }
   };
   // An index that wraps keeps the powers of 2 of its stride.
   int step = std::gcd(width * std::max(index->stride, 1), 1 << 16);
   bool others = base->all().empty();
   for (int number : base->all()) {
-    int at = uint16_t(number);
-    const z::Objects::Data *data = nullptr;
-    for (int address : from->few)
-      if (!data)
-        data = objects->startingAt(address - z::DataOf, at);
-    if (data)
-      each(sets.of(number), at, step, data);
-    else if (!base->few.empty())
-      each(sets.of(number), at, step, nullptr);
-    else
+    if (base->few.empty() && !tableOf(ends, uint16_t(number)) &&
+        llvm::none_of(from->few, [&](int address) {
+          return address >= z::DataOf &&
+                 objects->startingAt(address - z::DataOf, uint16_t(number));
+        }))
       others = true;
+    else
+      each(sets.of(number), uint16_t(number), step);
   }
   if (others)
-    each(base, 0, 1, nullptr);
-  if (!inside && !assume(op, Bounds))
+    each(base, 0, 1);
+  if (!known ||
+      !llvm::all_of(left, [&](z::EndKind why) { return stays(op, from, why); }))
     return std::nullopt;
-  return Inside{parts, inside};
+  return Inside{parts, left.empty()};
+}
+
+/// Whether all of an access is to cells that a store can write.
+bool Analyzer::hasCells(const Span &span) const {
+  return !isFixed(span) && span.low >= HeaderBytes && span.last() < dynamicEnd;
+}
+
+/// Whether to leave a load for later, as a write is. Cells that are read stay
+/// so, and what is written to one of them can go to all that overlap it.
+bool Analyzer::deferRead(const Span &span) {
+  return span.step && hasCells(span) &&
+         !get<Cells>(programPoint)->spans.contains(span.key()) && defer();
 }
 
 /// What an access to some addresses gives, or null if that is not known.
 Any Analyzer::content(Operation *op, const Span &span, Any from) {
   if (isFixed(span))
     return inFile(span);
-  return span.low >= HeaderBytes && span.last() < dynamicEnd
-             ? table(op, span, from)
-             : nullptr;
+  return hasCells(span) ? table(op, span, from) : nullptr;
 }
 
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
                    int width) {
   Any other = width == 2 ? sets.all : sets.range(0, UINT8_MAX, 1);
   Any made = nullptr, from = base->from;
-  bool rests = false;
-  if (auto inside = inData(op, base, index, width)) {
+  bool rests = false, waits = false;
+  if (auto inside = inTables(op, base, index, width)) {
+    if (llvm::any_of(inside->parts,
+                     [&](const Part &part) { return deferRead(part.span); }))
+      return nullptr;
     for (const Part &part : inside->parts) {
       Any found = content(op, part.span, part.from);
       made = sets.join(made, found ? found : other);
@@ -1583,10 +1678,16 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       index = sets.of(0);
     }
     auto where = span(base, index, width);
+    if (where && deferRead(*where)) {
+      waits = true;
+      return;
+    }
     Any found = where ? content(op, *where, table) : nullptr;
     rests |= found && where->low < dynamicEnd;
     made = sets.join(made, found ? found : other);
   });
+  if (waits)
+    return nullptr;
   if (rests && fact(made) != fact(other))
     note(origins, op, which, from);
   return made;
@@ -1619,8 +1720,12 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
       write(address(base, index), value);
       return assign(op, *global, value, sure);
     }
-  if (auto inside = inData(op, base, index, width)) {
-    if (!inside->proven)
+  // Without a range, `BOUNDS` says already which tables it stays in, and what
+  // is read through these is before their ends.
+  bool limited =
+      from && (from->low >= z::DataOf || span(base, index, width).has_value());
+  if (auto inside = limited ? inTables(op, base, index, width) : std::nullopt) {
+    if (!inside->proven && from->low >= z::DataOf)
       note(written, op, which, from);
     if (llvm::any_of(inside->parts,
                      [](const Part &part) { return part.span.step; }) &&
@@ -2636,12 +2741,24 @@ bool Analyzer::act(Operation *op) {
         return true;
       })
       .Case<z::Loadb, z::Loadw>([&](auto op) {
+        accesses[op] = {in[0], in[1], isOpen(op)};
         give(op.getValue(),
              load(op, 0, in[0], in[1], isa<z::Loadw>(op) ? 2 : 1));
         return true;
       })
       .Case<z::Storeb, z::Storew>([&](auto op) {
+        accesses[op] = {in[1], in[2], isOpen(op)};
         store(op, 1, in[1], in[2], isa<z::Storew>(op) ? 2 : 1, in[0]);
+        return true;
+      })
+      .Case([&](z::Scan op) {
+        // The bytes that it reads.
+        int most = in[2]->high * (in[3]->high & 127) - 1;
+        bool known = in[2]->low >= 0 && in[3]->low == in[3]->high;
+        if (!known || most >= 0)
+          accesses[op] = {in[1], known ? sets.range(0, most, 1) : sets.all,
+                          isOpen(op)};
+        other();
         return true;
       })
       .Case([&](z::Copy op) {
@@ -2759,9 +2876,8 @@ bool Analyzer::act(Operation *op) {
       })
       .Default([&](Operation *op) {
         if (!isMemoryEffectFree(op) &&
-            !isa<z::Pop, z::Push, z::RandomOp, z::Arguments, z::Catch, z::Scan,
-                 z::Attr, z::Parent, z::Sibling, z::Child, z::Propnext,
-                 z::Proplen>(op))
+            !isa<z::Pop, z::Push, z::RandomOp, z::Arguments, z::Catch, z::Attr,
+                 z::Parent, z::Sibling, z::Child, z::Propnext, z::Proplen>(op))
           forget(op);
         other();
         return true;
@@ -2781,7 +2897,17 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
   if (!settled)
     point = waiting.extract(waiting.begin()).value().second;
   here = point;
+  // An operand of a branch goes to DeadCodeAnalysis, and an edge that it finds
+  // comes back from there. After two turns with nothing else neither is on its
+  // way.
+  if (!settled)
+    turns = point == settling ? turns + 1 : 0;
+  if (point == settling && turns <= 2) {
+    again(settling, &solver);
+    return success();
+  }
   if (point == settling) {
+    turns = 0;
     settled = true;
     for (ProgramPoint *block : late.takeVector())
       (void)visit(block);
@@ -2836,6 +2962,37 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
 // Facts
 //===----------------------------------------------------------------------===//
 
+z::Ends Analyzer::ends() {
+  std::set<int> bounds = {staticEnd};
+  bounds.insert({globals, lastGlobal});
+  int dictionary = uint16_t(wordAt(8));
+  if (dictionary >= HeaderBytes && dictionary + 1 < staticEnd) {
+    int size = dictionary + 1 + byteAt(dictionary);
+    bounds.insert(dictionary);
+    if (size + 2 < staticEnd)
+      bounds.insert(size + 3 + byteAt(size) * std::abs(wordAt(size + 1)));
+  }
+  for (func::FuncOp function : functions)
+    if (auto address = function->getAttrOfType<IntegerAttr>("z.address");
+        address && reached.contains(&function.front()))
+      bounds.insert(address.getInt());
+  if (*objects)
+    objects->bounds([&](int address) { bounds.insert(address); });
+  if (!options.assumed.contains(Tables))
+    bounds.clear();
+  auto constant = [&](int address, int width) -> std::optional<int> {
+    if (address < dynamicEnd || address + width > staticEnd)
+      return std::nullopt;
+    return width == 2 ? wordAt(address) : byteAt(address);
+  };
+  return z::Ends(
+      {*objects,
+       {bounds.begin(), bounds.end()},
+       constant,
+       [&](Block *block, Value value) { return testsOf(block, value); }},
+      accesses);
+}
+
 Attribute Analyzer::fact(Any any) {
   MLIRContext *context = module.getContext();
   if (!any || (any->few.empty() && any->low == z::Least &&
@@ -2846,7 +3003,22 @@ Attribute Analyzer::fact(Any any) {
   return z::RangeAttr::get(context, any->low, any->high, any->stride);
 }
 
-void Analyzer::annotate() {
+SmallVector<Operation *> Analyzer::dispatches(bool open) {
+  // Nothing waits for what is read here.
+  llvm::SaveAndRestore<bool> done(writing, true);
+  SmallVector<Operation *> all;
+  module.walk([&](z::Dispatch op) {
+    here = getProgramPointBefore(op->getBlock());
+    if (!reached.contains(op->getBlock()))
+      return;
+    Any address = at(op.getAddress());
+    if (address && address->all().empty() == open)
+      all.push_back(op);
+  });
+  return all;
+}
+
+void Analyzer::annotate(const z::Ends &tables) {
   if (options.globals && !program()->lost)
     finish();
   writing = true;
@@ -2895,6 +3067,18 @@ void Analyzer::annotate() {
             out.push_back(get<Known>(value)->any);
           write("z.out", out);
         }
+        SmallVector<Attribute> ends;
+        auto access = accesses.find(&op);
+        Any base = access == accesses.end() ? nullptr : access->second.base;
+        for (const z::End &end :
+             base ? endsOf(&tables, &op, base) : ArrayRef<z::End>()) {
+          stays(&op, base->from, end.why);
+          ends.push_back(z::EndAttr::get(module.getContext(), end.why,
+                                         end.start, end.end, end.least,
+                                         end.most));
+        }
+        if (!ends.empty())
+          op.setAttr("z.ends", builder.getArrayAttr(ends));
         if (!reasons.empty())
           op.setAttr("z.assumes", builder.getArrayAttr(reasons));
         if (!origins.empty())
@@ -2929,20 +3113,50 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
   /// Write the facts to a module.
   static LogicalResult analyze(ModuleOp module, const Options &options) {
     // A write that only the analysis finds has no place in the order of the
-    // first run. That finds all of them, so the second one has the places.
+    // run that finds it, so the next one has the places.
     Strays strays;
-    for (bool again : {false, true}) {
-      DataFlowSolver solver;
-      solver.load<dataflow::DeadCodeAnalysis>();
-      auto *analyzer = solver.load<Analyzer>(module, options, strays);
-      if (failed(solver.initializeAndRun(module)))
+    // More bases make tables shorter, so the ends come from a completed run,
+    // and stay in the next.
+    std::optional<z::Ends> ends;
+    // Then no table has an end.
+    if (!options.assumed.contains(Next))
+      ends.emplace();
+    std::unique_ptr<DataFlowSolver> first;
+    Analyzer *whole = nullptr;
+    for (;;) {
+      Strays before = strays;
+      auto solver = std::make_unique<DataFlowSolver>();
+      solver->load<dataflow::DeadCodeAnalysis>();
+      auto *analyzer = solver->load<Analyzer>(module, options, strays,
+                                              ends ? &*ends : nullptr);
+      if (failed(solver->initializeAndRun(module)))
         return failure();
-      if (!again && !strays.empty() && !analyzer->isLost())
+      if (strays != before && !analyzer->isLost())
         continue;
-      analyzer->annotate();
-      break;
+      if (!ends) {
+        ends.emplace(analyzer->ends());
+        if (!ends->empty()) {
+          first = std::move(solver);
+          whole = analyzer;
+          continue;
+        }
+      }
+      // With an end a base can be known, and then its writes count that were
+      // assumed to miss. If that opens a dispatch, the run without ends says
+      // more.
+      if (whole && (analyzer->isLost() || opens(*whole, *analyzer)))
+        analyzer = whole;
+      analyzer->annotate(*ends);
+      return success();
     }
-    return success();
+  }
+
+  /// Whether a dispatch whose routines one run knows is open in another.
+  static bool opens(Analyzer &before, Analyzer &after) {
+    SmallVector<Operation *> open = after.dispatches(true);
+    llvm::DenseSet<Operation *> all(open.begin(), open.end());
+    return llvm::any_of(before.dispatches(false),
+                        [&](Operation *op) { return all.contains(op); });
   }
 
   /// Analyze copies without each of the assumptions that were used, and without
@@ -3022,7 +3236,7 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
       *this, "assume", llvm::cl::desc("The assumptions that facts may rest on"),
       llvm::cl::list_init<std::string>({Tables.str(), Bounds.str(), Named.str(),
                                         Referred.str(), Found.str(),
-                                        Interrupt.str()})};
+                                        Interrupt.str(), Next.str()})};
   ListOption<unsigned> open{
       *this, "open",
       llvm::cl::desc("The instructions of which nothing is assumed")};

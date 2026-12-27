@@ -47,11 +47,11 @@ fn numbers(all: &[i32]) -> Known {
 #[test]
 fn the_example_says_what_the_document_does() {
     let facts = read(&EXAMPLE).unwrap();
-    assert_eq!(facts.about.version, [1, 0]);
+    assert_eq!(facts.about.version, [1, 1]);
     assert_eq!(facts.about.story.release, 1);
     assert_eq!(facts.about.options.open, [2100]);
-    assert_eq!(facts.about.assumes, ["LEGAL", "BOUNDS", "TABLES"]);
-    assert_eq!(facts.about.without["BOUNDS"], ["LEGAL", "TABLES"]);
+    assert_eq!(facts.about.assumes, ["LEGAL", "BOUNDS", "TABLES", "NEXT"]);
+    assert_eq!(facts.about.without["BOUNDS"], ["LEGAL", "TABLES", "NEXT"]);
     assert!(facts.about.unknown.is_empty());
     assert_eq!(facts.pcs(), [2053, 2060, 2112, 2113]);
     assert_eq!(facts.operations().count(), 8);
@@ -92,6 +92,13 @@ fn the_example_says_what_the_document_does() {
     assert!(shared[1].never() && shared[1].needs().unwrap().proven);
     let store = facts.at(2113).next().unwrap();
     assert_eq!(known(&store.apart())[1], known(&load.from())[0]);
+    let [table] = store.ends() else { panic!() };
+    let numbers = [table.start, table.end, table.least, table.most];
+    assert_eq!(
+        (table.why.as_str(), numbers),
+        ("next", [1536, 1600, 1540, 2048])
+    );
+    assert!(load.ends().is_empty());
 }
 
 #[test]
@@ -211,6 +218,7 @@ fn what_is_not_the_format_is_refused() {
         ("/globals/columns", json!([[0, 0]]), "blocks of the globals"),
         ("/globals/columns", columns(json!([])), "global 0"),
         ("/globals/columns", columns(json!([0, 0, 1])), "global 0"),
+        ("/facts/3/ends/0/end", json!(1536), "fact 3"),
         ("/globals/columns", columns(json!([1, 0])), "global 0"),
         ("/globals/columns", columns(json!([0, 0, 4, 0])), "global 0"),
         (
@@ -238,6 +246,7 @@ fn a_newer_minor_version_is_read_and_its_additions_are_named() {
     file["needs"][2]["later"] = json!(1);
     file["values"][1] = json!({"bits": 3, "needs": 0});
     file["facts"][1]["later"] = json!({"most": 12});
+    file["facts"][3]["ends"][0]["later"] = json!(1);
     file["routines"][0]["later"] = json!(1);
     file["globals"]["later"] = json!(1);
     let facts = read(&file).unwrap();
@@ -248,6 +257,7 @@ fn a_newer_minor_version_is_read_and_its_additions_are_named() {
         "needs.later",
         "values.bits",
         "facts.later",
+        "facts.ends.later",
         "routines.later",
         "globals.later",
     ];
@@ -359,7 +369,8 @@ r840 841.0 z.storew
   apart 0: anything
   apart 1: 1536, data of property 5
   apart 2: anything
-  assumes BOUNDS
+  table 0: 1536 to 1600 by next, or 1540 to 2048
+  assumes BOUNDS, NEXT
   g00: 0 (needs one of several assumptions)
 r840 841.1 func.return
   never (needs nothing)
@@ -374,14 +385,14 @@ r840 841.1 func.return
     assert_eq!(found[0]["globals"]["16"]["numbers"], json!([1, 5]));
 
     let (good, text, _) = run(&EXAMPLE, &[]);
-    assert!(good && text.starts_with("facts 1.0 by dezorkify 0.3.0\nrelease 1 "));
+    assert!(good && text.starts_with("facts 1.1 by dezorkify 0.3.0\nrelease 1 "));
     assert!(text.contains("\nnothing assumed of 834\n"));
-    assert!(text.ends_with("\nwithout TABLES assumes LEGAL, BOUNDS\n"));
+    assert!(text.ends_with("\nwithout TABLES assumes LEGAL, BOUNDS, NEXT\n"));
     let (good, text, _) = run(&EXAMPLE, &["--json"]);
     let about: Json = serde_json::from_str(&text).unwrap();
     assert!(good && about["story"] == EXAMPLE["story"]);
 
-    let mut newer = with("/version", json!([1, 1]));
+    let mut newer = with("/version", json!([1, 2]));
     newer["later"] = json!(1);
     let (good, _, errors) = run(&newer, &[]);
     assert!(good && errors.contains("does not know later of the facts"));

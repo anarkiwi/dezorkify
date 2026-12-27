@@ -43,7 +43,9 @@ pub use decode::{Branch, Insn, Operand, Operands, Target, decode};
 pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disassemble_with};
 pub use dictionary::Word;
 pub use explore::{Broken, Change, Exploration, Explored, Reached, Side, Way, explore};
-pub use facts::{About, Facts, FactsError, Identity, Known, Needs, Operation, Others, Told, Value};
+pub use facts::{
+    About, Facts, FactsError, Identity, Known, Needs, Operation, Others, TableEnd, Told, Value,
+};
 pub use idioms::{Idioms, interpret};
 pub use layout::{Error, ErrorKind, Layout};
 pub use machine::{

@@ -1,4 +1,4 @@
-// RUN: mlir-opt --split-input-file --pass-pipeline='builtin.module(z-analyze)' | FileCheck
+// RUN: mlir-opt --split-input-file --pass-pipeline='builtin.module(z-analyze{assume=TABLES,BOUNDS,NAMED,INTERRUPT,REFERRED,FOUND})' | FileCheck
 // RUN: mlir-opt --split-input-file --pass-pipeline='builtin.module(z-analyze{assume=FOUND})' | FileCheck --check-prefix=PROVEN
 
 // Each story has its globals at 256, and all bytes that are not here are 0.
@@ -2998,6 +2998,38 @@ func.func @start() -> i16 {
   %word = z.loadw %none[%any]
   // CHECK: z.storew{{.*}}{z.apart = [unit, #z.range<-32768 to 32767 by 1>, unit], z.assumes = ["BOUNDS", "NAMED"]
   z.storew %any, %none[%word]
+  return %zero : i16
+}
+}
+
+// -----
+
+// A base that is one address at first can be any in the end. What a range goes to
+// from the first one is then not read through it, and a write that stays with
+// that address misses the word at 100.
+// CHECK: module attributes
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<"0x0300000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000070000000000000000000000000000000000000000000000000000000000000000000000050000000000000000"> : tensor<110xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 100 : i16
+  %two = arith.constant 2 : i16
+  %four = arith.constant 4 : i16
+  %any = z.loadw %two[%zero]
+  %index = z.loadb %two[%any]
+  cf.br ^turn(%a : i16)
+^turn(%at: i16):
+  %0 = z.loadw %at[%index]
+  %next = z.loadw %two[%zero]
+  %more = arith.cmpi ne, %next, %zero : i16
+  cf.cond_br %more, ^turn(%next : i16), ^end
+^end:
+  %1 = z.loadw %four[%zero]
+  // CHECK: z.storew{{.*}}z.assumes = ["BOUNDS"]
+  z.storew %zero, %a[%1]
+  // CHECK: z.loadw %c100_i16{{.*}}z.out = [#z.numbers<5>]
+  %2 = z.loadw %b[%zero]
   return %zero : i16
 }
 }

@@ -81,6 +81,11 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
       return success();
     return op->emitOpError() << "needs facts in '" << name << "'";
   }
+  if (name == "z.ends") {
+    if (list && llvm::all_of(list, llvm::IsaPred<EndAttr>))
+      return success();
+    return op->emitOpError() << "needs ends in '" << name << "'";
+  }
   if (name == "z.assumes") {
     if (list && llvm::all_of(list, llvm::IsaPred<StringAttr>))
       return success();

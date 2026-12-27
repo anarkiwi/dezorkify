@@ -15,10 +15,11 @@ namespace z {
 /// The assumptions that the analysis can go without. Each has the bit of its
 /// place here in `z.needs` and `z.needs_globals`.
 constexpr llvm::StringLiteral Assumptions[] = {
-    "TABLES", "BOUNDS", "NAMED", "INTERRUPT", "REFERRED", "FOUND"};
-constexpr int8_t Found = 1 << (std::size(Assumptions) - 1);
-/// The bit of what is found without any of them but `FOUND`.
-constexpr int8_t Proven = Found << 1;
+    "TABLES", "BOUNDS", "NAMED", "INTERRUPT", "REFERRED", "FOUND", "NEXT"};
+constexpr int8_t Found = 1 << 5;
+/// The bit of what is found without any of them but `FOUND`. As a signed byte
+/// it is negative.
+constexpr int8_t Proven = int8_t(1 << std::size(Assumptions));
 
 /// The same module with the facts that were found without some assumptions.
 struct Without {

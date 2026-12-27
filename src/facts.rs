@@ -11,7 +11,7 @@ use std::{
 use thiserror::Error as ThisError;
 
 /// The version of the format that is read. A file with another major version is refused.
-const VERSION: [u32; 2] = [1, 0];
+const VERSION: [u32; 2] = [1, 1];
 /// Variables from this one are globals.
 const FIRST_GLOBAL: u8 = 16;
 const GLOBALS: usize = 256 - FIRST_GLOBAL as usize;
@@ -186,6 +186,34 @@ impl fmt::Display for Value {
     }
 }
 
+/// A table that an access is assumed to stay in, and why it ends where it does (docs/pcode.md).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableEnd {
+    /// `length`, `format`, `next` or `family`, or what a newer version has.
+    pub why: String,
+    pub start: u32,
+    /// The address after the last byte, and the least and the most that it can be.
+    pub end: u32,
+    pub least: u32,
+    pub most: u32,
+    #[serde(flatten)]
+    pub others: Others,
+}
+
+impl fmt::Display for TableEnd {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Self {
+            why,
+            start,
+            end,
+            least,
+            most,
+            ..
+        } = self;
+        write!(f, "{start} to {end} by {why}, or {least} to {most}")
+    }
+}
+
 /// A value in the file.
 #[derive(Deserialize)]
 struct Entry {
@@ -210,6 +238,8 @@ struct Fact {
     from: Vec<u32>,
     #[serde(default)]
     apart: Vec<u32>,
+    #[serde(default)]
+    ends: Vec<TableEnd>,
     targets: Option<Vec<u32>>,
     needs: Option<usize>,
     #[serde(default)]
@@ -355,6 +385,7 @@ impl Fact {
         let good = own.all(|n| in_table(n).is_some_and(is_value))
             && bases.all(|n| in_table(n).is_some())
             && self.needs.is_none_or(|n| n < needs)
+            && self.ends.iter().all(|table| table.start < table.end)
             && self.targets.as_ref().is_none_or(|all| ascends(all.iter()));
         check(good, || format!("fact {number} is none"))
     }
@@ -544,12 +575,14 @@ impl File {
             let names = all.flat_map(BTreeMap::keys).collect::<BTreeSet<_>>();
             names.into_iter().map(move |name| format!("{place}{name}"))
         }
+        let ends = self.facts.iter().flat_map(|f| &f.ends);
         names("", [&self.others].into_iter())
             .chain(names("story.", [&self.story.others].into_iter()))
             .chain(names("options.", [&self.options.others].into_iter()))
             .chain(names("needs.", self.needs.iter().map(|n| &n.others)))
             .chain(names("values.", self.values.iter().map(|v| &v.others)))
             .chain(names("facts.", self.facts.iter().map(|f| &f.others)))
+            .chain(names("facts.ends.", ends.map(|end| &end.others)))
             .chain(names("routines.", self.routines.iter().map(|r| &r.others)))
             .chain(names("globals.", [&self.globals.others].into_iter()))
             .collect()
@@ -619,6 +652,11 @@ impl<'a> Operation<'a> {
         self.all(&self.fact.apart)
     }
 
+    /// The tables that an access is assumed to stay in, if its operands can be such that it does not.
+    pub fn ends(self) -> &'a [TableEnd] {
+        &self.fact.ends
+    }
+
     /// What was assumed of it.
     pub fn assumes(self) -> &'a [String] {
         &self.fact.assumes
@@ -661,6 +699,7 @@ impl Serialize for Operation<'_> {
             results: Vec<&'a Value>,
             from: Vec<&'a Value>,
             apart: Vec<&'a Value>,
+            ends: &'a [TableEnd],
             targets: Option<&'a [u32]>,
             needs: Option<&'a Needs>,
             assumes: &'a [String],
@@ -678,6 +717,7 @@ impl Serialize for Operation<'_> {
             results: self.results(),
             from: self.from(),
             apart: self.apart(),
+            ends: self.ends(),
             targets: self.targets(),
             needs: self.needs(),
             assumes: self.assumes(),
@@ -706,6 +746,9 @@ impl fmt::Display for Operation<'_> {
             for (n, value) in all.iter().enumerate() {
                 write!(f, "\n  {what} {n}: {value}")?;
             }
+        }
+        for (n, end) in self.ends().iter().enumerate() {
+            write!(f, "\n  table {n}: {end}")?;
         }
         if let Some(targets) = self.targets() {
             let names: Vec<_> = targets.iter().map(|a| format!("r{a:x}")).collect();
