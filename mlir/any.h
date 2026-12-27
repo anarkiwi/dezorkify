@@ -72,6 +72,8 @@ public:
   Any without(Any a, int number);
   /// What the low bytes of the numbers can be, one or both.
   Any low(Any a, int bytes);
+  /// What the high bytes of the numbers can be.
+  Any high(Any a);
   /// Both sets, with each of the two bounds that `after` moves at the next
   /// limit if it is one that widens. The limits are in order.
   Any widen(Any before, Any after, llvm::ArrayRef<int> limits, bool down,

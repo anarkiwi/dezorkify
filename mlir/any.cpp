@@ -175,6 +175,15 @@ Any Sets::low(Any a, int bytes) {
                               a->few, [](int n) { return n & UINT8_MAX; })));
 }
 
+Any Sets::high(Any a) {
+  auto byte = [](int n) { return n >> 8 & UINT8_MAX; };
+  if (a && !a->few.empty())
+    return of(to_vector(map_range(a->few, byte)));
+  if (!a || (a->low < 0 && a->high >= 0))
+    return a ? range(0, UINT8_MAX, 1) : a;
+  return range(byte(a->low), byte(a->high), 1);
+}
+
 Any Sets::widen(Any before, Any after, ArrayRef<int> limits, bool down,
                 bool up) {
   Any both = join(before, after);

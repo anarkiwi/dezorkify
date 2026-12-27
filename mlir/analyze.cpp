@@ -672,8 +672,10 @@ private:
   }
   void system(z::Sys op);
   Any load(Operation *op, unsigned which, Any base, Any index, int width);
+  /// Write a value to some cells. One that is written for sure has nothing else
+  /// after that, unless the operation may not write.
   void store(Operation *op, unsigned which, Any base, Any index, int width,
-             Any value);
+             Any value, bool sure = true);
   bool staysApart(Operation *op, Any base);
   bool isGlobal(int address);
   bool isWatched(int low, int high);
@@ -1591,7 +1593,7 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
 }
 
 void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
-                     int width, Any value) {
+                     int width, Any value, bool sure) {
   auto change = [&](const Span &span, Any value) {
     int end = globals + GlobalBytes - 1;
     for (int at = std::max(span.low, globals); at <= std::min(span.last(), end);
@@ -1615,7 +1617,7 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
   if (one(base) && one(index))
     if (auto global = word(base, index)) {
       write(address(base, index), value);
-      return assign(op, *global, value, true);
+      return assign(op, *global, value, sure);
     }
   if (auto inside = inData(op, base, index, width)) {
     if (!inside->proven)
@@ -1876,7 +1878,10 @@ void Analyzer::write(const Span &span, Any value) {
         continue;
       bool same = by == 0 && width == span.width;
       bool isLow = width == 1 && by == span.width - 1;
-      made = sets.join(made, sets.low(same || isLow ? value : sets.all, width));
+      bool isHigh = width == 1 && by == 0 && !isLow;
+      made = sets.join(
+          made, isHigh ? sets.high(value)
+                       : sets.low(same || isLow ? value : sets.all, width));
     }
     if (made)
       give(getLatticeAnchor<Table>(key), made);
@@ -2640,19 +2645,30 @@ bool Analyzer::act(Operation *op) {
         return true;
       })
       .Case([&](z::Copy op) {
-        int size = std::max(std::abs(in[2]->low), std::abs(in[2]->high));
+        Any sizes = in[2];
+        int size = std::max(std::abs(sizes->low), std::abs(sizes->high));
+        if (size == 0)
+          return true;
         // Without a size it has no known end.
-        bool open = sets.with(in[2], nullptr) == sets.anywhere;
-        auto write = [&](unsigned which, Any to) {
-          if (open)
-            store(op, which, to, sets.all, 1, sets.all);
-          else
-            fill(op, which, to, size);
+        bool open = sets.with(sizes, nullptr) == sets.anywhere;
+        bool isEven = sizes->low % 2 == 0 && sizes->stride % 2 == 0;
+        auto write = [&](unsigned which, Any to, bool sure) {
+          bool clears = which == 0;
+          // A copy forwards can repeat a byte of its own, which parts words.
+          int width = isEven && (clears || sizes->low >= 0) ? 2 : 1;
+          Any cells = open ? sets.all : sets.range(0, size / width - 1, 1);
+          Any value = clears ? sets.of(0)
+                      : open ? sets.all
+                             : load(op, 0, in[0], cells, width);
+          if (value)
+            store(op, which, to, cells, width, value,
+                  sure && sizes->low == sizes->high);
         };
+        Any to = sets.without(in[1], 0);
         if (in[1]->contains(0))
-          write(0, in[0]);
-        if (Any to = sets.without(in[1], 0))
-          write(1, to);
+          write(0, in[0], !to);
+        if (to)
+          write(1, to, to == in[1]);
         return true;
       })
       .Case([&](z::Line op) {
