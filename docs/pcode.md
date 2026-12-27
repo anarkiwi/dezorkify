@@ -132,7 +132,8 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/mlir.rs`: the verifier on all lifted stories, also with slots promoted, and the examples of `mlir/tests` for what it refuses, effects and ranges | Text that MLIR does not take |
 | `tools/mutate.py`: mutations of the lift | Tests that prove nothing |
 | Later: each `InferIntRangeInterface` against the values of its operation on all bytes and on edge values | Ranges that are too narrow |
-| Later: the resources of each operation, and the effects of each summary, against the reads and writes that an observer reports. The passes of `mlir-opt` do not tell resources apart | Missing effects |
+| `tests/mlir.rs`: the resources that each operation reads and writes, against a table of their own | Missing effects |
+| Later: the effects of each summary against the reads and writes that an observer reports | Missing effects of a call |
 | The share of open effects in each story, by cause | Loss of precision |
 | All stories of the manifest with one command and no settings | Rules that fit only the stories that they were made from |
 

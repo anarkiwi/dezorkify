@@ -9,6 +9,7 @@ mod play;
 use dezorkify::{Story, disassemble, lift};
 use indicatif::ProgressIterator;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Write,
     path::Path,
@@ -64,6 +65,111 @@ fn dialect_refuses_what_has_no_meaning() {
 fn dialect_has_effects_and_ranges() {
     check("mlir/tests/effects.mlir", &["--cse"]);
     check("mlir/tests/ranges.mlir", &["--int-range-optimizations"]);
+}
+
+/// Each operation with the resources that it reads and those that it writes, by their first letters.
+/// An access by an address can be one to globals `G`, attributes `A`, links `L` and properties `P`.
+const EFFECTS: [(&str, &str, &str); 44] = [
+    ("%r = z.div %a, %a", "", ""),
+    ("%r = z.rem %a, %a", "", ""),
+    ("%r = z.lsh %a, %a", "", ""),
+    ("%r = z.ash %a, %a", "", ""),
+    ("%r = z.loadb %a[%a]", "AGLMP", ""),
+    ("%r = z.loadw %a[%a]", "AGLMP", ""),
+    ("z.storeb %a, %a[%a]", "", "AGLMP"),
+    ("z.storew %a, %a[%a]", "", "AGLMP"),
+    ("%r = z.scan %a, %a, %a, %a", "AGLMP", ""),
+    ("z.copy %a, %a, %a", "AGLMP", "AGLMP"),
+    ("%r = z.get 16", "G", ""),
+    ("z.set 16, %a", "", "G"),
+    ("z.push %a", "F", "F"),
+    ("%r = z.pop", "F", "F"),
+    ("%r = z.getvar %a", "FG", ""),
+    ("z.setvar %a, %a", "", "FG"),
+    ("%r = z.attr %a[%a]", "A", ""),
+    ("z.setattr %a[%a], true", "A", "A"),
+    ("%r = z.parent %a", "L", ""),
+    ("%r = z.sibling %a", "L", ""),
+    ("%r = z.child %a", "L", ""),
+    ("z.insert %a, %a", "L", "L"),
+    ("z.remove %a", "L", "L"),
+    ("%r = z.prop %a[%a]", "P", ""),
+    ("%r = z.propaddr %a[%a]", "P", ""),
+    ("%r = z.propnext %a[%a]", "P", ""),
+    ("%r = z.proplen %a", "AGLMP", ""),
+    ("z.setprop %a[%a], %a", "P", "P"),
+    ("%r = z.dispatch %a(%a) []", "AGILMOPR", "AGILMOPR"),
+    ("%r = z.arguments", "F", ""),
+    ("%r = z.catch", "F", ""),
+    ("%r, %l = z.line %a, %a, %a, %s", "AGILMP", "AGILMOP"),
+    ("%r, %l = z.key %a, %s", "I", "IO"),
+    ("%r = z.random %a", "R", "R"),
+    ("z.print char(%a)", "AGLMP", "AGLMOP"),
+    ("z.sys \"erase_window\"(%a)", "O", "O"),
+    ("z.sys \"show_status\"() reads", "AGLMOP", "O"),
+    ("%r = z.sys \"get_cursor\"(%a) writes -> i16", "O", "AGLMOP"),
+    (
+        "%r = z.sys \"save\"() reads writes -> i16",
+        "AGLMOP",
+        "AGLMOP",
+    ),
+    ("z.throw %a, %a", "", ""),
+    ("z.jump 100[%a]", "", ""),
+    ("z.stop quit", "", ""),
+    ("z.stop restart", "", ""),
+    ("z.stop fault", "", ""),
+];
+
+#[test]
+fn operations_have_the_effects_of_their_instructions() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("effects.mlir");
+    let functions = EFFECTS.map(|(text, ..)| {
+        let ends = ["z.throw", "z.jump", "z.stop"].map(|end| text.starts_with(end));
+        let end = if ends.contains(&true) { "" } else { "return" };
+        move |n: usize| format!("func.func @f{n}(%a: i16, %s: i1) {{ {text}\n{end} }}\n")
+    });
+    let functions = functions.iter().zip(0..).map(|(function, n)| function(n));
+    std::fs::write(&path, functions.collect::<String>()).unwrap();
+    let mut command = mlir_opt();
+    command.args(["--test-side-effects", "-o", "/dev/null"]);
+    let found = command.arg(&path).output().unwrap();
+    let remarks = String::from_utf8(found.stderr).unwrap();
+    assert!(found.status.success(), "{remarks}");
+    let mut effects: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
+    for remark in remarks.lines() {
+        let Some((place, what)) = remark.split_once(": remark: found an instance of '") else {
+            continue;
+        };
+        let line = place.rsplit(':').nth(1).unwrap().parse().unwrap();
+        let (kind, resource) = what.split_once("' on resource '").unwrap();
+        effects
+            .entry((line, kind))
+            .or_default()
+            .insert(&resource[..1]);
+    }
+    for (n, (text, reads, writes)) in EFFECTS.iter().enumerate() {
+        let mut of = |kind| effects.remove(&(2 * n + 1, kind)).unwrap_or_default();
+        let found = ["read", "write"].map(|kind| of(kind).into_iter().collect::<String>());
+        assert_eq!(found, [*reads, *writes], "{text}");
+    }
+    assert!(effects.is_empty(), "{effects:?}");
+
+    let table = std::fs::read_to_string("mlir/Z.td").unwrap();
+    let definitions = table.split("\ndef ").skip(1);
+    let definitions = definitions.filter(|d| !d.contains("I32EnumAttr<"));
+    let names = definitions.filter_map(|d| {
+        let (_, class) = d.split_once(':')?;
+        let (class, rest) = class.split_once('<')?;
+        let name = rest.trim_start().strip_prefix('"')?.split('"').next()?;
+        (class.trim() != "Resource").then_some(name)
+    });
+    let names: BTreeSet<&str> = names.collect();
+    let tested = EFFECTS.map(|(text, ..)| {
+        let (_, name) = text.split_once("z.").unwrap();
+        name.split([' ', '(']).next().unwrap()
+    });
+    assert_eq!(names, tested.into(), "an operation has no row");
 }
 
 /// Lift a story, and verify it as it is, as it is printed again, and without slots.
