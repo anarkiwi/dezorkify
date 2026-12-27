@@ -12,10 +12,11 @@ mod world;
 
 use dezorkify::{
     Facts, Story,
-    idioms::{Extent, Grammar, Line, Verb},
+    idioms::{Extent, Grammar, Line, Verb, Wanted},
     interpret,
 };
 use serde_json::{Value as Json, json};
+use std::collections::BTreeSet;
 use world::{LINE, PARSE, World, no_facts};
 
 /// Where the parser keeps the numbers of the verb and of both prepositions.
@@ -411,6 +412,34 @@ fn lines_are_what_happens_in_play() {
         assert_eq!(played.wrong, [""; 0]);
         assert_eq!(played.nouns, ["lamp", "rock"]);
         assert_eq!((played.forms, played.agree, played.acted), ((6, 6), 9, 9));
+    }
+}
+
+#[test]
+fn attributes_are_what_the_parser_tests_in_play() {
+    let nouns = ["lamp", "rock"].map(String::from);
+    for (short, choose) in [(false, FIXED), (true, SHORT)] {
+        let story = story(&world(5, choose), short);
+        let right = interpreted(&story, &no_facts(&story));
+        let wants = |change: fn(&mut Wanted)| {
+            let mut grammar = right.clone();
+            let lines = grammar.verbs.iter_mut().flat_map(|verb| &mut verb.lines);
+            lines.flat_map(|line| &mut line.attributes).for_each(change);
+            grammar::wants(story.bytes(), &grammar, &[], &nouns)
+        };
+        let shown = wants(|_| {});
+        assert_eq!(shown.wrong, BTreeSet::new());
+        // The 5 of the first verb is in a line that a later one takes the place of, and nothing is
+        // looked for with attribute 0.
+        let number = |at: &u32| story.bytes()[*at as usize];
+        assert_eq!(
+            shown.seen.iter().map(number).collect::<Vec<_>>(),
+            [7, 9, 5, 9]
+        );
+        assert!(shown.read.is_superset(&shown.seen) && shown.all.len() > shown.read.len());
+        assert!(!wants(|wanted| wanted.number += 1).wrong.is_empty());
+        let other = |wanted: &mut Wanted| wanted.place = wanted.place.map(|place| 3 - place);
+        assert!(!wants(other).wrong.is_empty());
     }
 }
 

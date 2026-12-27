@@ -828,6 +828,12 @@ CHANGES = [
     ("nothing counts", GRAMMAR, "| Op::DecChk => true", "| Op::DecChk => false"),
     ("no object is looked for", GRAMMAR, "last.unwrap_or(0) as u16", "0"),
     ("any attribute is wanted", GRAMMAR, "whole.can_test(pc, read.value)", "true"),
+    (
+        "an attribute is for the other object",
+        GRAMMAR,
+        "looks.insert(*call, place);",
+        "looks.insert(*call, 3 - place);",
+    ),
     ("any word is a routine", GRAMMAR, "whole.is_routine(address)", "true"),
     (
         "a stack of the story has nothing",
