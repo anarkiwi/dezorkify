@@ -53,7 +53,8 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
     shape.set(at);
     at += 1 + 2 * byteAt(at);
     ++count;
-    // Numbers descend, and 0 ends the table.
+    // The search for a property goes to 0 or to the first number that is not
+    // greater. So one that comes after a lesser number is never found.
     for (int before = defaults + 1;;) {
       if (at + 2 >= end)
         return false;
@@ -61,9 +62,8 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
       shape.set(at++);
       if (old ? byte == 0 : number == 0)
         break;
-      if (number == 0 || number >= before)
+      if (number == 0)
         return false;
-      before = number;
       int length = old ? (byte >> 5) + 1 : (byte >> 6) + 1;
       if (!old && byte & 0x80) {
         length = byteAt(at) & 63;
@@ -72,7 +72,10 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
       }
       if (at + length >= end)
         return false;
-      cells.push_back({at, std::min(length, 2), count, number});
+      if (number < before) {
+        cells.push_back({at, std::min(length, 2), count, number});
+        before = number;
+      }
       at += length;
     }
   }

@@ -812,6 +812,37 @@ func.func @start() -> i16 {
 
 // -----
 
+// Object 1 has property 7 after property 5, where the search for it does not
+// come. So it has the default.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 37, 1, 0, 7, 3, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<2>]}
+  // PROVEN: z.prop{{.*}}{z.in = [#z.numbers<1>, #z.numbers<7>]}
+  %0 = z.prop %one[%seven]
+  // CHECK: z.propaddr{{.*}}z.out = [#z.numbers<0>]}
+  %1 = z.propaddr %one[%seven]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<256>]}
+  %2 = z.prop %one[%five]
+  return %2 : i16
+}
+}
+
+// -----
+
 // Writes to the bytes of properties. One that is a byte has the low byte.
 // CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
 module attributes {z.version = 3 : i32, z.entry = @start,

@@ -198,6 +198,7 @@ CHANGES = [
     ("a high byte is a low one", ANALYSIS, "by == span.width - 1;", "by >= 0;"),
     ("a low byte can be anything", ANALYSIS, "by == span.width - 1;", "false;"),
     ("words overlap only from their start", ANALYSIS, "int by = 1 - width;", "int by = 0;"),
+    ("a search goes on after a lesser number", OBJECTS, "if (number < before) {", "if (true) {"),
     ("steps have nothing in common", ANALYSIS, "std::gcd(step, span.step)", "1"),
     ("a store to a range is lost", ANALYSIS, "write(*where, value);", "(void)value;"),
     ("a range is written on its way", ANALYSIS, "if (where && !defer())", "if (where)"),
