@@ -55,6 +55,8 @@ public:
         truth(of({0, 1})) {}
   /// The packed addresses of routines and the addresses of properties.
   void setAddresses(llvm::DenseSet<int> all) { addresses = std::move(all); }
+  /// An address in memory that cannot change, which a loop was run to.
+  void addAddress(int number) { addresses.insert(number); }
   /// Numbers that are addresses themselves, if they can be.
   Any of(llvm::ArrayRef<int> numbers);
   Any of(llvm::ArrayRef<int> numbers, Any from);

@@ -2156,3 +2156,531 @@ func.func @start() -> i16 {
   return %1 : i16
 }
 }
+
+// -----
+
+// Two tables whose first byte is the number of their words. Each pointer goes with
+// the count of its own table, so nothing after the end of one is read. It comes from the starts of both.
+// CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 2, 0, 8, 0, 9,
+        0, 99]> : tensor<74xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  %any = z.random %most
+  %any.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %any.is, ^enter(%a : i16), ^enter(%b : i16)
+^enter(%table: i16):
+  %count = z.loadb %table[%zero]
+  %first = arith.addi %table, %one : i16
+  cf.br ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<7, 8, 9>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left : i16, i16), ^end
+^end:
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<64, 67>, unit], z.assumes = ["BOUNDS"]
+  %far = arith.muli %any, %any : i16
+  z.storew %one, %p[%far]
+  return %p : i16
+}
+}
+
+// -----
+
+// The same where the tables can be written to.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 80 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 2, 0, 8, 0, 9,
+        0, 99]> : tensor<74xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  %any = z.random %most
+  %any.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %any.is, ^enter(%a : i16), ^enter(%b : i16)
+^enter(%table: i16):
+  %count = z.loadb %table[%zero]
+  %first = arith.addi %table, %one : i16
+  cf.br ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left : i16, i16), ^end
+^end:
+  return %p : i16
+}
+}
+
+// -----
+
+// A start of 0 is for no table, which a test before the loop says. The loop has its
+// own test at the top, and is left where a value is found of which nothing is known.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 2, 0, 8, 0, 9,
+        0, 99]> : tensor<74xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  %any = z.random %most
+  %first.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %first.is, ^enter(%a : i16), ^other
+^other:
+  %second.is = arith.cmpi eq, %any, %two : i16
+  cf.cond_br %second.is, ^enter(%b : i16), ^enter(%zero : i16)
+^enter(%table: i16):
+  %none = arith.cmpi eq, %table, %zero : i16
+  cf.cond_br %none, ^none, ^some
+^none:
+  return %zero : i16
+^some:
+  %count = z.loadb %table[%zero]
+  %first = arith.addi %table, %one : i16
+  cf.br ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: arith.cmpi{{.*}}{z.in = [#z.numbers<0, 1, 2>, #z.numbers<0>]
+  %done = arith.cmpi eq, %n, %zero : i16
+  cf.cond_br %done, ^none, ^look
+^look:
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 67, 68, 70, 72>, #z.numbers<0>]
+  %word = z.loadw %p[%zero]
+  %sought = z.random %most
+  %found = arith.cmpi eq, %word, %sought : i16
+  cf.cond_br %found, ^found, ^step
+^found:
+  // CHECK: return{{.*}}{z.in = [#z.numbers<65, 67, 68, 70, 72>]}
+  return %p : i16
+^step:
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  cf.br ^turn(%next, %left : i16, i16)
+}
+}
+
+// -----
+
+// The edges to the loop have tests themselves, one of the start and one of the count
+// that is read there. An unknown count is no count.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 2, 0, 8, 0, 9,
+        0, 0, 99]> : tensor<75xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  %c = arith.constant 72 : i16
+  %any = z.random %most
+  %first.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %first.is, ^enter(%a : i16), ^other
+^other:
+  %second.is = arith.cmpi eq, %any, %two : i16
+  cf.cond_br %second.is, ^enter(%b : i16), ^enter(%c : i16)
+^enter(%table: i16):
+  %count = z.loadb %table[%zero]
+  %first = arith.addi %table, %one : i16
+  %empty = arith.cmpi eq, %count, %zero : i16
+  cf.cond_br %empty, ^unknown(%first, %any : i16, i16),
+             ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<7, 8, 9>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left : i16, i16), ^end
+^end:
+  return %zero : i16
+^unknown(%q: i16, %m: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %word.q = z.loadw %q[%zero]
+  %next.q = arith.addi %q, %two : i16
+  %left.m = arith.subi %m, %one : i16
+  %more.m = arith.cmpi sgt, %left.m, %zero : i16
+  cf.cond_br %more.m, ^unknown(%next.q, %left.m : i16, i16), ^tested(%first : i16)
+^tested(%r: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %word.r = z.loadw %r[%zero]
+  %next.r = arith.addi %r, %two : i16
+  %stop = z.random %most
+  %more.r = arith.cmpi sgt, %stop, %one : i16
+  cf.cond_br %more.r, ^tested(%next.r : i16), ^end
+}
+}
+
+// -----
+
+// As many turns as a set has numbers, and one more.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]> : tensor<64xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 16 : i16
+  %over = arith.constant 17 : i16
+  %a = arith.constant 64 : i16
+  cf.br ^few(%a, %most : i16, i16)
+^few(%few.p: i16, %few.n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94>, #z.numbers<0>]
+  %few.word = z.loadw %few.p[%zero]
+  %few.next = arith.addi %few.p, %two : i16
+  %few.left = arith.subi %few.n, %one : i16
+  %few.more = arith.cmpi sgt, %few.left, %zero : i16
+  cf.cond_br %few.more, ^few(%few.next, %few.left : i16, i16), ^then
+^then:
+  cf.br ^many(%a, %over : i16, i16)
+^many(%many.p: i16, %many.n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]
+  %many.word = z.loadw %many.p[%zero]
+  %many.next = arith.addi %many.p, %two : i16
+  %many.left = arith.subi %many.n, %one : i16
+  %many.more = arith.cmpi sgt, %many.left, %zero : i16
+  cf.cond_br %many.more, ^many(%many.next, %many.left : i16, i16), ^end
+^end:
+  return %zero : i16
+}
+}
+
+// -----
+
+// More pointers than a set has numbers. They are kept, as they are addresses in
+// memory that cannot change. Numbers that are not are a range.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 112 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 5, 0, 5, 0, 5, 0,
+        5, 0, 5, 0, 5, 99, 99, 99, 6, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 99,
+        99, 99, 6, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 99, 99, 99]> : tensor<112xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %three = arith.constant 3 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 80 : i16
+  %c = arith.constant 96 : i16
+  %d = arith.constant 1000 : i16
+  %e = arith.constant 2000 : i16
+  %sixteen = arith.constant 16 : i16
+  %any = z.random %most
+  %first.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %first.is, ^enter(%a, %d : i16, i16), ^other
+^other:
+  %second.is = arith.cmpi eq, %any, %two : i16
+  cf.cond_br %second.is, ^enter(%b, %d : i16, i16), ^enter(%c, %e : i16, i16)
+^enter(%table: i16, %from: i16):
+  %count = z.loadb %table[%zero]
+  %first = arith.addi %table, %one : i16
+  cf.br ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 67, 69, 71, 73, 75, 81, 83, 85, 87, 89, 91, 97, 99, 101, 103, 105, 107>, #z.numbers<0>], z.out = [#z.numbers<5>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left : i16, i16), ^then
+^then:
+  %to = arith.addi %from, %sixteen : i16
+  cf.br ^step(%from : i16)
+^step(%i: i16):
+  // CHECK: arith.addi{{.*}}{z.in = [#z.range<1000 to 2015 by 1>, #z.numbers<1>]
+  %i.next = arith.addi %i, %one : i16
+  %i.more = arith.cmpi ne, %i.next, %to : i16
+  cf.cond_br %i.more, ^step(%i.next : i16), ^end
+^end:
+  return %p : i16
+}
+}
+
+// -----
+
+// What the first pointer starts from says nothing of the count, and what the others
+// start from nothing of the first.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 2, 0, 8, 0, 9,
+        0, 99]> : tensor<74xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  %c = arith.constant 70 : i16
+  %any = z.random %most
+  %any.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %any.is, ^other(%a : i16), ^other(%c : i16)
+^other(%lone: i16):
+  %some = z.random %most
+  %some.is = arith.cmpi eq, %some, %one : i16
+  cf.cond_br %some.is, ^enter(%a : i16), ^enter(%b : i16)
+^enter(%table: i16):
+  %count = z.loadb %table[%zero]
+  %first = arith.addi %table, %one : i16
+  cf.br ^turn(%lone, %first, %count : i16, i16, i16)
+^turn(%q: i16, %p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %0 = z.loadw %q[%zero]
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<7, 8, 9>]}
+  %word = z.loadw %p[%zero]
+  %next.q = arith.addi %q, %two : i16
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next.q, %next, %left : i16, i16, i16), ^end
+^end:
+  return %p : i16
+}
+}
+
+// -----
+
+// An entry of a table has two bytes, or three if the first is 1. A loop in the turn
+// counts to a number that is not told.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 10, 11, 0, 20, 1,
+        30, 31, 99, 99, 99]> : tensor<76xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %three = arith.constant 3 : i16
+  %a = arith.constant 64 : i16
+  %count = z.loadb %a[%zero]
+  %first = arith.addi %a, %one : i16
+  cf.br ^turn(%first, %count, %zero : i16, i16, i16)
+^turn(%p: i16, %n: i16, %last: i16):
+  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<0, 1>]}
+  %kind = z.loadb %p[%zero]
+  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<1>], z.out = [#z.numbers<10, 20, 30>]}
+  %value = z.loadb %p[%one]
+  %long = arith.cmpi eq, %kind, %one : i16
+  cf.cond_br %long, ^long, ^short
+^long:
+  %after = arith.addi %p, %three : i16
+  cf.br ^step(%after : i16)
+^short:
+  %near = arith.addi %p, %two : i16
+  cf.br ^step(%near : i16)
+^step(%next: i16):
+  cf.br ^inner(%zero : i16)
+^inner(%k: i16):
+  %k.next = arith.addi %k, %one : i16
+  %k.more = arith.cmpi slt, %k.next, %three : i16
+  cf.cond_br %k.more, ^inner(%k.next : i16), ^ends
+^ends:
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left, %k.next : i16, i16, i16), ^end
+^end:
+  // CHECK: return{{.*}}{z.in = [#z.numbers<0, 3>]}
+  return %last : i16
+}
+}
+
+// -----
+
+// The count is that of the table before, which the table of this time does not tell.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 7, 1, 0, 8, 0, 9,
+        0, 99]> : tensor<74xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  cf.br ^outer(%a : i16)
+^outer(%before: i16):
+  %any = z.random %most
+  %any.is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %any.is, ^enter(%a : i16), ^enter(%b : i16)
+^enter(%table: i16):
+  %count = z.loadb %before[%zero]
+  %first = arith.addi %table, %one : i16
+  cf.br ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  // CHECK: arith.subi{{.*}}{z.in = [#z.numbers<1, 2>, #z.numbers<1>]
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left : i16, i16), ^again
+^again:
+  cf.cond_br %any.is, ^outer(%table : i16), ^end
+^end:
+  return %p : i16
+}
+}
+
+// -----
+
+// No run comes over the edge with the first table, so nothing is known of its
+// start. The loop starts with the other one.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 2, 0, 8, 0, 9,
+        0, 99]> : tensor<74xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %most = arith.constant 32767 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 67 : i16
+  %any = z.random %most
+  %never = arith.cmpi eq, %zero, %one : i16
+  cf.cond_br %never, ^other, ^some
+^other:
+  %none = z.random %b
+  %none.count = z.loadb %none[%zero]
+  cf.br ^turn(%none, %none.count : i16, i16)
+^some:
+  %count = z.loadb %b[%zero]
+  %first = arith.addi %b, %one : i16
+  cf.br ^turn(%first, %count : i16, i16)
+^turn(%p: i16, %n: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<68, 70>, #z.numbers<0>], z.out = [#z.numbers<8, 9>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %left = arith.subi %n, %one : i16
+  %more = arith.cmpi sgt, %left, %zero : i16
+  cf.cond_br %more, ^turn(%next, %left : i16, i16), ^end
+^end:
+  return %p : i16
+}
+}
+
+// -----
+
+// The end of the loop is in a global, which has a later one when the loop comes again.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 8, 0, 9, 0, 99]> : tensor<72xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %two = arith.constant 2 : i16
+  %a = arith.constant 64 : i16
+  %b = arith.constant 66 : i16
+  %c = arith.constant 70 : i16
+  z.set 16, %b
+  cf.br ^turn(%a : i16)
+^turn(%p: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64, 66, 68>, #z.numbers<0>], z.out = [#z.numbers<7, 8, 9>]}
+  %word = z.loadw %p[%zero]
+  %next = arith.addi %p, %two : i16
+  %end = z.get 16
+  %more = arith.cmpi slt, %next, %end : i16
+  cf.cond_br %more, ^turn(%next : i16), ^again
+^again:
+  z.set 16, %c
+  cf.br ^turn(%a : i16)
+}
+}

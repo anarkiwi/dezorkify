@@ -15,6 +15,7 @@
 #include "any.h"
 #include "basis.h"
 #include "facts.h"
+#include "loops.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -125,6 +126,10 @@ public:
   using Tracked::Tracked;
   void print(raw_ostream &os) const override { os << "known"; }
   Any any = nullptr;
+  /// What the runs of a loop give for an argument of its header, if they tell
+  /// it. It is less than what comes over the edges.
+  std::optional<Any> run;
+  Any value() const { return run.value_or(any); }
 };
 
 /// All that is written to the properties with a number.
@@ -564,10 +569,11 @@ private:
   Any limit(Any any, Value value, Value test, bool holds);
   Any compared(Any any, arith::CmpIPredicate how, Any other);
   ArrayRef<Test> testsOf(Block *block, Value value);
-  Any compute(Operation *op, ArrayRef<Any> operands);
-  Any numbersOf(Operation *op, ArrayRef<Any> operands);
+  Any compute(Operation *op, ArrayRef<Any> operands, bool grows = true);
+  Any numbersOf(Operation *op, ArrayRef<Any> operands, bool grows);
   void widen(Operation *op, MutableArrayRef<Any> in);
   Any computeRange(Operation *op, ArrayRef<Any> operands);
+  void run(Block *block);
 
   // Operations. They return whether the run goes on after them.
   bool step(Operation *op);
@@ -750,6 +756,10 @@ private:
   // Addresses.
   std::optional<Span> span(Any base, Any index, int width);
   Any inFile(const Span &span);
+  /// Whether nothing can write there.
+  bool isFixed(const Span &span) const {
+    return span.low >= dynamicEnd && span.last() < staticEnd;
+  }
   Any initial(unsigned function, unsigned local);
   std::optional<unsigned> globalOf(Operation *op);
   Any resultOf(Operation *op);
@@ -768,6 +778,13 @@ private:
   std::optional<z::Objects> objects;
   DominanceInfo dominance;
   std::unique_ptr<Cycles> cycles;
+  /// The loop of each header, and for each of its roots the arguments that the
+  /// runs do not tell.
+  struct Runs {
+    z::Loop loop;
+    SmallVector<llvm::BitVector, 1> open;
+  };
+  DenseMap<Block *, Runs> loops;
 
   int version = 5, dynamicEnd = 0, staticEnd = 0, globals = 0;
   std::vector<char> bytes;
@@ -940,6 +957,14 @@ LogicalResult Analyzer::initialize(Operation *top) {
     if (auto found = packed.find(wordAt(address)); found != packed.end())
       all->named.set(found->second);
 
+  for (func::FuncOp function : functions)
+    for (Block &block : function.getBody())
+      if (z::Loop loop(&block, dominance); loop) {
+        llvm::BitVector none(block.getNumArguments());
+        SmallVector<llvm::BitVector, 1> open(loop.roots().size(), none);
+        loops.try_emplace(&block, Runs{std::move(loop), std::move(open)});
+      }
+
   // Each routine comes after those that it calls, but for recursion.
   llvm::BitVector seen(functions.size());
   std::function<void(unsigned)> sort = [&](unsigned number) {
@@ -1044,7 +1069,7 @@ bool Analyzer::assume(Operation *op, StringRef what) {
 
 /// What a value can be in the block that is visited.
 Any Analyzer::at(Value value) {
-  Any any = read<Known>(value)->any;
+  Any any = read<Known>(value)->value();
   for (auto [test, holds] : testsOf(here->getBlock(), value))
     any = limit(any, value, test, holds);
   return any;
@@ -1128,9 +1153,9 @@ Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
       how = arith::invertPredicate(how);
     Value lhs = compare.getLhs(), rhs = compare.getRhs();
     if (lhs == value)
-      any = compared(any, how, read<Known>(rhs)->any);
+      any = compared(any, how, read<Known>(rhs)->value());
     if (rhs == value)
-      any = compared(any, swapped(how), read<Known>(lhs)->any);
+      any = compared(any, swapped(how), read<Known>(lhs)->value());
     return any;
   }
   if (!isa_and_present<arith::OrIOp, arith::AndIOp>(op) ||
@@ -1160,7 +1185,7 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
       const Limits *tests = cycles->limits(op->getResult(0));
       llvm::for_each(tests->numbers, bound);
       for (Value value : tests->values)
-        if (Any any = get<Known>(value)->any)
+        if (Any any = get<Known>(value)->value())
           bound(any->low), bound(any->high);
       llvm::sort(limits);
     }
@@ -1181,8 +1206,8 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
 
 /// The result of arithmetic, which is computed from the addresses that are
 /// added to or masked. All else gives counts and offsets.
-Any Analyzer::compute(Operation *op, ArrayRef<Any> operands) {
-  Any made = numbersOf(op, operands), from = nullptr;
+Any Analyzer::compute(Operation *op, ArrayRef<Any> operands, bool grows) {
+  Any made = numbersOf(op, operands, grows), from = nullptr;
   if (!made)
     return made;
   if (isa<arith::AddIOp, arith::AndIOp, arith::OrIOp>(op))
@@ -1192,12 +1217,13 @@ Any Analyzer::compute(Operation *op, ArrayRef<Any> operands) {
   return sets.with(made, from);
 }
 
-/// The numbers of a result. In a cycle its operands are widened.
-Any Analyzer::numbersOf(Operation *op, ArrayRef<Any> operands) {
+/// The numbers of a result. Operands that grow in a cycle are widened, but not
+/// those of one turn.
+Any Analyzer::numbersOf(Operation *op, ArrayRef<Any> operands, bool grows) {
   SmallVector<Any, 2> in(operands);
   if (llvm::is_contained(in, nullptr))
     return nullptr;
-  if (cycles->limits(op->getResult(0)))
+  if (grows && cycles->limits(op->getResult(0)))
     widen(op, in);
   if (in.size() != 2)
     return computeRange(op, in);
@@ -1295,6 +1321,55 @@ Any Analyzer::computeRange(Operation *op, ArrayRef<Any> in) {
 }
 
 //===----------------------------------------------------------------------===//
+// Loops
+//===----------------------------------------------------------------------===//
+
+/// Run the loop that starts with a block, if there is one. An argument that the
+/// runs tell is that, and any other is what comes over the edges.
+void Analyzer::run(Block *block) {
+  auto found = loops.find(block);
+  if (found == loops.end())
+    return;
+  auto &[loop, opens] = found->second;
+  // Only memory that cannot change is read for one of the runs.
+  auto compute = [&](Operation *op, ArrayRef<Any> in) -> Any {
+    if (!isa<z::Loadb, z::Loadw>(op))
+      return this->compute(op, in, false);
+    int width = isa<z::Loadw>(op) ? 2 : 1;
+    int at = uint16_t(in[0]->low + width * in[1]->low);
+    Span span{at, at, 0, width};
+    bool one = in[0]->low == in[0]->high && in[1]->low == in[1]->high;
+    return one && isFixed(span) ? inFile(span) : nullptr;
+  };
+  auto known = [&](Value value) { return read<Known>(value)->value(); };
+  SmallVector<std::optional<Any>> told(block->getNumArguments());
+  for (auto [root, open] : llvm::zip(loop.roots(), opens)) {
+    if (open.all())
+      continue;
+    auto tuples = loop.run(root, sets, {known, compute}, open);
+    for (auto [n, any] : llvm::enumerate(told)) {
+      if (any || open.test(n))
+        continue;
+      for (const z::Loop::Tuple &tuple : tuples)
+        if (int at = uint16_t(tuple[n]->low); isFixed({at, at, 0, 1}))
+          sets.addAddress(tuple[n]->low);
+      any = nullptr;
+      for (const z::Loop::Tuple &tuple : tuples)
+        any = sets.join(*any, tuple[n]);
+    }
+  }
+  for (auto [argument, any] : llvm::zip(block->getArguments(), told)) {
+    Known *state = get<Known>(argument);
+    Any before = state->value(), run = state->run.value_or(nullptr);
+    if (any)
+      state->run = sets.join(run, *any);
+    else
+      state->any = sets.join(state->any, run), state->run.reset();
+    change(state, state->value() != before);
+  }
+}
+
+//===----------------------------------------------------------------------===//
 // Addresses
 //===----------------------------------------------------------------------===//
 
@@ -1322,13 +1397,13 @@ Any Analyzer::inFile(const Span &span) {
   return made = sets.of(numbers);
 }
 
-/// All pairs of numbers, where a set that has more than a few stays whole.
+/// All pairs of numbers, where a set whose numbers are not known stays whole.
 template <typename Do> static void each(z::Sets &sets, Any a, Any b, Do &&act) {
   auto parts = [&](Any any) {
     SmallVector<Any> made;
-    for (int number : any->few)
+    for (int number : any->all())
       made.push_back(sets.of(number));
-    return any->few.empty() ? SmallVector<Any>{any} : made;
+    return made.empty() ? SmallVector<Any>{any} : made;
   };
   SmallVector<Any> second = parts(b);
   for (Any m : parts(a))
@@ -1407,7 +1482,7 @@ std::optional<Analyzer::Inside> Analyzer::inData(Operation *op, Any base,
 
 /// What an access to some addresses gives, or null if that is not known.
 Any Analyzer::content(Operation *op, const Span &span, Any from) {
-  if (span.low >= dynamicEnd && span.last() < staticEnd)
+  if (isFixed(span))
     return inFile(span);
   return span.low >= HeaderBytes && span.last() < dynamicEnd
              ? table(op, span, from)
@@ -2660,6 +2735,7 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
     settle();
     return success();
   }
+  run(point->getBlock());
   for (Operation &op : *point->getBlock())
     if (!step(&op))
       break;

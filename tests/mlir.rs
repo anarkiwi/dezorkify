@@ -686,6 +686,28 @@ fn a_table_that_is_written_from_elsewhere_is_named() {
     assert_eq!(opened("a line", &story, &code), [21]);
 }
 
+/// A pointer that is stepped through one of some tables is at one of their entries, if they cannot
+/// change. All facts hold, there or in dynamic memory.
+#[test]
+fn a_pointer_stays_in_the_tables_that_it_is_stepped_through() {
+    let all: Vec<_> = (0..40u64).flat_map(|n| [(n, true), (n, false)]).collect();
+    all.into_par_iter().progress().for_each(|(seed, fixed)| {
+        let version = 3 + (seed % 6) as u8;
+        let (bytes, addresses, words) = make::tables(version, seed, fixed);
+        let story = Story::new(bytes).unwrap();
+        let (held, open) = hold("tables", &story, false, 10_000, &LINES);
+        assert!(held > 400 && open.is_empty(), "{seed}: {held}");
+        let facts = analyze(&Module::new(&story, &[], false).text, &BTreeSet::new());
+        let loads = &facts.routines[&format!("r{:x}", make::SINGLE)];
+        let load = loads.iter().rfind(|f| f.name == "z.loadw").unwrap();
+        if fixed {
+            let found = [&load.operands[0], &load.results[0]];
+            let found = found.map(|known| BTreeSet::from_iter(known.values()));
+            assert_eq!(found, [addresses, words], "{seed}");
+        }
+    });
+}
+
 /// An attribute of what is no object is in a property, as the address of an entry wraps. No fact holds
 /// after that, so there is nothing to compare.
 #[test]
@@ -855,7 +877,14 @@ fn needs_are_those_of_separate_runs() {
             make::random_story(version, seed),
         )
     });
-    let all: Vec<_> = fixtures.chain(random).collect();
+    let tables = (0..12u64).map(|seed| {
+        let version = 3 + (seed % 6) as u8;
+        (
+            format!("tables {seed} {version}"),
+            make::tables(version, seed, seed < 6).0,
+        )
+    });
+    let all: Vec<_> = fixtures.chain(random).chain(tables).collect();
     let all = all.into_par_iter().progress().map(|(name, bytes)| {
         let found = needs_hold(&name, &Story::new(bytes).unwrap(), "globals=true", None);
         println!("{name}: {found:?}");

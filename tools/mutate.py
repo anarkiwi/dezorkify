@@ -21,6 +21,7 @@ ANALYSIS = Path("mlir/analyze.cpp")
 SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
 BASIS = Path("mlir/basis.cpp")
+LOOPS = Path("mlir/loops.cpp")
 DIALECT = Path("mlir/z.cpp")
 DESCENT = Path("src/descend.rs")
 AUDIT = Path("src/audit.rs")
@@ -478,6 +479,102 @@ CHANGES = [
         ANALYSIS,
         "if (!writing || which >= op->getNumOperands())",
         "if (!writing)",
+    ),
+    (
+        "a value that depends on itself is run",
+        LOOPS,
+        "Any any = values[value] = facts.known(value);",
+        "Any any = facts.known(value);",
+    ),
+    (
+        "a merge before a loop is of the same time",
+        LOOPS,
+        "if (!dominance.properlyDominates(header, block))\n        return any;",
+        "",
+    ),
+    ("a merge in a turn takes all edges", LOOPS, "if (reaches(edge, fork))", ""),
+    (
+        "a turn goes both ways",
+        LOOPS,
+        "return test && test->contains(edge.second == 0);",
+        "return test;",
+    ),
+    (
+        "only the test at the end of a turn counts",
+        LOOPS,
+        "if (!takes(edgesTo(block).front()))\n          return false;",
+        "(void)block;",
+    ),
+    ("a test before a loop does not count", LOOPS, "edge, nullptr);", "edge, edge.first);"),
+    (
+        "a loop runs from one value",
+        LOOPS,
+        "else if (!matchPattern(value, m_Constant()))",
+        "else if (!matchPattern(value, m_Constant()) && starts.empty())",
+    ),
+    (
+        "a run is made only once",
+        ANALYSIS,
+        "return read<Known>(value)->value(); };",
+        "return get<Known>(value)->value(); };",
+    ),
+    (
+        "no loop starts without its root",
+        LOOPS,
+        "if (all && all->few.empty()) {",
+        "if (!all || all->few.empty()) {",
+    ),
+    (
+        "a loop has one turn less",
+        LOOPS,
+        "tuples.size() == Sets::Few",
+        "tuples.size() + 1 == Sets::Few",
+    ),
+    ("a loop has one turn more", LOOPS, "tuples.size() == Sets::Few", "tuples.size() > Sets::Few"),
+    ("one of several numbers is told", LOOPS, "tuple[n]->low != tuple[n]->high", "false"),
+    (
+        "nothing is told if one argument is not",
+        LOOPS,
+        "run(root, sets, facts, open);",
+        "found;",
+    ),
+    (
+        "a run comes from no table",
+        LOOPS,
+        "sets.of(number, all->from)",
+        "sets.of(number, nullptr)",
+    ),
+    ("a run reads what can change", ANALYSIS, "one && isFixed(span)", "one"),
+    ("a run reads one of some addresses", ANALYSIS, "one && isFixed(span)", "isFixed(span)"),
+    (
+        "a run widens",
+        ANALYSIS,
+        "return this->compute(op, in, false);",
+        "return this->compute(op, in, true);",
+    ),
+    (
+        "the pointers of a run are no addresses",
+        ANALYSIS,
+        "sets.addAddress(tuple[n]->low);",
+        "(void)at;",
+    ),
+    (
+        "all numbers of a run are addresses",
+        ANALYSIS,
+        "isFixed({at, at, 0, 1}))",
+        "at || !at)",
+    ),
+    (
+        "known addresses are a range",
+        ANALYSIS,
+        "for (int number : any->all())\n      made",
+        "for (int number : any->few)\n      made",
+    ),
+    (
+        "what comes over the edges counts too",
+        ANALYSIS,
+        "Any value() const { return run.value_or(any); }",
+        "Any value() const { return any; }",
     ),
     ("no fact needs what it is not found without", BASIS, "missing |= place.bit;", ""),
     ("a block that a run does not reach has facts", BASIS, "place.live && !holds", "!holds"),

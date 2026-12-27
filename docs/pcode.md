@@ -70,7 +70,7 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 | Lattice | At | Holds |
 | --- | --- | --- |
 | Reached | blocks and edges | `DeadCodeAnalysis` of MLIR, and the routines whose address is in the set of the value of a dispatch |
-| Value | each value | a range with a stride, or a set of numbers. At most 16 of these are neither packed addresses of routines nor addresses of the data of properties. Also the addresses that it was computed from, if they are at most 16 |
+| Value | each value | a range with a stride, or a set of numbers. At most 16 of these are neither packed addresses of routines, nor addresses of the data of properties, nor addresses in static memory that a [run of a loop](#runs-of-loops) comes to. Also the addresses that it was computed from, if they are at most 16 |
 | Version | each version of a variable, through calls and returns | what a global can be from one place that sets it to the next, or a local of a routine that keeps them |
 | Property | each number of a property | what is written to it in any object, by `z.setprop` or through an address. What it can be is that and what the file has in the objects concerned |
 | Table | the addresses that one access can read, for each set of them that reached code reads | what is written there as numbers of the width of the access. What it can be is that and what the file has there. Also the addresses that those cells are read through, which are their owners |
@@ -88,8 +88,22 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 6. **Data of properties.** What `z.propaddr` gives is an address of the data of a property with that number, of any object. An access through a base that comes from nothing else stays in such data, whose addresses and sizes the object tables have (S 12.4). From the start of the data of one object it stays in that. If a part of it could go further, that is `BOUNDS`, and no run comes past a load of which no part is left. So a list in a property has an end without a test for it. A pointer that is stepped through a table that has no such size has none.
 7. **Properties.** `z.prop` and `z.setprop` go to the first word of the data, or to its byte. A write through an address goes to the properties whose first word it can reach, so the addresses that `z.propaddr` gives are those of the file. A property that comes after one with a lesser number is never found, as the search ends there. All of this needs the layout of the object tables: the pointers of the objects, and the bytes with numbers and sizes. If a write can go there, nothing is known of any property.
 8. **Addresses.** A constant and a word of the file can be the address of a table, and the address of a property is one in its data. Sums, differences and masks of it stay addresses in that table, however little is known of the offset. Products, quotients, shifts and bytes are counts. So a write through a base that nothing bounds still has its tables, and needs `BOUNDS` and not `NAMED`.
-9. **Not covered:** two counters that are stepped together of which only one is tested. That needs a relation of the two, or the number of turns of a loop, and no lattice here has it.
-10. **Not there yet:** where joining all callers of a routine loses a bound, it could be taken apart by the constants that it is called with, up to a limit that the fact names. So far a routine has one entry for all of its callers.
+9. **Small loops are run.** No range relates a pointer to the count that is stepped with it. So a loop over a table that cannot change is evaluated [turn by turn](#runs-of-loops), which gives all addresses that the pointer can have.
+10. **Not covered:** two counters that are stepped together of which only one is tested, where a run does not end within 16 turns. Nor a loop that starts from more than 16 numbers, or from a table in dynamic memory. Nor what a test of a property says of its object: a routine that is only called with objects that have a table, as its callers test, is still run from the 0 of the others.
+11. **Not there yet:** where joining all callers of a routine loses a bound, it could be taken apart by the constants that it is called with, up to a limit that the fact names. So far a routine has one entry for all of its callers.
+
+### Runs of loops
+
+A run gives the arguments of the block at the head of a loop as tuples, so that a pointer stays with the count of its own table. Their sets by themselves would pair it with the count of another one, and read past the end.
+
+1. A **root** is a value that the first tuple is computed from by arithmetic and loads: the start of the table, of which both the pointer and the count are. A loop has a run from each number of a root, of which a set has at most 16. If the first tuple is constant, there is one run. If there are several roots, each has its runs, in which the others can be any of their numbers.
+2. A turn evaluates what the edges back to the head give, from one tuple. It uses the arithmetic of the analysis, without widening, and the bytes of the file at one address in static memory, which nothing can write. Everything else is what the lattice of values has for it: arguments, globals, results of calls, and loads from dynamic memory. Merges of the loop before its head are among these, as they can be of an earlier time than the root.
+3. An edge is taken unless a test on all paths to it says no. So a test of something that is not known takes both sides. Where paths meet within a turn, a value is that of each edge that can be taken.
+4. An argument that has several numbers in a turn is not told by the runs from that root, and these start again without it. It is then what comes over the edges, as in any other block.
+5. A run ends as each tuple is taken once. If one run has more than 16 tuples, which is more than a set has numbers, no argument is told. The loop is then as without runs.
+6. What was read of the lattices is watched, and the runs are made again when it grows. So the roots can have more numbers later, all in the one run of the solver. What was told stays in the set. A run makes no assumption: the values that it takes from the lattices have theirs, and with `basis=true` the needs of its results are found as for any other fact.
+
+The pointers of all runs together can be more than 16 and stay a set, as they are addresses that are known. A load from such a set reads each of them.
 
 The pass is `z-analyze`, after `mem2reg`:
 
@@ -186,7 +200,8 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/pcode.rs`: generated programs with every operation and kind of operand in versions 3 to 8, against the virtual machine | Meanings that no story uses |
 | `tests/mlir.rs`: the verifier on all lifted stories, also with slots promoted, and the examples of `mlir/tests` for what it refuses, effects and ranges | Text that MLIR does not take |
 | `tests/mlir.rs`: exact facts of the small examples in `mlir/tests/analysis.mlir`, with all assumptions and with only `FOUND` | Facts that are too wide or too narrow |
-| `tests/mlir.rs`: exact needs in `mlir/tests/basis.mlir`, and those of fixtures, random and published stories against separate runs without each assumption | A basis that names too little or too much |
+| `tests/mlir.rs`: random tables in static memory, whose loop has exactly the addresses and words of their entries, and in dynamic memory, played in both | Runs of loops that leave out or add a turn |
+| `tests/mlir.rs`: exact needs in `mlir/tests/basis.mlir`, and those of fixtures, random and published stories, and random tables, against separate runs without each assumption | A basis that names too little or too much |
 | `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact, whether a dispatch goes to one of its targets, and whether what is assumed of each instruction holds. An access that is assumed to stay in the data of a property breaks that if it leaves it. A write that hits what a fact read from a table or a watched place, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
 | `tests/mlir.rs`: the [file of facts](facts.md#checks) against the text, for fixtures, random and published stories | A file that says something else |
 | `tools/mutate.py`: mutations of the lift, of the analysis, and of the file of facts | Tests that prove nothing |
