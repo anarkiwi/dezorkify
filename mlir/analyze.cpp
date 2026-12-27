@@ -223,6 +223,8 @@ struct Node {
   Limits limits;
   /// The cycle that it is in, and the tests of that.
   Limits *cycle = nullptr;
+  /// The bounds of the constants and operations that it is a copy of.
+  std::shared_ptr<std::set<int>> sources = {};
 };
 
 } // namespace
@@ -251,7 +253,13 @@ public:
     return found == nodes.end() ? nullptr : found->second->cycle;
   }
 
+  /// The bounds of what an operand is a copy of.
+  const std::set<int> &sources(Value value) const {
+    return *nodes.find(value.getAsOpaquePointer())->second->sources;
+  }
+
 private:
+  void findSources();
   Node *node(const void *key) {
     std::unique_ptr<Node> &made = nodes[key];
     if (!made)
@@ -313,6 +321,11 @@ Cycles::Cycles(ModuleOp module,
     function.walk([&](Operation *op) {
       catches |= isa<z::Catch>(op);
       APInt base;
+      if (op->getNumResults() == 1 && isNumber(op->getResult(0)) &&
+          (isPure(op) || isa<InferIntRangeInterface>(op)))
+        if (Any any = resultOf(op); any->low > z::Least || any->high < z::Most)
+          node(op->getResult(0))->sources =
+              std::make_shared<std::set<int>>(std::set{any->low, any->high});
       for (Value value : op->getResults())
         node(&root)->next.push_back(node(value));
       if (auto call = dyn_cast<func::CallOp>(op)) {
@@ -435,6 +448,7 @@ Cycles::Cycles(ModuleOp module,
   for (auto &[key, node] : nodes)
     node->next.truncate(hubs.contains(key) ? 0 : node->copies);
   find(&others, [&](Node *member) { return members.contains(member); });
+  findSources();
   for (auto &[node, next] : whole)
     node->next = std::move(next);
 
@@ -451,6 +465,33 @@ Cycles::Cycles(ModuleOp module,
           work.push_back(to);
     llvm::erase_if(limits->values,
                    [&](Value value) { return reached.contains(node(value)); });
+  }
+}
+
+/// Pass the bounds of constants and operations on to all copies.
+void Cycles::findSources() {
+  Node all;
+  for (auto &[key, node] : nodes)
+    all.next.push_back(node.get());
+  std::vector<std::vector<Node *>> parts;
+  for (auto part = llvm::scc_begin(&all); !part.isAtEnd(); ++part)
+    parts.push_back(*part);
+  // The parts come after those that they lead to.
+  for (const std::vector<Node *> &part : llvm::reverse(parts)) {
+    auto whole = std::make_shared<std::set<int>>();
+    for (Node *member : part)
+      if (member->sources)
+        whole->insert(member->sources->begin(), member->sources->end());
+    for (Node *member : part) {
+      member->sources = whole;
+      if (member != &all)
+        for (Node *to : member->next) {
+          if (!to->sources)
+            to->sources = std::make_shared<std::set<int>>();
+          if (to->sources != whole)
+            to->sources->insert(whole->begin(), whole->end());
+        }
+    }
   }
 }
 
@@ -494,6 +535,7 @@ struct Options {
   llvm::StringSet<> assumed;
   llvm::DenseSet<unsigned> open;
   bool globals = false;
+  bool reverse = false;
 };
 
 using z::Test;
@@ -535,7 +577,10 @@ public:
   LogicalResult visit(ProgramPoint *point) override;
 
   void again(ProgramPoint *point, DataFlowSolver *solver) {
-    if (waiting.insert({order.lookup(point), point}).second)
+    unsigned place = order.lookup(point);
+    if (options.reverse && point != settling)
+      place = order.size() - place;
+    if (waiting.insert({place, point}).second)
       solver->enqueue({programPoint, this});
   }
 
@@ -581,7 +626,8 @@ private:
 
   // Values.
   Any anyOf(Type type) { return type.isInteger(1) ? sets.truth : sets.all; }
-  Any at(Value value);
+  Any at(Value value) { return tested(read<Known>(value)->value(), value); }
+  Any tested(Any any, Value value);
   Any limit(Any any, Value value, Value test, bool holds);
   Any compared(Any any, arith::CmpIPredicate how, Any other);
   Any withProperty(Any any, z::Prop get, arith::CmpIPredicate how, Any other);
@@ -1091,6 +1137,8 @@ std::optional<unsigned> Analyzer::globalOf(Operation *op) {
 
 /// What the result of arithmetic can be if only its constants are known.
 Any Analyzer::resultOf(Operation *op) {
+  if (APInt number; matchPattern(op, m_ConstantInt(&number)))
+    return sets.of(number.getSExtValue());
   SmallVector<Any, 2> in;
   for (Value operand : op->getOperands()) {
     APInt number;
@@ -1126,9 +1174,8 @@ bool Analyzer::assume(Operation *op, StringRef what) {
 // Values
 //===----------------------------------------------------------------------===//
 
-/// What a value can be in the block that is visited.
-Any Analyzer::at(Value value) {
-  Any any = read<Known>(value)->value();
+/// What the tests that hold in the visited block leave of a value.
+Any Analyzer::tested(Any any, Value value) {
   for (auto [test, holds] : testsOf(here->getBlock(), value))
     any = limit(any, value, test, holds);
   return any;
@@ -1263,21 +1310,24 @@ Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
 void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
   auto &before = widened[op];
   before.resize(in.size());
-  SmallVector<int> limits;
+  SmallVector<int> tests;
   auto bound = [&](int number) {
     for (int near : {-1, 0, 1})
-      limits.push_back(std::clamp(number + near, z::Least, z::Most));
+      tests.push_back(std::clamp(number + near, z::Least, z::Most));
   };
   for (unsigned n = 0; n < in.size(); ++n) {
     if (before[n] && sets.join(before[n], in[n]) != before[n] &&
-        limits.empty()) {
-      const Limits *tests = cycles->limits(op->getResult(0));
-      llvm::for_each(tests->numbers, bound);
-      for (Value value : tests->values)
+        tests.empty()) {
+      const Limits *all = cycles->limits(op->getResult(0));
+      llvm::for_each(all->numbers, bound);
+      for (Value value : all->values)
         if (Any any = get<Known>(value)->value())
           bound(any->low), bound(any->high);
-      llvm::sort(limits);
     }
+    SmallVector<int> limits(tests);
+    const std::set<int> &sources = cycles->sources(op->getOperand(n));
+    limits.append(sources.begin(), sources.end());
+    llvm::sort(limits);
     // A sum moves a bound of an operand only the way that the other one goes.
     // So it is only there that a cycle can move it for ever.
     bool down = true, up = true;
@@ -1290,7 +1340,9 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
     }
     before[n] = sets.widen(before[n], in[n], limits, down, up);
   }
-  llvm::copy(before, in.begin());
+  // The tests that hold here still do after that.
+  for (unsigned n = 0; n < in.size(); ++n)
+    in[n] = tested(before[n], op->getOperand(n));
 }
 
 /// The result of arithmetic, which is computed from the addresses that are
@@ -3216,6 +3268,7 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
       options.assumed.insert(name);
     options.open.insert(open.begin(), open.end());
     options.globals = globals;
+    options.reverse = reverse;
     ModuleOp module = getOperation();
     OwningOpRef<ModuleOp> plain = basis ? module.clone() : ModuleOp();
     if (failed(analyze(module, options)) ||
@@ -3244,6 +3297,10 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
   Option<bool> globals{*this, "globals",
                        llvm::cl::desc("Write the globals at each block"),
                        llvm::cl::init(false)};
+  Option<bool> reverse{
+      *this, "reverse",
+      llvm::cl::desc("Visit in the reverse order, to test that facts stay"),
+      llvm::cl::init(false)};
   Option<bool> basis{*this, "basis",
                      llvm::cl::desc("Write which assumptions each fact needs"),
                      llvm::cl::init(false)};
