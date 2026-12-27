@@ -3,25 +3,44 @@
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
 
 /// Dynamic memory: the header, globals, an object table, and tables that anything can write to.
-const GLOBALS: usize = 0x40;
+pub const GLOBALS: usize = 0x40;
 const OBJECTS: usize = 0x220;
-const TABLES: usize = 0x600;
+pub const TABLES: usize = 0x600;
 pub const STATIC: usize = 0x800;
 const DICTIONARY: usize = STATIC;
-const CODE: usize = STATIC + 0x40;
+pub const CODE: usize = STATIC + 0x40;
 const COUNT: u16 = 24;
 
 #[derive(Clone, Copy)]
-struct Form {
+pub struct Form {
     kind: &'static str,
     number: u8,
-    name: &'static str,
-    store: bool,
-    branch: bool,
+    pub name: &'static str,
+    pub store: bool,
+    pub branch: bool,
     text: bool,
 }
 
-fn forms(version: u8) -> Vec<Form> {
+impl Form {
+    /// How many operands it can have.
+    pub fn counts(self) -> std::ops::RangeInclusive<usize> {
+        match (self.kind, self.name) {
+            (_, "je") => 2..=4,
+            ("2OP", _) => 2..=2,
+            ("1OP", _) => 1..=1,
+            ("0OP", _) => 0..=0,
+            (_, "push" | "pull" | "print_char" | "print_num" | "check_arg_count" | "random") => {
+                1..=1
+            }
+            (_, "storew" | "storeb" | "put_prop") => 3..=3,
+            (_, "scan_table") => 3..=4,
+            (_, name) if name.ends_with("vs2") || name.ends_with("vn2") => 1..=8,
+            _ => 1..=4,
+        }
+    }
+}
+
+pub fn forms(version: u8) -> Vec<Form> {
     let table = include_str!("../opcodes.tsv").lines().skip(1);
     let form = |line: &'static str| {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -40,7 +59,7 @@ fn forms(version: u8) -> Vec<Form> {
 }
 
 #[derive(Clone, Copy)]
-enum Operand {
+pub enum Operand {
     Large(u16),
     Small(u8),
     Variable(u8),
@@ -51,7 +70,7 @@ enum Operand {
 }
 use Operand::*;
 
-const EDGES: [u16; 16] = [
+pub const EDGES: [u16; 16] = [
     0, 1, 2, 3, 7, 0x7f, 0x80, 0xff, 0x100, 0x7ffe, 0x7fff, 0x8000, 0x8001, 0xff00, 0xfffe, 0xffff,
 ];
 
@@ -124,23 +143,7 @@ impl Maker {
     }
 
     fn operands(&mut self, form: Form, routine: usize, size: usize) -> Vec<Operand> {
-        let mut count = match form.kind {
-            "2OP" if form.name == "je" => self.rng.random_range(2..=4),
-            "2OP" => 2,
-            "1OP" => 1,
-            "0OP" => 0,
-            _ => match form.name {
-                "push" | "pull" | "print_char" | "print_num" | "check_arg_count" | "random" => 1,
-                "not" => self.rng.random_range(1..=4),
-                "storew" | "storeb" | "put_prop" => 3,
-                "scan_table" => self.rng.random_range(3..=4),
-                name if name.starts_with("call") => self.rng.random_range(1..=4),
-                _ => self.rng.random_range(1..=4),
-            },
-        };
-        if form.name.ends_with("vs2") || form.name.ends_with("vn2") {
-            count = self.rng.random_range(1..=8);
-        }
+        let count = self.rng.random_range(form.counts());
         let mut operands: Vec<_> = (0..count).map(|_| self.value(routine)).collect();
         let usual = self.rng.random_range(0..40) > 0;
         match form.name {
@@ -228,7 +231,7 @@ impl Maker {
     }
 
     /// The bytes of an instruction, given where the instructions and the routines are.
-    fn assemble(&self, insn: &Insn, at: usize, places: &[usize], packed: &[u16]) -> Vec<u8> {
+    fn assemble(insn: &Insn, at: usize, places: &[usize], packed: &[u16]) -> Vec<u8> {
         let Insn(form, operands, rest) = insn;
         // Offsets count from the end of the instruction, less 2.
         let offset = |to: usize, end: usize| {
@@ -338,10 +341,10 @@ pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
             let mut at = CODE + code.len();
             for insn in body {
                 places.push(at);
-                at += maker.assemble(insn, at, &[], &known).len();
+                at += Maker::assemble(insn, at, &[], &known).len();
             }
             for (insn, &at) in body.iter().zip(&places) {
-                code.extend(maker.assemble(insn, at, &places, &known));
+                code.extend(Maker::assemble(insn, at, &places, &known));
             }
         }
     }
@@ -430,4 +433,82 @@ pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
     story.extend(code);
     story.resize(story.len().next_multiple_of(8), 0);
     story
+}
+
+/// What a story with one instruction does with it.
+#[derive(Clone, Copy)]
+pub enum Way {
+    /// The operands are locals.
+    Locals,
+    /// The operands are taken from the stack.
+    Stack,
+    /// The operands are constants.
+    Constants([u16; 4]),
+}
+
+/// The routine with the instruction in a story of `single`, the instruction, and a routine that it
+/// can call.
+pub const SINGLE: usize = CODE + 64;
+pub const CALLED: usize = CODE + 192;
+
+/// A story that takes operands from the first four globals and runs one instruction in a routine
+/// with five locals and two values on the stack. Returns the address of the instruction too.
+pub fn single(
+    version: u8,
+    form: Form,
+    count: usize,
+    way: Way,
+    store: u8,
+    when: bool,
+) -> (Vec<u8>, usize) {
+    let mut story = random_story(version, 7);
+    story.resize(CODE, 0);
+    let scale = [2, 4, 4, 4, 4, 8][usize::from(version) - 3];
+    let packed = |at: usize| ((at / scale) as u16).to_be_bytes();
+    if version == 6 {
+        story[6..8].copy_from_slice(&packed(CODE));
+    }
+    // call r g00 g01 g02 -> g05; quit
+    let [high, low] = packed(SINGLE);
+    story.extend([0, 0xe0, 0x2a, high, low, 16, 17, 18, 21, 0xba]);
+    story.resize(SINGLE, 0);
+    let header = |locals: u8, first: u8| {
+        let values = (first..).take(if version < 5 { locals.into() } else { 0 });
+        [vec![locals], values.flat_map(|n| [0, n]).collect()].concat()
+    };
+    story.extend(header(5, 1));
+    // store l4 g03; push 17; push 34
+    story.extend([0x2d, 4, 19, 0xe8, 0x7f, 17, 0xe8, 0x7f, 34]);
+    let numbers = 0..count as u8;
+    let operands = match way {
+        Way::Locals => numbers.map(|n| Variable(n % 4 + 1)).collect(),
+        Way::Stack => {
+            let pushes = numbers.clone().rev().flat_map(|n| [0xe8, 0xbf, n % 4 + 1]);
+            story.extend(pushes);
+            numbers.map(|_| Variable(0)).collect()
+        }
+        Way::Constants(values) => numbers.map(|n| Large(values[usize::from(n % 4)])).collect(),
+    };
+    let at = story.len();
+    let rest = Rest {
+        store: form.store.then_some(store),
+        // Over the first of the two instructions that follow.
+        branch: form.branch.then_some((when, Err(3))),
+        text: form.text,
+    };
+    story.extend(Maker::assemble(&Insn(form, operands, rest), at, &[], &[]));
+    // rtrue; rfalse
+    story.extend([0xb0, 0xb1]);
+    assert!(story.len() <= CALLED);
+    story.resize(CALLED, 0);
+    // add l1 l2 -> g04; ret l3
+    story.extend(header(3, 7));
+    story.extend([0x74, 1, 2, 20, 0xab, 3]);
+    story.resize(story.len().next_multiple_of(8), 0);
+    (story, at)
+}
+
+/// The packed address of the routine that the instruction can call.
+pub fn called(version: u8) -> u16 {
+    (CALLED / [2, 4, 4, 4, 4, 8][usize::from(version) - 3]) as u16
 }
