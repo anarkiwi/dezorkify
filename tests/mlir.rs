@@ -25,6 +25,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    sync::Mutex,
     time::Instant,
 };
 
@@ -348,7 +349,11 @@ fn run(text: &str, options: &str, print: bool) -> (String, Vec<u8>) {
         true => command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]),
         false => command.args(["-o", "/dev/null"]),
     };
+    // One with a basis uses all processors, and memory for all of its runs.
+    static ALONE: Mutex<()> = Mutex::new(());
+    let alone = options.contains("basis=true").then(|| ALONE.lock());
     let printed = output(command.arg(&lifted));
+    drop(alone);
     let printed = String::from_utf8(printed).unwrap();
     (printed, std::fs::read(facts).unwrap())
 }
