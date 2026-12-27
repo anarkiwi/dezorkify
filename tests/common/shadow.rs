@@ -378,23 +378,24 @@ fn word(memory: &[u8], at: usize) -> u16 {
 }
 
 impl Objects {
-    fn entry(&self, object: u16) -> usize {
+    /// The address of a byte of an entry, modulo 65536.
+    fn entry(&self, object: u16, place: usize) -> usize {
         let (defaults, size) = if self.old { (31, 9) } else { (63, 14) };
-        self.base + 2 * defaults + (usize::from(object) - 1) * size
+        (self.base + 2 * defaults + (usize::from(object) - 1) * size + place) % (1 << 16)
     }
 
     fn link(&self, memory: &[u8], object: u16, which: usize) -> u16 {
         match (object, self.old) {
             (0, _) => 0,
-            (_, true) => memory[self.entry(object) + 4 + which].into(),
-            _ => word(memory, self.entry(object) + 6 + 2 * which),
+            (_, true) => memory[self.entry(object, 4 + which)].into(),
+            _ => word(memory, self.entry(object, 6 + 2 * which)),
         }
     }
 
     fn set_link(&self, memory: &mut [u8], done: &mut Bytes, object: u16, which: usize, to: u16) {
         let (at, bytes) = match self.old {
-            true => (self.entry(object) + 4 + which, vec![to as u8]),
-            false => (self.entry(object) + 6 + 2 * which, to.to_be_bytes().into()),
+            true => (self.entry(object, 4 + which), vec![to as u8]),
+            false => (self.entry(object, 6 + 2 * which), to.to_be_bytes().into()),
         };
         for (at, byte) in (at..).zip(bytes) {
             memory[at] = byte;
@@ -422,7 +423,7 @@ impl Objects {
     /// The byte and the mask of an attribute, if there is such a one.
     fn attribute(&self, object: u16, number: u16) -> Option<(usize, u8)> {
         let there = object != 0 && number < if self.old { 32 } else { 48 };
-        let at = || self.entry(object) + usize::from(number / 8);
+        let at = || self.entry(object, usize::from(number / 8));
         there.then(|| (at(), 1 << (7 - number % 8)))
     }
 
@@ -440,7 +441,7 @@ impl Objects {
     }
 
     fn name(&self, memory: &[u8], object: u16) -> usize {
-        word(memory, self.entry(object) + if self.old { 7 } else { 12 }).into()
+        word(memory, self.entry(object, if self.old { 7 } else { 12 })).into()
     }
 
     /// The first property whose number is not greater than one, with the address and the size of its
