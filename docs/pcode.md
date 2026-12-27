@@ -41,7 +41,7 @@ What is standard stays standard: a routine is a `func.func`, a branch is `cf.con
 | Memory | `loadb loadw storeb storew`, with base and index apart, `scan copy` | addresses wrap at 65536, and a base is a value |
 | Variables | `get set` of globals, `push pop getvar setvar` | globals are at an address of memory, and the others are for routines that keep their variables |
 | Objects | `attr setattr parent sibling child insert remove prop setprop propaddr proplen propnext` | |
-| Calls | `dispatch %address(args) [@r1, @r2, ...]`, `arguments`, `catch` | a call through a value has the set of its targets, and says whether it is complete. A constant one is `func.call` |
+| Calls | `dispatch %address(args) [@r1, @r2, ...]`, `arguments`, `catch` | a call through a value. The analysis gives it the routines that it goes to, and `complete` if they are all. A constant one is `func.call` |
 | Input and chance | `line key random` | |
 | Outside | `print sys` | |
 | Ends of a block | `throw jump stop` | `jump` goes to an address that a value gives. `stop` quits, restarts, or is where no instruction is |
@@ -59,7 +59,6 @@ A rule about an operation is said once, as an interface of it. All passes, stand
 | --- | --- |
 | `MemoryEffectOpInterface` | what it reads and writes, as resources: `Memory`, `Globals`, `Attributes`, `Links`, `Properties`, `Random`, `Input`, `Output`, and `Frame` for variables that a routine keeps and for how it was called. With `TABLES` they are apart. Without, each is a part of memory: an access by an address has an effect on `Memory`, `Globals`, `Attributes`, `Links` and `Properties` |
 | `InferIntRangeInterface` | the range of the result: a byte, `random n`, an object of version 3, the number and the size of a property, a key, a quotient, a remainder, a shift to the right |
-| `CallOpInterface`, with the analysis | the targets and arguments of a dispatch |
 | Folding, with the analysis | constants, and loads of bytes that nothing can write |
 
 An operation that can fault has no effect of its own for that: p-code is about runs that break no rule. So a standard pass may drop a load that nothing uses. What must agree with the machine step by step is checked before such passes.
@@ -70,16 +69,16 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 
 | Lattice | At | Holds |
 | --- | --- | --- |
-| Reached | blocks and edges | `DeadCodeAnalysis` of MLIR, and the edges of a dispatch whose address is not in the set of its value |
-| Value | each value | a range with a stride, or at most 16 numbers. Also the addresses that it was computed from, if they are at most 16 |
+| Reached | blocks and edges | `DeadCodeAnalysis` of MLIR, and the routines whose address is in the set of the value of a dispatch |
+| Value | each value | a range with a stride, or a set of numbers of which at most 16 are not packed addresses of routines. Also the addresses that it was computed from, if they are at most 16 |
 | State | each point, through calls and returns | what each global can be. It is a dense analysis |
 | Property | each number of a property | what is written to it in any object, by `z.setprop` or through an address. What it can be is that and what the file has in the objects concerned |
 | Table | the addresses that one access can read, for each set of them that reached code reads | what is written there as numbers of the width of the access. What it can be is that and what the file has there. Also the addresses that those cells are read through, which are their owners |
 | Effects (later) | each routine | the places that it reads and writes, in terms of its arguments |
 
-1. **State follows the program.** A set replaces what a global can be, a call gives its state to the callee, and the return gives it back. The state also has what the routine itself can have written, and whether it can have left the value as it was. So a global that a callee does not write keeps the value of each caller, although a routine has one state for all of its callers. All open dispatches share one entry and one exit. Of the blocks that wait for a visit, the first is one of a routine that the others call, and in a routine one that comes before the others. So most of what a block takes is there when it is visited. One range for a global in all of the program is not enough: a counter that is stepped, used by a routine that is called, and only then tested would have no bound.
+1. **State follows the program.** A set replaces what a global can be, a call gives its state to the callee, and the return gives it back. The state also has what the routine itself can have written, and whether it can have left the value as it was. So a global that a callee does not write keeps the value of each caller, although a routine has one state for all of its callers. Dispatches that can go to the same routines share one entry and one exit, and so do all whose routines are not known. Of the blocks that wait for a visit, the first is one of a routine that the others call, and in a routine one that comes before the others. So most of what a block takes is there when it is visited. One range for a global in all of the program is not enough: a counter that is stepped, used by a routine that is called, and only then tested would have no bound.
 2. **A test limits** the value and what it was read from, on each of its edges, as long as nothing has written there in between.
-3. **Widening.** A value can grow without an end only in a cycle of the flow of values, and only by arithmetic. So the operands of arithmetic in such a cycle, and nothing else, are widened: a bound that moves goes to the next bound that a test or an operation of the cycle sets, and then to the end of the type. The cycles are found without regard to order. Those within routines and globals come first, as arguments of common routines join most values to one cycle, whose tests say nothing of a counter. So there is no number of visits to choose, and the time does not depend on how far a story counts.
+3. **Widening.** A value can grow without an end only in a cycle of the flow of values, and only by arithmetic. So the operands of arithmetic in such a cycle, and nothing else, are widened: a bound that moves goes to the next bound that a test or an operation of the cycle sets, and then to the end of the type. The cycles are found without regard to order. Those within routines and globals come first, as arguments of common routines join most values to one cycle, whose tests say nothing of a counter. The other cycles take only the tests that a value goes to as it is, by calls or by the table at a constant address, but not through what all values share: the arguments and results of dispatches, and memory at an address that is not constant. So there is no number of visits to choose, and the time does not depend on how far a story counts.
 4. **Tables.** A load whose addresses are known, all in dynamic memory, gives what the file has there and what is written there. A store to known addresses gives its value to each cell of the same width that it can be, its low byte to a byte at the end of the word, and all numbers to any other cell that it overlaps. A store to a range, or to a watched place by an address, waits until nothing else is left to visit: an index that grows without an end is a range on its way there, a base can be near a global on its way, and what is written stays. Nothing is known of a load that can read
    * the header, or its extension, where the interpreter writes;
    * a global that some instruction names by its number. The state has more of it;
@@ -109,6 +108,7 @@ It writes facts as attributes on the same text:
 | Attribute | Of | Says |
 | --- | --- | --- |
 | `z.in`, `z.out` | an operation | what each operand and each result can be: `#z.numbers<1, 5>`, `#z.range<0 to 510 by 2>`, or `unit` for anything. It is absent if all are `unit` |
+| `[@r1, @r2] complete` | a dispatch | the routines that it goes to are these, or none for address 0. If the set also has numbers that are no routine, it needs `FOUND`. Without `complete` the list is empty and nothing is known |
 | `z.never` | an operation | no run comes to it, nor to the rest of its block |
 | `z.globals` | the first operation of a block | what each of the 240 globals can be there. It is `unit` for one that no reached code reads by its number |
 | `z.assumes` | an operation | what was assumed of it |
@@ -120,7 +120,7 @@ An effect is a place or a set of places, and there is no place "anything":
 
 * An address that comes from an argument stays an expression of that argument in the summary of the routine. Each call puts its own arguments in.
 * An address that is read from memory is named by the operation that reads it, with the places that the value can come from as far as they are known.
-* A dispatch whose set is not complete makes its effects *open*, with its address as the cause.
+* A dispatch that is not `complete` makes its effects *open*, with its address as the cause.
 * A question about a place answers no, yes, or "only if", with the operations and assumptions that the answer hangs on.
 
 ## Bounds
@@ -169,7 +169,7 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/pcode.rs`: generated programs with every operation and kind of operand in versions 3 to 8, against the virtual machine | Meanings that no story uses |
 | `tests/mlir.rs`: the verifier on all lifted stories, also with slots promoted, and the examples of `mlir/tests` for what it refuses, effects and ranges | Text that MLIR does not take |
 | `tests/mlir.rs`: exact facts of the small examples in `mlir/tests/analysis.mlir`, with all assumptions and with only `FOUND` | Facts that are too wide or too narrow |
-| `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact and whether what is assumed of each instruction holds. A write that hits what a fact read from a table or a watched place, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
+| `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact, whether a dispatch goes to one of its targets, and whether what is assumed of each instruction holds. A write that hits what a fact read from a table or a watched place, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
 | `tools/mutate.py`: mutations of the lift and of the analysis | Tests that prove nothing |
 | Later: each `InferIntRangeInterface` against the values of its operation on all bytes and on edge values | Ranges that are too narrow |
 | `tests/mlir.rs`: the resources that each operation reads and writes, against a table of their own | Missing effects |
@@ -183,5 +183,5 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 
 1. Done: the lift to text in Rust, with the verifier of the dialect and the runs in step with the machine. It is of use without any analysis.
 2. Done: the analysis in the plugin with the lattices of reached, value and state, with widening, and folding.
-3. Done: the values of properties and of other tables. Next: dispatch with `CallOpInterface`, and basis for each fact.
+3. Done: the values of properties and of other tables. The targets of dispatches. Next: basis for each fact.
 4. Effects and summaries, for the questions that other programs ask.

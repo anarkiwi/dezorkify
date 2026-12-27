@@ -78,8 +78,8 @@ CHANGES = [
     (
         "no return is waited for",
         ANALYSIS,
-        "comeBack(read<State>(exitOf(functions[target]))->flow);",
-        "comeBack(get<State>(exitOf(functions[target]))->flow);",
+        "comeBack(read<State>(exitOf(functions[*target]))->flow);",
+        "comeBack(get<State>(exitOf(functions[*target]))->flow);",
     ),
     (
         "a callee knows no global",
@@ -90,7 +90,7 @@ CHANGES = [
     (
         "an open dispatch calls nothing",
         ANALYSIS,
-        "  if (open) {\n    Flow entry",
+        "  if (gate) {\n    Flow entry",
         "  if (false) {\n    Flow entry",
     ),
     ("no dispatch goes to 0", ANALYSIS, "any->contains(0), now);", "false, now);"),
@@ -319,6 +319,35 @@ CHANGES = [
         "Any from = joinFrom(a->from, b->from);",
         "Any from = nullptr;",
     ),
+    ("no set of routines is known", SETS, "}) <= int(Few))", "}) < 0)"),
+    ("each set is one of routines", SETS, "}) <= int(Few))", "}) >= 0)"),
+    (
+        "all dispatches share a gate",
+        ANALYSIS,
+        "gatesByTargets[targets.vec()]",
+        "gatesByTargets[targets.take_front(0).vec()]",
+    ),
+    ("a gate leads to the first routine", ANALYSIS, "gate->targets.set(target);", "break;"),
+    ("no dispatch is open", ANALYSIS, "call.setComplete(!open);", "call.setComplete(true);"),
+    (
+        "a dispatch has no targets",
+        ANALYSIS,
+        "call.setTargetsAttr(ArrayAttr::get(op->getContext(), all));",
+        "",
+    ),
+    (
+        "memory brings all tests together",
+        ANALYSIS,
+        "hubs.contains(key) ? 0 : node->copies",
+        "node->copies",
+    ),
+    (
+        "a table at a constant address is in no cycle",
+        ANALYSIS,
+        "copy(node(&tables[base.getZExtValue()]), node(op->getResult(0)));",
+        "",
+    ),
+    ("an operand has no bounds", ANALYSIS, "            bound(by);\n", "            (void)by;\n"),
     ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
     (
         "a quotient has the wrong corner",

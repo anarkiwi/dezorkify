@@ -28,6 +28,7 @@ struct Operation {
 
 #[derive(Default)]
 struct Function {
+    name: String,
     address: u32,
     /// Why it keeps the stack, and for `name` its locals too.
     explicit: Option<String>,
@@ -178,6 +179,7 @@ impl Module {
             if let Some(line) = line.strip_prefix("func.func @") {
                 let (name, rest) = line.split_once('(').unwrap();
                 let mut function = Function {
+                    name: name.into(),
                     explicit: field(line, "explicit").map(|cause| cause.replace('"', "")),
                     ..Function::default()
                 };
@@ -1363,7 +1365,16 @@ impl<'a> Shadow<'a> {
             "z.dispatch" if x[0] == 0 => result = Some(0),
             "z.dispatch" => {
                 let address = story.layout().routine(x[0]);
-                let Some(&function) = self.module.addresses.get(&address) else {
+                let function = self.module.addresses.get(&address);
+                if let Some(targets) = &op.fact.targets {
+                    let found = op.fact.assumes.iter().any(|a| a == "FOUND");
+                    let held = function.map_or(found, |&function| {
+                        targets.contains(&self.module.functions[function].name)
+                    });
+                    assert!(held, "{}: {address} is no target", op.pc);
+                    self.held += 1;
+                }
+                let Some(&function) = function else {
                     self.lost = Some(Lost::Routine(address));
                     return;
                 };

@@ -1,6 +1,9 @@
 //! The facts that the analysis of the plugin writes to p-code, read back from its text.
 #![allow(dead_code)]
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+};
 
 /// What a value can be.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +49,8 @@ pub struct Fact {
     pub operands: Vec<Known>,
     pub results: Vec<Known>,
     pub assumes: Vec<String>,
+    /// All routines that a dispatch can go to, if they are known.
+    pub targets: Option<HashSet<String>>,
     /// For each operand that is the base of a table, the addresses that it comes from: of what the
     /// facts say is read there, and of what is written there without a known end.
     pub from: Vec<Known>,
@@ -75,6 +80,14 @@ fn words(line: &str) -> Vec<String> {
         .split(", ")
         .filter(|w| !w.is_empty());
     all.map(|word| word.trim_matches('"').into()).collect()
+}
+
+/// The routines of a dispatch that has all of them.
+fn targets(line: &str) -> Option<HashSet<String>> {
+    let (_, rest) = line.split_once("z.dispatch ")?.1.split_once(") [")?;
+    let all = rest.split_once("] complete")?.0.split(", ");
+    let all = all.filter_map(|name| name.strip_prefix('@'));
+    Some(all.map(String::from).collect())
 }
 
 fn known(line: &str, name: &str) -> Vec<Known> {
@@ -146,6 +159,7 @@ impl Facts {
                 operands: known(line, "z.in"),
                 results: known(line, "z.out"),
                 assumes: words(line),
+                targets: targets(line),
                 from: known(line, "z.from"),
                 apart: known(line, "z.apart"),
                 globals: known(line, "z.globals"),

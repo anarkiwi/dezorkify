@@ -246,11 +246,17 @@ fn the_time_does_not_depend_on_how_far_a_story_counts() {
         ("z.loadw %table[%some]", "z.storew %b, %table[%some]"),
         ("z.loadw %data[%one]", "z.setprop %one[%five], %b"),
     ] {
-        counts(get, set);
+        counts(get, set, false);
     }
 }
 
-fn counts(get: &str, set: &str) {
+/// Values in memory whose addresses are not known have tests that say nothing of the counter.
+#[test]
+fn the_time_does_not_depend_on_the_tests_of_other_values() {
+    counts("z.loadw %place[%one]", "z.storew %b, %place[%one]", true);
+}
+
+fn counts(get: &str, set: &str, tests: bool) {
     let blocks = 1000;
     // Object 1 has 0 as property 5, a word.
     let mut bytes = [0; 140];
@@ -265,12 +271,22 @@ fn counts(get: &str, set: &str) {
         %last = arith.constant 30000 : i16
         %table = arith.constant 1000 : i16
         %data = arith.constant 135 : i16
+        %place = arith.addi %table, %one : i16
         %some = z.random %five
         cf.br ^b0
         ",
     );
     for n in 0..blocks {
-        text += &format!("^b{n}:\n%n{n} = {get}\ncf.br ^b{}\n", n + 1);
+        text += &format!("^b{n}:\n%n{n} = {get}\n");
+        if tests {
+            text += &format!(
+                "%k{n} = arith.constant {} : i16
+                %v{n} = z.loadw %n{n}[%five]
+                %t{n} = arith.cmpi eq, %v{n}, %k{n} : i16\n",
+                20 * n
+            );
+        }
+        text += &format!("cf.br ^b{}\n", n + 1);
     }
     text += &format!(
         "^b{blocks}:

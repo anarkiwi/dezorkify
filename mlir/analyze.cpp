@@ -29,6 +29,8 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include <array>
+#include <deque>
+#include <map>
 #include <numeric>
 #include <set>
 
@@ -271,7 +273,7 @@ private:
   void copy(Node *from, Node *to) {
     from->next.insert(from->next.begin() + from->copies++, to);
   }
-  void find(Node *start);
+  void find(Node *start, function_ref<bool(Node *)> isIn);
 
   llvm::DenseMap<const void *, std::unique_ptr<Node>> nodes;
   std::vector<std::unique_ptr<Limits>> made;
@@ -284,6 +286,8 @@ Cycles::Cycles(ModuleOp module,
   std::array<char, MostArguments> passed;
   std::array<char, PropertyCount> properties;
   char result, thrown, root, stored, read;
+  // What is in the table at a constant address.
+  std::map<uint64_t, char> tables;
   // What a routine returns.
   auto of = [&](func::FuncOp function) {
     return node(function.getAsOpaquePointer());
@@ -319,6 +323,7 @@ Cycles::Cycles(ModuleOp module,
     bool catches = false;
     function.walk([&](Operation *op) {
       catches |= isa<z::Catch>(op);
+      APInt base;
       for (Value value : op->getResults())
         node(&root)->next.push_back(node(value));
       if (auto call = dyn_cast<func::CallOp>(op)) {
@@ -369,8 +374,12 @@ Cycles::Cycles(ModuleOp module,
         });
       } else if (isa<z::Storeb, z::Storew>(op)) {
         node(op->getOperand(0))->far.push_back(node(&stored));
+        if (matchPattern(op->getOperand(1), m_ConstantInt(&base)))
+          copy(node(op->getOperand(0)), node(&tables[base.getZExtValue()]));
       } else if (isa<z::Loadb, z::Loadw>(op)) {
         node(&read)->far.push_back(node(op->getResult(0)));
+        if (matchPattern(op->getOperand(0), m_ConstantInt(&base)))
+          copy(node(&tables[base.getZExtValue()]), node(op->getResult(0)));
       } else if (auto test = dyn_cast<arith::CmpIOp>(op)) {
         for (int n : {0, 1}) {
           Limits &limits = node(op->getOperand(n))->limits;
@@ -383,10 +392,20 @@ Cycles::Cycles(ModuleOp module,
       } else if (op->getNumOperands() && op->getNumResults() == 1 &&
                  isNumber(op->getResult(0)) &&
                  (isPure(op) || isa<z::RandomOp>(op))) {
-        for (Value from : op->getOperands())
+        auto bound = [&](Operation *by) {
+          if (Any any = resultOf(by);
+              any->low > z::Least || any->high < z::Most)
+            node(op->getResult(0))
+                ->limits.numbers.append({any->low, any->high});
+        };
+        bound(op);
+        for (Value from : op->getOperands()) {
           node(from)->next.push_back(node(op->getResult(0)));
-        if (Any any = resultOf(op); any->low > z::Least || any->high < z::Most)
-          node(op->getResult(0))->limits.numbers.append({any->low, any->high});
+          // An operand has the bounds of the operation that it is from.
+          if (Operation *by = from.getDefiningOp();
+              by && by->getNumResults() == 1 && isa<InferIntRangeInterface>(by))
+            bound(by);
+        }
       }
     });
     // A value that is thrown can be the result of any routine that catches.
@@ -404,21 +423,38 @@ Cycles::Cycles(ModuleOp module,
     node(&place)->far.push_back(node(&read));
   }
 
-  // Most values are in one cycle through the arguments of common routines, with
-  // tests that say nothing of a counter. So the cycles within routines and
-  // globals come first.
-  find(node(&root));
+  // Most values are in one cycle through the arguments of common routines and
+  // through memory, with tests that say nothing of a counter. So the cycles
+  // within routines and globals come first. Of the others only the tests count
+  // that a value goes to as it is, without what brings all values together.
+  find(node(&root), nullptr);
   for (auto &[key, node] : nodes)
     for (Node *to : node->far)
       node->next.insert(node->next.begin() + node->copies++, to);
-  find(node(&root));
+  Node others;
+  llvm::DenseSet<Node *> members;
+  for (auto part = llvm::scc_begin(node(&root)); !part.isAtEnd(); ++part)
+    for (Node *member : *part)
+      if (part.hasCycle() && !member->cycle && members.insert(member).second)
+        others.next.push_back(member);
+  llvm::DenseMap<Node *, SmallVector<Node *, 2>> whole;
+  for (auto &[key, node] : nodes)
+    whole[node.get()] = node->next;
+  llvm::DenseSet<const void *> hubs = {&result, &thrown, &stored, &read};
+  for (char &argument : passed)
+    hubs.insert(&argument);
+  for (auto &[key, node] : nodes)
+    node->next.truncate(hubs.contains(key) ? 0 : node->copies);
+  find(&others, [&](Node *member) { return members.contains(member); });
+  for (auto &[node, next] : whole)
+    node->next = std::move(next);
 
   // A value that depends on the cycle grows with it, and is no bound of it.
-  llvm::DenseMap<Limits *, SmallVector<Node *, 0>> members;
+  llvm::DenseMap<Limits *, SmallVector<Node *, 0>> together;
   for (auto &[key, node] : nodes)
     if (node->cycle && !node->cycle->values.empty())
-      members[node->cycle].push_back(node.get());
-  for (auto &[limits, work] : members) {
+      together[node->cycle].push_back(node.get());
+  for (auto &[limits, work] : together) {
     llvm::DenseSet<Node *> reached(work.begin(), work.end());
     while (!work.empty())
       for (Node *to : work.pop_back_val()->next)
@@ -429,8 +465,9 @@ Cycles::Cycles(ModuleOp module,
   }
 }
 
-/// Find the cycles that can be reached. Those that are known stay.
-void Cycles::find(Node *start) {
+/// Find the tests of the values that can be reached. They are for those that
+/// are in a cycle, which `isIn` tells if the edges do not.
+void Cycles::find(Node *start, function_ref<bool(Node *)> isIn) {
   llvm::DenseMap<Node *, Limits *> found;
   // The parts come after those that they lead to.
   for (auto part = llvm::scc_begin(start); !part.isAtEnd(); ++part) {
@@ -438,7 +475,8 @@ void Cycles::find(Node *start) {
     for (Node *member : *part) {
       if (!member->limits.empty())
         parts.insert(&member->limits);
-      for (Node *to : ArrayRef(member->next).take_front(member->copies))
+      size_t copies = std::min<size_t>(member->copies, member->next.size());
+      for (Node *to : ArrayRef(member->next).take_front(copies))
         if (Limits *limits = found.lookup(to); limits && !limits->empty())
           parts.insert(limits);
     }
@@ -453,7 +491,7 @@ void Cycles::find(Node *start) {
     all->values.append(values.begin(), values.end());
     for (Node *member : *part) {
       found[member] = all;
-      if (part.hasCycle() && !member->cycle)
+      if (isIn ? isIn(member) : part.hasCycle())
         member->cycle = all;
     }
   }
@@ -535,7 +573,17 @@ private:
 
   // Operations. They return whether the run goes on after them.
   bool step(Operation *op, Flow &now);
-  bool call(Operation *op, ArrayRef<unsigned> targets, bool open,
+  /// Where dispatches enter that can go to the same routines, and where they
+  /// return to.
+  struct Gate {
+    ProgramPoint *entry, *exit;
+    /// The routines, or all that are referred to if it is open.
+    llvm::BitVector targets;
+    bool open = false;
+  };
+  Gate *gateTo(ArrayRef<unsigned> targets);
+  Gate *makeGate(ProgramPoint *entry, ProgramPoint *exit);
+  bool call(Operation *op, std::optional<unsigned> target, Gate *gate,
             ArrayRef<Value> arguments, unsigned given, bool nothing, Flow &now);
   void enter(unsigned function, const Flow &now, ArrayRef<Any> arguments);
   bool dispatch(Operation *op, Value address, ValueRange arguments, Flow &now);
@@ -659,9 +707,15 @@ private:
   /// Which point to visit first: callees before callers, and what a block goes
   /// to after it. So most of what a block takes has come when it is visited.
   DenseMap<ProgramPoint *, unsigned> order;
-  /// Where all open dispatches enter, where they return to, and what holds
-  /// everywhere.
-  ProgramPoint *openEntry, *openExit, *programPoint;
+  /// The gates by their targets and by their two points. Those of the closed
+  /// ones are in blocks without operations.
+  std::deque<Gate> gates;
+  std::map<std::vector<unsigned>, Gate *> gatesByTargets;
+  DenseMap<ProgramPoint *, Gate *> gateAt;
+  Region gateBlocks;
+  Gate *openGate;
+  /// What holds everywhere.
+  ProgramPoint *programPoint;
   /// Where the blocks that write to ranges are visited for that.
   ProgramPoint *settling;
   llvm::SmallSetVector<ProgramPoint *, 0> late;
@@ -750,6 +804,10 @@ Analyzer::Analyzer(DataFlowSolver &solver, ModuleOp module,
             .wasInterrupted())
       catching.push_back(number);
   }
+  llvm::DenseSet<int> addresses;
+  for (auto [address, routine] : packed)
+    addresses.insert(address);
+  sets.setRoutines(std::move(addresses));
 }
 
 LogicalResult Analyzer::initialize(Operation *top) {
@@ -759,8 +817,6 @@ LogicalResult Analyzer::initialize(Operation *top) {
       module, [&](Operation *op) { return globalOf(op); },
       [&](Operation *op) { return resultOf(op); });
   Block *body = module.getBody();
-  openEntry = getProgramPointBefore(body);
-  openExit = getProgramPointAfter(body);
   programPoint = getProgramPointBefore(module);
   settling = getProgramPointAfter(module);
 
@@ -783,11 +839,6 @@ LogicalResult Analyzer::initialize(Operation *top) {
       here = getProgramPointBefore(&block);
       read<State>(here);
     }
-  for (ProgramPoint *point : {openEntry, openExit}) {
-    here = point;
-    read<State>(openEntry);
-    read<Program>(programPoint);
-  }
 
   // Each routine comes after those that it calls, but for recursion.
   llvm::BitVector seen(functions.size());
@@ -805,8 +856,9 @@ LogicalResult Analyzer::initialize(Operation *top) {
   };
   for (unsigned number = 0; number < functions.size(); ++number)
     sort(number);
-  for (ProgramPoint *point : {openEntry, openExit, settling})
-    order[point] = order.size();
+  order[settling] = UINT_MAX;
+  openGate = makeGate(getProgramPointBefore(body), getProgramPointAfter(body));
+  openGate->open = true;
 
   Flow start;
   start.live = true;
@@ -1547,9 +1599,32 @@ void Analyzer::enter(unsigned function, const Flow &now,
     propagateIfChanged(reached, reached->setToLive());
 }
 
-/// Call routines and all that an open dispatch can call. `nothing` says that
-/// the address can be 0, which does nothing and gives 0.
-bool Analyzer::call(Operation *op, ArrayRef<unsigned> targets, bool open,
+Analyzer::Gate *Analyzer::makeGate(ProgramPoint *entry, ProgramPoint *exit) {
+  Gate *gate = &gates.emplace_back(Gate{entry, exit, {}});
+  for (ProgramPoint *point : {entry, exit}) {
+    order[point] = order.size();
+    gateAt[point] = gate;
+    get<State>(entry)->readers.insert(point);
+  }
+  return gate;
+}
+
+/// The gate of all dispatches to these routines.
+Analyzer::Gate *Analyzer::gateTo(ArrayRef<unsigned> targets) {
+  Gate *&gate = gatesByTargets[targets.vec()];
+  if (gate)
+    return gate;
+  gate = makeGate(getProgramPointBefore(&gateBlocks.emplaceBlock()),
+                  getProgramPointBefore(&gateBlocks.emplaceBlock()));
+  gate->targets.resize(functions.size());
+  for (unsigned target : targets)
+    gate->targets.set(target);
+  return gate;
+}
+
+/// Call a routine or those of a gate. `nothing` says that the address can be 0,
+/// which does nothing and gives 0.
+bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
                     ArrayRef<Value> arguments, unsigned given, bool nothing,
                     Flow &now) {
   Flow after;
@@ -1577,23 +1652,22 @@ bool Analyzer::call(Operation *op, ArrayRef<unsigned> targets, bool open,
   SmallVector<Any> values;
   for (Value value : arguments)
     values.push_back(at(value));
-  for (unsigned target : targets) {
-    SmallVector<Any> all(values);
-    if (all.size() > functions[target].getNumArguments())
-      all.truncate(functions[target].getNumArguments());
-    while (all.size() < functions[target].getNumArguments())
-      all.push_back(initial(target, all.size()));
-    enter(target, now, all);
-    comeBack(read<State>(exitOf(functions[target]))->flow);
+  if (target) {
+    unsigned most = functions[*target].getNumArguments();
+    values.truncate(std::min<size_t>(values.size(), most));
+    while (values.size() < most)
+      values.push_back(initial(*target, values.size()));
+    enter(*target, now, values);
+    comeBack(read<State>(exitOf(functions[*target]))->flow);
   }
-  if (open) {
+  if (gate) {
     Flow entry = now;
     for (Cell &cell : entry.variables)
       cell.written = nullptr, cell.copy = {};
     llvm::copy(values, entry.passed.begin());
     entry.fewest = given;
-    join(openEntry, entry);
-    comeBack(read<State>(openExit)->flow);
+    join(gate->entry, entry);
+    comeBack(read<State>(gate->exit)->flow);
   }
   if (!after.live)
     return false;
@@ -1607,8 +1681,8 @@ bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments,
                         Flow &now) {
   Any any = at(address);
   SmallVector<unsigned> targets;
-  bool open = any->few.empty(), lost = false;
-  for (int number : any->few) {
+  bool open = any->all().empty(), lost = false;
+  for (int number : any->all()) {
     if (auto found = packed.find(number); found != packed.end())
       targets.push_back(found->second);
     else
@@ -1620,7 +1694,19 @@ bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments,
   }
   if (lost && !assume(op, Found))
     set(&Program::lost);
-  return call(op, targets, open, llvm::to_vector(arguments), arguments.size(),
+  llvm::sort(targets);
+  if (auto call = dyn_cast<z::Dispatch>(op); call && writing) {
+    SmallVector<Attribute> all;
+    for (unsigned target : targets)
+      all.push_back(FlatSymbolRefAttr::get(functions[target].getNameAttr()));
+    call.setTargetsAttr(ArrayAttr::get(op->getContext(), all));
+    call.setComplete(!open);
+  }
+  std::optional<unsigned> only;
+  if (targets.size() == 1)
+    only = targets[0];
+  Gate *gate = open ? openGate : targets.size() > 1 ? gateTo(targets) : nullptr;
+  return call(op, only, gate, llvm::to_vector(arguments), arguments.size(),
               any->contains(0), now);
 }
 
@@ -1892,7 +1978,7 @@ bool Analyzer::step(Operation *op, Flow &now) {
         return true;
       })
       .Case([&](func::CallOp op) {
-        return call(op, names.lookup(op.getCalleeAttr().getAttr()), false,
+        return call(op, names.lookup(op.getCalleeAttr().getAttr()), nullptr,
                     llvm::to_vector(op.getOperands()), 0, false, now);
       })
       .Case([&](z::Dispatch op) {
@@ -1955,11 +2041,17 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
     settled = false;
     return success();
   }
-  if (point == openEntry) {
-    const Flow &flow = read<State>(openEntry)->flow;
+  if (Gate *gate = gateAt.lookup(point)) {
+    const Flow &flow = read<State>(gate->entry)->flow;
     if (!flow.live)
       return success();
-    for (unsigned function : program()->named.set_bits()) {
+    const llvm::BitVector &targets =
+        gate->open ? read<Program>(programPoint)->named : gate->targets;
+    for (unsigned function : targets.set_bits()) {
+      if (point == gate->exit) {
+        join(point, read<State>(exitOf(functions[function]))->flow);
+        continue;
+      }
       SmallVector<Any> arguments;
       for (unsigned n = 0; n < functions[function].getNumArguments(); ++n) {
         Any any = flow.passed[n];
@@ -1969,13 +2061,6 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
       }
       enter(function, flow, arguments);
     }
-    return success();
-  }
-  if (point == openExit) {
-    if (!read<State>(openEntry)->flow.live)
-      return success();
-    for (unsigned function : program()->named.set_bits())
-      join(openExit, read<State>(exitOf(functions[function]))->flow);
     return success();
   }
   Block *block = point->getBlock();

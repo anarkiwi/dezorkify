@@ -1,8 +1,9 @@
 //===- any.h - What a value can be ------------------------------*- C++ -*-===//
 //
-// Sets of 16-bit numbers as docs/pcode.md describes them: a few numbers, or a
-// range with a stride. Each set exists once, so that equal sets are the same
-// pointer. The null pointer is the empty set.
+// Sets of 16-bit numbers as docs/pcode.md describes them: a few numbers, a
+// range with a stride, or many numbers that are packed addresses of routines
+// but for a few. Each set exists once, so that equal sets are the same pointer.
+// The null pointer is the empty set.
 //
 //===----------------------------------------------------------------------===//
 
@@ -11,6 +12,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Allocator.h"
@@ -23,6 +25,9 @@ struct Numbers : llvm::FoldingSetNode {
   int low, high, stride;
   /// All numbers in order if they are few.
   llvm::ArrayRef<int> few;
+  /// All numbers in order if they are more, and known. Arithmetic takes the
+  /// range.
+  llvm::ArrayRef<int> many;
   /// The addresses that the numbers were computed from by adding to them, as a
   /// set of a few. Null if there is none, as for a count, and `anywhere` if
   /// they are not known.
@@ -31,6 +36,8 @@ struct Numbers : llvm::FoldingSetNode {
   void Profile(llvm::FoldingSetNodeID &id) const { profile(id, *this); }
   static void profile(llvm::FoldingSetNodeID &id, const Numbers &n);
   bool contains(int number) const;
+  /// All numbers, or none if only the range is known.
+  llvm::ArrayRef<int> all() const { return few.empty() ? many : few; }
 };
 using Any = const Numbers *;
 
@@ -38,12 +45,15 @@ constexpr int Least = INT16_MIN, Most = INT16_MAX;
 
 class Sets {
 public:
-  /// A set with more numbers than this is a range.
+  /// A set with more numbers than this is a range, unless all others are
+  /// packed addresses of routines.
   static constexpr size_t Few = 16;
 
   Sets()
       : anywhere(range(Least, Most, 1)), all(range(Least, Most, 1, anywhere)),
         truth(of({0, 1})) {}
+  /// Take these as the packed addresses of routines.
+  void setRoutines(llvm::DenseSet<int> all) { routines = std::move(all); }
   /// Numbers that are addresses themselves, if they can be.
   Any of(llvm::ArrayRef<int> numbers);
   Any of(llvm::ArrayRef<int> numbers, Any from);
@@ -67,6 +77,7 @@ public:
 private:
   Any unique(Numbers numbers);
 
+  llvm::DenseSet<int> routines;
   llvm::BumpPtrAllocator memory;
   llvm::FoldingSet<Numbers> sets;
   llvm::DenseMap<std::pair<Any, Any>, Any> joins;
