@@ -639,6 +639,34 @@ fn a_write_before_a_fault_is_taken_back() {
     }
 }
 
+/// The entries of objects 1 and 0x8001 are 65536 * 7 bytes apart, so they are the same.
+#[test]
+fn entries_of_objects_wrap() {
+    // Object 1 has attribute 0, parent 2 and property 5 in a table at 0x250.
+    let run = |object: [u8; 2]| {
+        let [high, low] = object;
+        // get_prop, get_prop_addr and get_next_prop of property 5 -> g16, g17, g18
+        let mut code = vec![];
+        for (op, global) in [(0xd1, 16), (0xd2, 17), (0xd3, 18)] {
+            code.extend([op, 0x1f, high, low, 5, global]);
+        }
+        // get_parent -> g19; test_attr 0 ?~end; clear_attr 0; set_attr 1; end: quit
+        code.extend([0x83, high, low, 19, 0xca, 0x1f, high, low, 0, 0x4c]);
+        code.extend([0xcc, 0x1f, high, low, 0, 0xcb, 0x1f, high, low, 1, 0xba]);
+        let mut story = raw(&code);
+        let entry = 0x180 + 126;
+        (story[entry], story[entry + 7]) = (0x80, 2);
+        story[entry + 12..entry + 14].copy_from_slice(&0x250u16.to_be_bytes());
+        story[0x250..0x255].copy_from_slice(&[0, 0x45, 3, 4, 0]);
+        let mut m = Machine::new(program(story), Config::default());
+        assert_eq!(m.run(&mut (), 100), Stop::Quit);
+        assert_eq!([16, 17, 18, 19].map(|g| m.global(g)), [0x304, 0x252, 0, 2]);
+        assert_eq!(m.memory()[entry], 0x40);
+        m.memory()[0x100..].to_vec()
+    };
+    assert!(run([0, 1]) == run([0x80, 1]));
+}
+
 /// What a search passes on its way is read (docs/vm.md, "Observers").
 #[test]
 fn reads_cover_the_way_to_a_result() {

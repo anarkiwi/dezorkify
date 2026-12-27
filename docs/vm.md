@@ -180,6 +180,7 @@ These rules let an observer keep the last writer of each address and the stack o
 | Case | Result |
 | --- | --- |
 | The address of `loadw`, `loadb`, `storew` and `storeb` | `base + 2 * index` or `base + index`, modulo 65536 |
+| The address of the entry of an object that there is not, as a published story asks for | as for any other, modulo 65536 |
 | `log_shift` by more than 15 places | 0 |
 | `art_shift` right by more than 15 places | 0 or -1, by the sign |
 | `-32768 / -1` and its remainder | -32768 and 0 |

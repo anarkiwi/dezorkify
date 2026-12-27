@@ -139,23 +139,24 @@ pub(crate) enum Relative {
 /// Objects as instructions use them. The relatives of object 0 are 0, and it has no attributes and
 /// no properties. Attributes out of range are never set.
 impl Machine {
-    /// The address of an object entry.
+    /// The address of a byte of an object entry. It wraps like that of other tables, as a published
+    /// story asks for a property of what is no object (docs/vm.md, rule 12).
     #[inline(always)]
-    fn entry(&self, object: u16) -> u32 {
+    fn entry(&self, object: u16, place: u32) -> u16 {
         let (defaults, size) = match self.layout.version {
             3 => (62, 9),
             _ => (126, 14),
         };
-        self.layout.objects + defaults + (u32::from(object) - 1) * size
+        (self.layout.objects + defaults + u32::from(object) * size - size + place) as u16
     }
 
     /// The address of a relative of an object.
     #[inline(always)]
-    fn relative_place(&mut self, object: u16, which: Relative) -> Step<u16> {
-        self.address(match self.layout.version {
-            3 => self.entry(object) + 4 + which as u32,
-            _ => self.entry(object) + 6 + 2 * which as u32,
-        })
+    fn relative_place(&self, object: u16, which: Relative) -> u16 {
+        match self.layout.version {
+            3 => self.entry(object, 4 + which as u32),
+            _ => self.entry(object, 6 + 2 * which as u32),
+        }
     }
 
     #[inline(always)]
@@ -168,7 +169,7 @@ impl Machine {
         if object == 0 {
             return Ok(0);
         }
-        let at = self.relative_place(object, which)?;
+        let at = self.relative_place(object, which);
         match self.layout.version {
             3 => Ok(self.byte(o, at)?.into()),
             _ => self.word(o, at),
@@ -182,7 +183,7 @@ impl Machine {
         which: Relative,
         other: u16,
     ) -> Step<()> {
-        let at = self.relative_place(object, which)?;
+        let at = self.relative_place(object, which);
         match self.layout.version {
             3 => self.set_byte(o, at, other as u8),
             _ => self.set_word(o, at, other),
@@ -227,9 +228,9 @@ impl Machine {
 
     /// The address and the bit of an attribute.
     #[inline(always)]
-    fn attribute_place(&mut self, object: u16, attribute: u16) -> Step<(u16, u8)> {
-        let at = self.address(self.entry(object) + u32::from(attribute / 8))?;
-        Ok((at, 0x80 >> (attribute % 8)))
+    fn attribute_place(&self, object: u16, attribute: u16) -> (u16, u8) {
+        let at = self.entry(object, u32::from(attribute / 8));
+        (at, 0x80 >> (attribute % 8))
     }
 
     #[inline(always)]
@@ -242,7 +243,7 @@ impl Machine {
         if !self.has_attributes(object, number) {
             return Ok(false);
         }
-        let (at, bit) = self.attribute_place(object, number)?;
+        let (at, bit) = self.attribute_place(object, number);
         Ok(self.byte(o, at)? & bit != 0)
     }
 
@@ -256,7 +257,7 @@ impl Machine {
         if !self.has_attributes(object, number) {
             return Ok(());
         }
-        let (at, bit) = self.attribute_place(object, number)?;
+        let (at, bit) = self.attribute_place(object, number);
         let old = self.byte(o, at)?;
         self.set_byte(o, at, if on { old | bit } else { old & !bit })
     }
@@ -265,8 +266,7 @@ impl Machine {
     #[inline(always)]
     pub(crate) fn properties_of<O: Observer>(&mut self, o: &mut O, object: u16) -> Step<u16> {
         let place = if self.layout.version == 3 { 7 } else { 12 };
-        let at = self.address(self.entry(object) + place)?;
-        self.word(o, at)
+        self.word(o, self.entry(object, place))
     }
 
     /// The number of the property at an address, the address of its data and their size.
