@@ -23,6 +23,10 @@ struct Numbers : llvm::FoldingSetNode {
   int low, high, stride;
   /// All numbers in order if they are few.
   llvm::ArrayRef<int> few;
+  /// The addresses that the numbers were computed from by adding to them, as a
+  /// set of a few. Null if there is none, as for a count, and `anywhere` if
+  /// they are not known.
+  const Numbers *from = nullptr;
 
   void Profile(llvm::FoldingSetNodeID &id) const { profile(id, *this); }
   static void profile(llvm::FoldingSetNodeID &id, const Numbers &n);
@@ -37,9 +41,17 @@ public:
   /// A set with more numbers than this is a range.
   static constexpr size_t Few = 16;
 
-  Sets() : all(range(Least, Most, 1)), truth(of({0, 1})) {}
+  Sets()
+      : anywhere(range(Least, Most, 1)), all(range(Least, Most, 1, anywhere)),
+        truth(of({0, 1})) {}
+  /// Numbers that are addresses themselves, if they can be.
   Any of(llvm::ArrayRef<int> numbers);
-  Any range(int low, int high, int stride);
+  Any of(llvm::ArrayRef<int> numbers, Any from);
+  Any range(int low, int high, int stride, Any from = nullptr);
+  /// The same numbers, computed from other addresses.
+  Any with(Any a, Any from);
+  /// The addresses of both.
+  Any joinFrom(Any a, Any b);
   Any join(Any a, Any b);
   Any meet(Any a, Any b);
   /// The range from one bound to the other, with the numbers of `a` in it.
@@ -60,7 +72,7 @@ private:
   llvm::DenseMap<std::pair<Any, Any>, Any> joins;
 
 public:
-  const Any all, truth;
+  const Any anywhere, all, truth;
 };
 
 } // namespace z

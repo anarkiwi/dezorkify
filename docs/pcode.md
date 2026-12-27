@@ -71,7 +71,7 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 | Lattice | At | Holds |
 | --- | --- | --- |
 | Reached | blocks and edges | `DeadCodeAnalysis` of MLIR, and the edges of a dispatch whose address is not in the set of its value |
-| Value | each value | a range with a stride, or at most 16 numbers. Later also the operation that an address comes from |
+| Value | each value | a range with a stride, or at most 16 numbers. Also the addresses that it was computed from, if they are at most 16 |
 | State | each point, through calls and returns | what each global can be. It is a dense analysis |
 | Property | each number of a property | what is written to it in any object, by `z.setprop` or through an address. What it can be is that and what the file has in the objects concerned |
 | Table (later) | each table | the ranges stored to it, by constant offset where the offset is one, joined with the bytes of the file |
@@ -82,8 +82,9 @@ All facts come from **one run of one `DataFlowSolver`**. The rules of each latti
 3. **Widening.** A value can grow without an end only in a cycle of the flow of values, and only by arithmetic. So the operands of arithmetic in such a cycle, and nothing else, are widened: a bound that moves goes to the next bound that a test or an operation of the cycle sets, and then to the end of the type. The cycles are found without regard to order. Those within routines and globals come first, as arguments of common routines join most values to one cycle, whose tests say nothing of a counter. So there is no number of visits to choose, and the time does not depend on how far a story counts.
 4. **Writes with an unknown base** change globals only without the assumptions `BOUNDS` and `NAMED`. With the lattice of tables they go to the tables that the address can come from, which the lattice of values knows. If that is not known, they go to all of dynamic memory.
 5. **Properties.** `z.prop` and `z.setprop` go to the first word of the data, or to its byte. A write through an address goes to the properties whose first word it can reach, so the addresses that `z.propaddr` gives are those of the file. All of this needs the layout of the object tables: the pointers of the objects, and the bytes with numbers and sizes. If a write can go there, nothing is known of any property.
-6. **Not covered:** two counters that are stepped together of which only one is tested. That needs a relation of the two, or the number of turns of a loop, and no lattice here has it.
-7. Summaries use the call graph of the analysis. Where joining all callers loses a bound, a routine is taken apart by the constants that it is called with, up to a limit that the fact names.
+6. **Addresses.** A constant, a word of the file and the address of a property can be the address of a table. Sums, differences and masks of it stay addresses in that table, however little is known of the offset. Products, quotients, shifts and bytes are counts. So a write through a base that nothing bounds still has its tables, and needs `BOUNDS` and not `NAMED`.
+7. **Not covered:** two counters that are stepped together of which only one is tested. That needs a relation of the two, or the number of turns of a loop, and no lattice here has it.
+8. Summaries use the call graph of the analysis. Where joining all callers loses a bound, a routine is taken apart by the constants that it is called with, up to a limit that the fact names.
 
 The pass is `z-analyze`, after `mem2reg`:
 
@@ -140,7 +141,7 @@ The analysis makes those that are marked with *.
 | `TABLES` * | object tables are well formed and nothing else overlaps them |
 | `NEXT` | an access does not pass the start of the next known table |
 | `BOUNDS` * | an access through a table's base stays in the table. The analysis needs only that a write through a base that is not the address of a watched place writes to none. Watched are the globals and properties that code reads by their numbers, and the layout of the object tables if a fact rests on it. Published stories break this, so the fact names the accesses that it is assumed of |
-| `NAMED` * | a write through a base of which too little is known writes to no watched place |
+| `NAMED` * | a write through a base of which neither the range nor the tables that it comes from are known writes to no watched place |
 | `INTERRUPT` * | no routine that the interpreter calls comes in between, where the routine of a timer or of a new line is not known |
 | `REFERRED` * | an open dispatch goes to a routine whose packed address is a constant in reached code, or a word at any address before the first routine |
 | `FOUND` * | the code that runs is in the text: a dispatch goes to a routine that the lift has, and no run goes past `z.jump` |

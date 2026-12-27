@@ -160,6 +160,24 @@ CHANGES = [
     ),
     ("a property has no default", OBJECTS, "cell = places.lookup({0, number});", "return;"),
     ("a byte has two", OBJECTS, "sets.low(value, cell->size)", "value"),
+    (
+        "only the first part of a sum is an address",
+        ANALYSIS,
+        "from = sets.joinFrom(operands[0]->from, operands[1]->from);",
+        "from = operands[0]->from;",
+    ),
+    (
+        "a table can start at a global",
+        ANALYSIS,
+        "llvm::none_of(base->from->few, one) && assume(op, Bounds)",
+        "assume(op, Bounds)",
+    ),
+    (
+        "a join has no address",
+        SETS,
+        "Any from = joinFrom(a->from, b->from);",
+        "Any from = nullptr;",
+    ),
     ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
     (
         "a quotient has the wrong corner",

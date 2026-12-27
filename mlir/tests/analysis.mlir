@@ -945,3 +945,43 @@ func.func @start() -> i16 {
   cf.br ^step
 }
 }
+
+// -----
+
+// Bases that nothing bounds. What counts is the address that they start from.
+// CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS", "NAMED"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %six = arith.constant 6 : i16
+  %table = arith.constant 1000 : i16
+  %global = arith.constant 256 : i16
+  z.set 16, %six
+  %any = z.loadw %table[%zero]
+  %offset = arith.muli %any, %six : i16
+  %field = arith.addi %offset, %table : i16
+  // CHECK: z.storew{{.*}}z.assumes = ["BOUNDS"]
+  z.storew %zero, %field[%zero]
+  // CHECK: z.storew{{.*}}z.assumes = ["NAMED"]
+  z.storew %zero, %any[%zero]
+  // CHECK: z.storew{{.*}}z.assumes = ["NAMED"]
+  z.storew %zero, %offset[%zero]
+  // CHECK: z.get 16{{.*}}{z.out = [#z.numbers<6>]}
+  // PROVEN: z.get 16{{[^{]*$}}
+  %0 = z.get 16
+  %test = arith.cmpi eq, %any, %zero : i16
+  %other = arith.addi %global, %offset : i16
+  cf.cond_br %test, ^store(%field : i16), ^store(%other : i16)
+^store(%base: i16):
+  // One of the addresses is that of a global.
+  // CHECK: z.storew{{.*}}{z.in = [#z.numbers<0>, unit, #z.numbers<0>]}
+  z.storew %zero, %base[%zero]
+  // CHECK: z.get 16{{[^{]*$}}
+  %1 = z.get 16
+  return %1 : i16
+}
+}

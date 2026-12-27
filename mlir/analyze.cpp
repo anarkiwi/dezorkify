@@ -497,6 +497,7 @@ private:
   Any compared(Any any, arith::CmpIPredicate how, Any other);
   ArrayRef<Test> testsOf(Block *block, Value value);
   Any compute(Operation *op, ArrayRef<Any> operands);
+  Any numbersOf(Operation *op, ArrayRef<Any> operands);
   void widen(Operation *op, MutableArrayRef<Any> in);
   Any computeRange(Operation *op, ArrayRef<Any> operands);
 
@@ -900,8 +901,21 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
   llvm::copy(before, in.begin());
 }
 
-/// The result of arithmetic. In a cycle its operands are widened.
+/// The result of arithmetic, which is computed from the addresses that are
+/// added to or masked. All else gives counts and offsets.
 Any Analyzer::compute(Operation *op, ArrayRef<Any> operands) {
+  Any made = numbersOf(op, operands), from = nullptr;
+  if (!made)
+    return made;
+  if (isa<arith::AddIOp, arith::AndIOp, arith::OrIOp>(op))
+    from = sets.joinFrom(operands[0]->from, operands[1]->from);
+  else if (isa<arith::SubIOp>(op))
+    from = operands[0]->from;
+  return sets.with(made, from);
+}
+
+/// The numbers of a result. In a cycle its operands are widened.
+Any Analyzer::numbersOf(Operation *op, ArrayRef<Any> operands) {
   SmallVector<Any, 2> in(operands);
   if (llvm::is_contained(in, nullptr))
     return nullptr;
@@ -1105,9 +1119,14 @@ void Analyzer::store(Operation *op, Any base, Any index, int width, Any value,
 /// Whether a write through a base that can go far is assumed not to reach a
 /// place that code names. It is not if the base is the address of one.
 bool Analyzer::staysApart(Operation *op, Any base) {
+  auto one = [&](int address) {
+    return isWatched(uint16_t(address), uint16_t(address));
+  };
   auto table = span(base, sets.of(0), 1);
   if (table && !isWatched(table->low, table->high))
     return assume(op, Bounds);
+  if (base->from && base->from != sets.anywhere)
+    return llvm::none_of(base->from->few, one) && assume(op, Bounds);
   bool within = table.has_value();
   for (int at = table ? table->low : 0; within && at <= table->high; ++at)
     within = isWatched(at, at);
@@ -1631,7 +1650,8 @@ LogicalResult Analyzer::visit(ProgramPoint *point) {
 
 Attribute Analyzer::fact(Any any) {
   MLIRContext *context = module.getContext();
-  if (!any || any == sets.all)
+  if (!any || (any->few.empty() && any->low == z::Least &&
+               any->high == z::Most && any->stride == 1))
     return UnitAttr::get(context);
   if (!any->few.empty())
     return z::NumbersAttr::get(context, SmallVector<int32_t>(any->few));
