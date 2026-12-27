@@ -8,6 +8,7 @@ exit status 1.
 
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,8 @@ SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
 DIALECT = Path("mlir/z.cpp")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
+# A broken analysis can go on for ever.
+SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
 
 # What is wrong then, the file, the code, and what replaces it.
@@ -196,9 +199,16 @@ def noticed(path: Path) -> str:
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
     tests = PLUGIN_TESTS if plugin else TESTS
-    done = subprocess.run(tests, capture_output=True, text=True, check=False)
-    failed = re.findall(r"^test (\w+) \.\.\. FAILED", done.stdout, re.M)
-    return ", ".join(failed) or ("nothing" if done.returncode == 0 else "the compiler")
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
+    with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
+        try:
+            output, ends = run.communicate(timeout=SECONDS)[0], []
+        except subprocess.TimeoutExpired:
+            # What the tests have started ends with them.
+            os.killpg(run.pid, signal.SIGKILL)
+            output, ends = run.communicate()[0], ["the time"]
+    failed = re.findall(r"^test (\w+) \.\.\. FAILED", output, re.M) + ends
+    return ", ".join(failed) or ("nothing" if run.returncode == 0 else "the compiler")
 
 
 def main() -> int:
