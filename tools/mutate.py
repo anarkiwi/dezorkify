@@ -19,7 +19,9 @@ ANALYSIS = Path("mlir/analyze.cpp")
 SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
 DIALECT = Path("mlir/z.cpp")
+DESCENT = Path("src/descend.rs")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
+LISTING_TESTS = "cargo test --release --locked --test decode".split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -63,6 +65,14 @@ CHANGES = [
     ("the first depth stays", SHOW, "depth < depths[to]", "depths[to] == usize::MAX"),
     ("a peek needs nothing", SHOW, "after.max(1)", "after"),
     ("one value is dropped", SHOW, "before - usize::from(*count)", "before - 1"),
+    ("the main routine has no name", DESCENT, "decoded.head(decoder, &data);", ""),
+    ("any byte is the main header", DESCENT, "header == Ok((pc, 0)) && ", ""),
+    (
+        "the main header needs no name",
+        DESCENT,
+        "packed.is_some_and(named)",
+        "packed.is_some_and(|n| named(n) || n > 0)",
+    ),
     (
         "a write is always one",
         ANALYSIS,
@@ -436,7 +446,8 @@ def noticed(path: Path) -> str:
         build = ["mlir/build.sh", str(Path(os.environ["Z_PLUGIN"]).parent)]
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
-    tests = PLUGIN_TESTS if plugin else TESTS
+    listing = LISTING_TESTS if path == DESCENT else TESTS
+    tests = PLUGIN_TESTS if plugin else listing
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
         try:

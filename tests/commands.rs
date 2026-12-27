@@ -327,7 +327,10 @@ fn pcode_prints_a_module() {
     };
     let reached = pcode(&["--no-sweep"]);
     assert!(reached.starts_with("module attributes {z.version = 5 : i32, "));
-    assert!(reached.contains("\nfunc.func @start() -> i16 "));
+    // The library of Inform names the routine that the story starts with.
+    let (_, entry) = reached.split_once("z.entry = @r").unwrap();
+    let entry = entry.split(',').next().unwrap();
+    assert!(reached.contains(&format!("\nfunc.func @r{entry}() -> i16 ")));
     assert!(reached.ends_with("\n}\n"));
     let functions = |text: &str| text.matches("\nfunc.func @").count();
     assert!(functions(&reached) > 5);
