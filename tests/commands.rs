@@ -314,3 +314,22 @@ fn explore_prints_sides_and_faults() {
     assert_eq!(first["seed"], 1);
     assert!(found["faults"][0]["way"]["changes"][0]["step"].is_u64());
 }
+
+#[test]
+fn pcode_prints_a_module() {
+    let files = Files::new("");
+    let pcode = |options: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dezorkify"));
+        let run = command.arg("pcode").arg(files.path("play")).args(options);
+        let run = run.output().unwrap();
+        assert!(run.status.success() && run.stderr.is_empty());
+        String::from_utf8(run.stdout).unwrap()
+    };
+    let reached = pcode(&["--no-sweep"]);
+    assert!(reached.starts_with("module attributes {z.version = 5 : i32, "));
+    assert!(reached.contains("\nfunc.func @start() -> i16 "));
+    assert!(reached.ends_with("\n}\n"));
+    let functions = |text: &str| text.matches("\nfunc.func @").count();
+    assert!(functions(&reached) > 5);
+    assert!(functions(&pcode(&[])) >= functions(&reached));
+}
