@@ -209,7 +209,7 @@ fn go<'a>(
         found.turns.push(Turn {
             changes: found.last.changes(&snapshot),
             text: machine.take_output().text,
-            draws: machine.counts.draws.wrapping_sub(counts.draws),
+            draws: (machine.counts.draws - counts.draws) as u32,
             restarts: machine.counts.restarts.wrapping_sub(counts.restarts),
             frames: machine.core.calls.len() as u32,
             steps: machine.steps() - steps,
