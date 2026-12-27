@@ -89,6 +89,12 @@ struct Version {
 };
 using Versions = std::array<Version *, VariableCount>;
 
+/// Variables that something without a version for them wrote anything to.
+struct Loose {
+  /// Since the version that holds was made, and since the routine was called.
+  Variables held, written;
+};
+
 /// A way from one version to another. Those of an operation come from the ones
 /// before it, and go to none if it does not make one.
 struct Edge {
@@ -532,8 +538,8 @@ static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
   return parts;
 }
 
-/// The variables that operations were found to write where the text does not
-/// say it.
+/// The variables that operations were found to write some value to where the
+/// text does not say it.
 using Strays = llvm::DenseMap<Operation *, Variables>;
 
 class Analyzer {
@@ -579,9 +585,6 @@ private:
     change(known, changed);
   }
   void give(Value value, Any any) { give(stateOf(value), any); }
-  Known &returned(func::FuncOp function) {
-    return callees[numbers[function]].result;
-  }
 
   // Values.
   Any anyOf(Type type) { return type.isInteger(1) ? sets.truth : sets.all; }
@@ -615,6 +618,9 @@ private:
     unsigned enters;
     Known result = {};
     Versions entry = {}, exit = {};
+    /// The globals without a version at the entry that are loose at a call, and
+    /// those without one at the end that are written like that.
+    Variables looseIn, looseOut;
   };
   /// Where dispatches enter that can go to the same routines, and where they
   /// return to.
@@ -643,6 +649,12 @@ private:
   void join(Version *version, Any value, Any written, bool kept,
             Version *same = nullptr);
   void flow(const Edge &edge);
+  void loosen(Version *version) { join(version, sets.all, sets.all, false); }
+  template <typename RangeT> Variables loosen(RangeT &&edges, Variables which);
+  /// Add to the globals that are loose somewhere.
+  bool grow(Variables &all, const Variables &more) {
+    return !writing && std::exchange(all, all | more) != (all | more);
+  }
   void connect(const Edge &edge) { follow(edges.emplace_back(edge)); }
   void follow(const Edge &edge);
   void settle();
@@ -668,16 +680,24 @@ private:
   Any valueOf(Operation *op, unsigned variable) {
     for (const Edge &link : links[op])
       if (link.from->variable == variable)
-        return sets.join(look(link.from), look(stray[variable]));
+        return loose.held[variable]
+                   ? sets.all
+                   : sets.join(look(link.from), look(stray[variable]));
     return look(ever[variable]);
   }
   /// Write to a variable, for sure or not. If the operation has no version for
-  /// that, all that read the variable can read it.
+  /// that, the variable is loose if it can be anything. Else all that read it
+  /// can read the value.
   void assign(Operation *op, unsigned variable, Any value, bool sure = false) {
     Version *to = nullptr;
     for (const Edge &link : links[op])
       if (link.to && link.to->variable == variable)
         to = link.to;
+    if (!to && value == sets.all) {
+      loose.held.set(variable);
+      loose.written.set(variable);
+      return join(ever[variable], value, value, false);
+    }
     if (!to && !writing)
       strays[op].set(variable);
     if (to && sure)
@@ -771,8 +791,6 @@ private:
   }
   /// Other code can run, which sets the globals.
   void clobber(Operation *op) {
-    if (!isFirst(op, &stray))
-      return;
     for (unsigned global = FirstGlobal; global < VariableCount; ++global)
       assign(op, global, sets.all);
   }
@@ -870,6 +888,9 @@ private:
   std::vector<std::pair<Operation *, Callee *>> callers;
   /// The versions that are equal to a value of the routine.
   DenseMap<Value, SmallVector<Version *, 1>> equal;
+  /// What is loose at the visited operation, and where each block starts.
+  Loose loose;
+  std::vector<Loose> looseAt;
   /// What is written where the text does not say that it is, and all that a
   /// variable ever is.
   Versions stray, ever;
@@ -1059,6 +1080,7 @@ LogicalResult Analyzer::initialize() {
   for (unsigned number = 0; number < functions.size(); ++number)
     sort(number);
   waiting.resize(blocks.size());
+  looseAt.resize(blocks.size());
   findEffects();
   openGate = makeGate();
   openGate->open = true;
@@ -2289,6 +2311,19 @@ void Analyzer::join(Version *version, Any value, Any written, bool kept,
     grown.push_back(version);
 }
 
+/// Make the versions that edges go to anything if their variables are among
+/// these. Returns the others.
+template <typename RangeT>
+Variables Analyzer::loosen(RangeT &&edges, Variables which) {
+  if (which.any())
+    for (const Edge &edge : edges)
+      if (edge.to && which[edge.to->variable]) {
+        loosen(edge.to);
+        which.reset(edge.to->variable);
+      }
+  return which;
+}
+
 /// What is left of a version if a test holds or not.
 Any Analyzer::limited(Any any, const Version *version, Value test, bool holds) {
   for (Value value : partsOf(test))
@@ -2397,6 +2432,8 @@ void Analyzer::finish() {
       if (named.test(n) && !callee.entry[n]) {
         callee.entry[n] = make(n);
         added[&callee].set(n);
+        if (callee.looseIn[n])
+          join(callee.entry[n], sets.all, nullptr, true);
       }
   };
   llvm::for_each(callees, complete);
@@ -2483,6 +2520,14 @@ bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
     for (const Edge &link : links[op])
       if (link.to)
         follow(link);
+  // What is loose before the call and what is after it.
+  const Variables before = loose.held;
+  if (nothing)
+    loosen(links[op], before);
+  if (!isa<z::Sys>(op))
+    for (const Edge &link : links[op])
+      if (link.to)
+        loose.held.reset(link.to->variable);
   SmallVector<Any> values;
   for (Value value : arguments)
     values.push_back(at(value));
@@ -2497,8 +2542,21 @@ bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
         if (isa<z::Sys>(op) && entry)
           join(entry, sets.all, nullptr, true);
     }
+    for (unsigned n = 0; n < VariableCount && before.any(); ++n)
+      if (before[n] && to.entry[n])
+        join(to.entry[n], sets.all, nullptr, true);
+      else if (before[n])
+        to.looseIn.set(n);
     Any back = read(to.result).any;
     result = sets.join(result, back);
+    if (back) {
+      Variables left = to.looseOut;
+      for (unsigned n = 0; n < VariableCount && before.any(); ++n)
+        if (before[n] && (!to.exit[n] || (look(to.exit[n]), to.exit[n]->kept)))
+          left.set(n);
+      loose.held |= left;
+      loose.written |= to.looseOut;
+    }
     if (!back || !isFirst(op, &to, true))
       return;
     for (const Edge &link : links[op])
@@ -2516,12 +2574,12 @@ bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
     lead(callees[*target]);
   }
   if (gate) {
-    auto before = std::make_pair(gate->passed, gate->fewest);
+    auto last = std::make_pair(gate->passed, gate->fewest);
     for (auto [all, value] : llvm::zip(gate->passed, values))
       all = sets.join(all, value);
     gate->fewest = std::min(gate->fewest, given);
     if (!writing && (isFirst(gate, nullptr) ||
-                     before != std::make_pair(gate->passed, gate->fewest)))
+                     last != std::make_pair(gate->passed, gate->fewest)))
       again(gate->enters);
     lead(*gate);
   }
@@ -2602,7 +2660,8 @@ void Analyzer::branch(BranchOpInterface op) {
     for (const Edge &link : llvm::make_filter_range(links[op], isOn))
       if (Any any = link.fork ? look(link.from) : nullptr;
           any && !limited(any, link.from, test, n == 0))
-        possible &= look(stray[link.from->variable]) != nullptr;
+        possible &= loose.held[link.from->variable] ||
+                    look(stray[link.from->variable]) != nullptr;
     SmallVector<Any> given;
     for (Value operand : op.getSuccessorOperands(n).getForwardedOperands())
       given.push_back(after(at(operand), operand));
@@ -2616,6 +2675,10 @@ void Analyzer::branch(BranchOpInterface op) {
         follow(link);
       else if (link.fork)
         flow(link);
+    Loose &there = looseAt[order.lookup(to)];
+    auto rest = loosen(llvm::make_filter_range(links[op], isOn), loose.held);
+    if (grow(there.held, rest) | grow(there.written, loose.written))
+      again(order.lookup(to));
     reach(to);
   }
 }
@@ -2687,6 +2750,13 @@ bool Analyzer::step(Operation *op) {
     for (const Edge &link : links[op])
       if (link.to && link.to != replaced)
         follow(link);
+  if (goesOn && !isa<func::CallOp, z::Dispatch>(op))
+    loose.held = loosen(
+        llvm::make_filter_range(
+            links[op], [&](const Edge &link) { return link.to != replaced; }),
+        loose.held);
+  if (replaced)
+    loose.held.reset(replaced->variable);
   return goesOn;
 }
 
@@ -2730,6 +2800,8 @@ bool Analyzer::act(Operation *op) {
           }
           give(op.getValue(), from->value);
         }
+        if (loose.held[op.getVariable()])
+          give(op.getValue(), sets.all);
         return true;
       })
       .Case([&](z::Set op) {
@@ -2871,7 +2943,14 @@ bool Analyzer::act(Operation *op) {
         if (isFirst(op, nullptr))
           for (const Edge &link : links[op])
             follow(link);
-        give(returned(op->getParentOfType<func::FuncOp>()), in[0]);
+        Callee &own = callees[numbers[op->getParentOfType<func::FuncOp>()]];
+        loosen(links[op], loose.held);
+        Variables left = loose.written;
+        for (Version *exit : own.exit)
+          if (exit)
+            left.reset(exit->variable);
+        change(own.result, grow(own.looseOut, left));
+        give(own.result, in[0]);
         return false;
       })
       .Case([&](z::Throw op) {
@@ -2880,6 +2959,9 @@ bool Analyzer::act(Operation *op) {
             for (const Edge &link : links[op])
               if (Version *exit = callees[function].exit[link.from->variable])
                 connect({Edge::Thrown, 0, link.from, exit});
+          for (Version *exit : callees[function].exit)
+            if (exit && loose.held[exit->variable])
+              loosen(exit);
           give(callees[function].result, in[0]);
         }
         return false;
@@ -2923,6 +3005,8 @@ void Analyzer::visit(unsigned place) {
             else if (exit)
               join(exit, nullptr, nullptr, true);
         }
+        if (back)
+          change(gate->result, grow(gate->looseOut, to.looseOut));
         give(gate->result, back);
         continue;
       }
@@ -2944,6 +3028,7 @@ void Analyzer::visit(unsigned place) {
       again(gate->enters + 1);
     return settle();
   }
+  loose = looseAt[place];
   run(blocks[place]);
   for (Operation &op : *blocks[place])
     if (!step(&op))
@@ -3026,14 +3111,16 @@ void Analyzer::annotate(const z::Ends &tables) {
     eachStart(number, [&](Block &block, const Versions &start) {
       SmallVector<Attribute> all;
       for (unsigned n = FirstGlobal; n < VariableCount; ++n)
-        all.push_back(fact(program.variables.test(n)
-                               ? sets.join(start[n]->value, stray[n]->value)
-                               : nullptr));
+        all.push_back(fact(!program.variables.test(n) ? nullptr
+                           : looseAt[order.lookup(&block)].held[n]
+                               ? sets.all
+                               : sets.join(start[n]->value, stray[n]->value)));
       block.front().setAttr("z.globals", builder.getArrayAttr(all));
     });
   for (func::FuncOp function : functions)
     for (Block &block : function.getBody()) {
       here = order.lookup(&block);
+      loose = looseAt[here];
       bool live = reached.contains(&block);
       for (Operation &op : block) {
         SmallVector<Any> in;

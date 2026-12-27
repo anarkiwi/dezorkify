@@ -92,6 +92,7 @@ fn analysis_finds_what_can_be() {
     for (file, prefix, options) in [
         ("analysis", "CHECK", others),
         ("analysis", "PROVEN", "assume=FOUND"),
+        ("analysis", "GLOBALS", "globals=true"),
         ("ends", "CHECK", ""),
         ("ends", "WITHOUT", others),
         ("basis", "CHECK", "basis=true"),
