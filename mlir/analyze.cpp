@@ -24,11 +24,13 @@
 #include "objects.h"
 #include "z.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include <array>
 #include <numeric>
+#include <set>
 
 using namespace mlir;
 using z::Any;
@@ -478,8 +480,8 @@ public:
   LogicalResult visit(ProgramPoint *point) override;
 
   void again(ProgramPoint *point, DataFlowSolver *solver) {
-    if (waiting.insert(point).second)
-      solver->enqueue({point, this});
+    if (waiting.insert({order.lookup(point), point}).second)
+      solver->enqueue({programPoint, this});
   }
 
   /// Write what was found to the operations.
@@ -561,9 +563,10 @@ private:
   Any table(Operation *op, const Span &span, Any from);
   void write(const Span &span, Any value);
   void writeFrom(Operation *op, Any from);
-  /// Whether to leave a write to a range for later. An index that grows without
-  /// an end is a range before that, and what is written stays. So ranges are
-  /// written to when nothing else is left to visit.
+  /// Whether to leave a write for later. An index that grows without an end is
+  /// a range before that, a base can be near a watched place on its way, and
+  /// what is written stays. So such writes wait until nothing else is left to
+  /// visit.
   bool defer() {
     if (settled || writing)
       return false;
@@ -652,7 +655,10 @@ private:
 
   /// The point that is visited, and all that wait for it.
   ProgramPoint *here = nullptr;
-  llvm::DenseSet<ProgramPoint *> waiting;
+  std::set<std::pair<unsigned, ProgramPoint *>> waiting;
+  /// Which point to visit first: callees before callers, and what a block goes
+  /// to after it. So most of what a block takes has come when it is visited.
+  DenseMap<ProgramPoint *, unsigned> order;
   /// Where all open dispatches enter, where they return to, and what holds
   /// everywhere.
   ProgramPoint *openEntry, *openExit, *programPoint;
@@ -673,8 +679,9 @@ private:
   DenseMap<Span::Key, std::optional<Content>> contents;
   /// The bytes of globals that the text names by their numbers.
   llvm::BitVector named{MemoryBytes};
-  /// The bytes that are read through some addresses, until another span is.
-  DenseMap<Any, llvm::BitVector> owned;
+  /// The origins of the writes without a known end that went to all cells they
+  /// can, until code reads another span.
+  llvm::DenseSet<Any> spread;
 
   bool writing = false;
   llvm::SmallSetVector<StringRef, 8> used;
@@ -781,6 +788,25 @@ LogicalResult Analyzer::initialize(Operation *top) {
     read<State>(openEntry);
     read<Program>(programPoint);
   }
+
+  // Each routine comes after those that it calls, but for recursion.
+  llvm::BitVector seen(functions.size());
+  std::function<void(unsigned)> sort = [&](unsigned number) {
+    if (seen.test(number))
+      return;
+    seen.set(number);
+    func::FuncOp function = functions[number];
+    function.walk([&](func::CallOp call) {
+      sort(names.lookup(call.getCalleeAttr().getAttr()));
+    });
+    for (Block *block :
+         llvm::ReversePostOrderTraversal<Block *>(&function.getBody().front()))
+      order[getProgramPointBefore(block)] = order.size();
+  };
+  for (unsigned number = 0; number < functions.size(); ++number)
+    sort(number);
+  for (ProgramPoint *point : {openEntry, openExit, settling})
+    order[point] = order.size();
 
   Flow start;
   start.live = true;
@@ -1197,7 +1223,7 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
 
 void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
                      int width, Any value, Flow &now) {
-  auto change = [&](const Span &span) {
+  auto change = [&](const Span &span, Any value) {
     int end = globals + GlobalBytes - 1;
     for (int at = std::max(span.low, globals); at <= std::min(span.last(), end);
          ++at)
@@ -1223,27 +1249,40 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
       return now.write(*global, value);
     }
   each(sets, base, index, [&](Any base, Any index) {
-    if (one(base) && one(index)) {
-      write(address(base, index), value);
-      if (auto global = word(base, index))
-        return now.mayWrite(*global, value, sets);
-      return change(address(base, index));
-    }
-    auto where = span(base, index, width);
-    if (where && !defer())
+    bool single = one(base) && one(index);
+    auto where = single ? address(base, index) : span(base, index, width);
+    if (where) {
+      if (!single && defer())
+        return;
       write(*where, value);
-    if (where && !isWatched(where->low, where->last()))
+      auto global = single ? word(base, index) : std::nullopt;
+      if ((!global && !isWatched(where->low, where->last())) || defer())
+        return;
+      if (global)
+        return now.mayWrite(*global, value, sets);
+      if (single || !staysApart(op, base))
+        change(*where, value);
       return;
-    if (!staysApart(op, base)) {
+    }
+    Any own = origin(base, from);
+    bool known = own && own != sets.anywhere;
+    if (known ? !assume(op, Bounds) : !staysApart(op, base)) {
+      if (defer())
+        return;
       Span all{0, UINT16_MAX, 1, 1};
-      if (!where)
-        write(all, sets.all);
-      return change(where.value_or(all));
+      write(all, sets.all);
+      return change(all, sets.all);
     }
-    if (!where) {
-      note(written, op, which, from);
-      writeFrom(op, origin(base, from));
-    }
+    note(written, op, which, from);
+    writeFrom(op, own);
+    // The watched places that the base comes from are its own.
+    if (known)
+      for (int address : own->few)
+        if (int at = uint16_t(address); isWatched(at, at)) {
+          if (defer())
+            return;
+          change({at, at, 0, 1}, sets.all);
+        }
   });
 }
 
@@ -1411,7 +1450,7 @@ Any Analyzer::table(Operation *op, const Span &span, Any from) {
     for (int at = span.low; at <= span.high; at += std::max(span.step, 1))
       tables->bytes.set(at, at + span.width);
   if (changed)
-    owned.clear();
+    spread.clear();
   change(tables, changed);
   return sets.join(made, read<Known>(getLatticeAnchor<Table>(span.key()))->any);
 }
@@ -1454,14 +1493,14 @@ void Analyzer::writeFrom(Operation *op, Any from) {
            llvm::any_of(owners->few,
                         [&](int address) { return from->contains(address); });
   };
-  llvm::BitVector &bytes = owned[from];
-  if (bytes.empty()) {
-    bytes.resize(MemoryBytes);
-    for (auto &[key, owners] : tables->spans) {
-      auto [low, high, step, width] = key;
-      for (int at = low; at <= high && shares(owners); at += std::max(step, 1))
-        bytes.set(at, at + width);
-    }
+  // What is written stays, so once is enough for the same cells.
+  if (!spread.insert(from).second)
+    return;
+  llvm::BitVector bytes(MemoryBytes);
+  for (auto &[key, owners] : tables->spans) {
+    auto [low, high, step, width] = key;
+    for (int at = low; at <= high && shares(owners); at += std::max(step, 1))
+      bytes.set(at, at + width);
   }
   for (auto &[key, owners] : tables->spans) {
     auto [low, high, step, width] = key;
@@ -1762,11 +1801,18 @@ bool Analyzer::step(Operation *op, Flow &now) {
           now.write(uint8_t(few[0]), in[1], op.getValue());
           return true;
         }
-        for (unsigned n = 0; n < VariableCount; ++n)
-          if (few.empty() || llvm::any_of(few, [&](int number) {
-                return uint8_t(number) == n;
-              }))
-            now.mayWrite(n, in[1], sets);
+        llvm::BitVector can(VariableCount);
+        for (int number : few)
+          can.set(uint8_t(number));
+        for (unsigned n = 0; n < VariableCount && few.empty(); ++n)
+          can[n] = in[0]->low < 0 || in[0]->high >= int(VariableCount) ||
+                   in[0]->contains(n);
+        // A number that can be that of any global says nothing.
+        if (can.find_first_unset_in(FirstGlobal, VariableCount) < 0 &&
+            assume(op, Named))
+          can.reset(FirstGlobal, VariableCount);
+        for (unsigned n : can.set_bits())
+          now.mayWrite(n, in[1], sets);
         return true;
       })
       .Case<z::Loadb, z::Loadw>([&](auto op) {
@@ -1780,10 +1826,18 @@ bool Analyzer::step(Operation *op, Flow &now) {
       })
       .Case([&](z::Copy op) {
         int size = std::max(std::abs(in[2]->low), std::abs(in[2]->high));
+        // Without a size it has no known end.
+        bool open = sets.with(in[2], nullptr) == sets.anywhere;
+        auto write = [&](unsigned which, Any to) {
+          if (open)
+            store(op, which, to, sets.all, 1, sets.all, now);
+          else
+            fill(op, which, to, size, now);
+        };
         if (in[1]->contains(0))
-          fill(op, 0, in[0], size, now);
+          write(0, in[0]);
         if (Any to = sets.without(in[1], 0))
-          fill(op, 1, to, size, now);
+          write(1, to);
         return true;
       })
       .Case([&](z::Line op) {
@@ -1885,13 +1939,16 @@ bool Analyzer::step(Operation *op, Flow &now) {
 }
 
 LogicalResult Analyzer::visit(ProgramPoint *point) {
-  waiting.erase(point);
+  // The solver has a turn for each point that waits. Edges that come to be live
+  // give it a point.
+  if (!settled && point != programPoint) {
+    again(point, &solver);
+    return success();
+  }
+  if (!settled)
+    point = waiting.extract(waiting.begin()).value().second;
   here = point;
   if (point == settling) {
-    if (!waiting.empty()) {
-      again(point, &solver);
-      return success();
-    }
     settled = true;
     for (ProgramPoint *block : late.takeVector())
       (void)visit(block);

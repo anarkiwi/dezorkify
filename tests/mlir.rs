@@ -235,8 +235,8 @@ fn published_stories_pass() {
     }
 }
 
-/// A counter in a global, a property or a table goes to a constant that is far away, before many
-/// blocks that depend on it.
+/// A counter in a global, a property or a table goes to a constant that is far away, after many
+/// blocks that depend on it. These are visited before the next step.
 #[test]
 fn the_time_does_not_depend_on_how_far_a_story_counts() {
     for (get, set) in [
@@ -267,20 +267,23 @@ fn counts(get: &str, set: &str) {
         %data = arith.constant 135 : i16
         %some = z.random %five
         cf.br ^b0
-        ^b0:
+        ",
+    );
+    for n in 0..blocks {
+        text += &format!("^b{n}:\n%n{n} = {get}\ncf.br ^b{}\n", n + 1);
+    }
+    text += &format!(
+        "^b{blocks}:
         %a = {get}
         %b = arith.addi %a, %one : i16
         {set}
         %c = arith.cmpi eq, %b, %last : i16
-        cf.br ^b1
+        cf.cond_br %c, ^end, ^b0
+        ^end:
+        return %b : i16
+        }}
+        }}
         ",
-    );
-    for n in 1..=blocks {
-        text += &format!("^b{n}:\n%n{n} = {get}\ncf.br ^b{}\n", n + 1);
-    }
-    text += &format!(
-        "^b{}:\ncf.cond_br %c, ^end, ^b0\n^end:\nreturn %b : i16\n}}\n}}\n",
-        blocks + 1
     );
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let path = dir.path().join("far.mlir");
@@ -399,6 +402,32 @@ fn an_assumption_that_is_broken_is_named() {
         &[0xe1, 0x97, 0, 0, 7, 0x95, 21, 0xb0],
     ];
     assert_eq!(opened("a store", &story, &code), [12]);
+}
+
+/// A store from the address of a global can go to that one, and is assumed to go to no other. Nor is
+/// one to a variable of an unknown number.
+#[test]
+fn a_global_that_is_written_from_elsewhere_is_named() {
+    let mut story = room_for_code();
+    let (own, other) = (make::GLOBALS as u16 + 10, make::GLOBALS as u16 + 12);
+    story[own.into()..][..4].copy_from_slice(&[40, 5, 41, 6]);
+    let less = |by: u16| [0xd5, 0x8f, 0, by.to_be_bytes()[0], by.to_be_bytes()[1], 0];
+    // add g05 g06 -> g07; rtrue
+    let read = [0x74, 21, 22, 23, 0xb0];
+    // storeb own sp 7
+    let store = [0xe2, 0x27, own.to_be_bytes()[0], own.to_be_bytes()[1], 0, 7];
+    for (to, open) in [(own, vec![]), (other, vec![15])] {
+        let code = [&find(&story, to)[..], &less(own), &store, &read];
+        assert_eq!(opened("a store", &story, &code), open);
+    }
+    // store [sp] 7, to g06
+    let code = [
+        &find(&story, other)[..],
+        &less(other - 22),
+        &[0xcd, 0x9f, 0, 7],
+        &read,
+    ];
+    assert_eq!(opened("a number", &story, &code), [15]);
 }
 
 /// A store through an unknown address writes to a property that is read by its number.

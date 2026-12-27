@@ -990,7 +990,8 @@ func.func @start() -> i16 {
 
 // -----
 
-// Bases that nothing bounds. What counts is the address that they start from.
+// Bases that nothing bounds. What counts is the address that they start from. One
+// that starts from a global can write to it, but to no other.
 // CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS", "NAMED"],
 // PROVEN: module attributes {z.assumes = ["LEGAL"],
 module attributes {z.version = 3 : i32, z.entry = @start,
@@ -1003,6 +1004,7 @@ func.func @start() -> i16 {
   %table = arith.constant 1000 : i16
   %global = arith.constant 256 : i16
   z.set 16, %six
+  z.set 17, %six
   %head = arith.constant 12 : i16
   %any = z.loadw %head[%head]
   %offset = arith.muli %any, %six : i16
@@ -1021,10 +1023,13 @@ func.func @start() -> i16 {
   cf.cond_br %test, ^store(%field : i16), ^store(%other : i16)
 ^store(%base: i16):
   // One of the addresses is that of a global.
-  // CHECK: z.storew{{.*}}{z.in = [#z.numbers<0>, unit, #z.numbers<0>]}
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<256, 1000>, unit], z.assumes = ["BOUNDS"]
   z.storew %zero, %base[%zero]
   // CHECK: z.get 16{{[^{]*$}}
   %1 = z.get 16
+  // CHECK: z.get 17{{.*}}{z.out = [#z.numbers<6>]}
+  // PROVEN: z.get 17{{[^{]*$}}
+  %2 = z.get 17
   return %1 : i16
 }
 }
@@ -1542,5 +1547,169 @@ func.func @start() -> i16 {
   %0 = z.loadw %free[%zero]
   z.setattr %one[%one], true
   return %0 : i16
+}
+}
+
+// -----
+
+// A write that starts from the data of a property can go to that property, and is
+// assumed to go to no other.
+// CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS", "TABLES"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %head = arith.constant 12 : i16
+  %data = arith.constant 146 : i16
+  %any = z.loadw %head[%head]
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<146>, unit], z.assumes = ["BOUNDS"]
+  z.storew %one, %data[%any]
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<1>, #z.numbers<7>], z.out = [#z.range<0 to 255 by 1>]}
+  %0 = z.prop %one[%seven]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<256>]}
+  // PROVEN: z.prop{{.*}}{z.in = [#z.numbers<1>, #z.numbers<5>]}
+  %1 = z.prop %one[%five]
+  return %1 : i16
+}
+}
+
+// -----
+
+// A write near a global on its way to an index without an end.
+// CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 8]> : tensor<91xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %last = arith.constant 100 : i16
+  %table = arith.constant 250 : i16
+  z.set 16, %one
+  cf.br ^step(%zero : i16)
+^step(%n: i16):
+  // CHECK: z.storeb{{.*}}{z.apart = [unit, #z.numbers<250>, unit], z.assumes = ["BOUNDS"]
+  z.storeb %zero, %table[%n]
+  %next = arith.addi %n, %one : i16
+  // CHECK: z.get 16{{.*}}{z.out = [#z.numbers<1>]}
+  // PROVEN: z.get 16{{[^{]*$}}
+  %0 = z.get 16
+  %test = arith.cmpi eq, %0, %last : i16
+  %1 = arith.cmpi sgt, %next, %last : i16
+  cf.cond_br %test, ^end, ^step(%next : i16)
+^end:
+  return %0 : i16
+}
+}
+
+// -----
+
+// Variables by a number that is not known. One with a range says which.
+// CHECK: module attributes {z.assumes = ["LEGAL", "NAMED"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %six = arith.constant 6 : i16
+  %mask = arith.constant 31 : i16
+  %head = arith.constant 12 : i16
+  z.set 16, %six
+  z.set 40, %six
+  %any = z.loadw %head[%head]
+  %some = arith.andi %any, %mask : i16
+  // CHECK: z.setvar{{.*}}{z.in = [#z.range<0 to 31 by 1>, #z.numbers<0>]}
+  z.setvar %some, %zero
+  // CHECK: z.get 16{{.*}}{z.out = [#z.numbers<0, 6>]}
+  // PROVEN: z.get 16{{.*}}{z.out = [#z.numbers<0, 6>]}
+  %0 = z.get 16
+  // CHECK: z.get 40{{.*}}{z.out = [#z.numbers<6>]}
+  // PROVEN: z.get 40{{.*}}{z.out = [#z.numbers<6>]}
+  %1 = z.get 40
+  // CHECK: z.setvar{{.*}}{z.assumes = ["NAMED"]
+  // PROVEN: z.setvar{{[^{]*$}}
+  z.setvar %any, %any
+  // CHECK: z.get 40{{.*}}{z.out = [#z.numbers<6>]}
+  // PROVEN: z.get 40{{[^{]*$}}
+  %2 = z.get 40
+  return %2 : i16
+}
+}
+
+// -----
+
+// A copy of a size that is not known stays in its table.
+// CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 8]> : tensor<91xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %head = arith.constant 12 : i16
+  %table = arith.constant 64 : i16
+  %to = arith.constant 72 : i16
+  %other = arith.constant 84 : i16
+  %a = z.loadw %head[%head]
+  // CHECK: z.copy{{.*}}{z.apart = [unit, #z.numbers<72>, unit], z.assumes = ["BOUNDS"]
+  z.copy %table, %to, %a
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<1>]}
+  // PROVEN: z.loadb{{.*}}{z.in = [#z.numbers<84>, #z.numbers<0>], z.out = [#z.range<0 to 255 by 1>]}
+  %0 = z.loadb %other[%zero]
+  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<72>, #z.numbers<0>], z.out = [#z.range<0 to 255 by 1>]}
+  %1 = z.loadb %to[%zero]
+  return %0 : i16
+}
+}
+
+// -----
+
+// A few bytes from the address of a global on. Nothing is assumed of them.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %five = arith.constant 5 : i16
+  %mask = arith.constant 31 : i16
+  %head = arith.constant 12 : i16
+  %global = arith.constant 256 : i16
+  z.set 17, %five
+  %any = z.loadw %head[%head]
+  %index = arith.andi %any, %mask : i16
+  // CHECK: z.storeb{{.*}}{z.in = [#z.numbers<5>, #z.numbers<256>, #z.range<0 to 31 by 1>]}
+  z.storeb %five, %global[%index]
+  %0 = z.get 16
+  // CHECK: z.get 17{{[^{]*$}}
+  // PROVEN: z.get 17{{[^{]*$}}
+  %1 = z.get 17
+  return %1 : i16
 }
 }
