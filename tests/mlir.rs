@@ -8,7 +8,7 @@ mod make;
 mod play;
 #[path = "common/shadow.rs"]
 mod shadow;
-use dezorkify::{Story, disassemble, lift};
+use dezorkify::{Object, Story, disassemble, lift};
 use indicatif::{ParallelProgressIterator, ProgressIterator};
 use rayon::prelude::*;
 use shadow::{
@@ -709,6 +709,69 @@ fn a_pointer_stays_in_the_tables_that_it_is_stepped_through() {
             assert_eq!(found, [addresses, words], "{seed}");
         }
     });
+}
+
+/// A test of a property tells which objects the parent is, also when it is read again, but not after
+/// something is moved.
+#[test]
+fn a_test_of_a_property_tells_which_objects_can_be() {
+    let story = room_for_code();
+    let base = Story::new(story.clone()).unwrap();
+    let objects = base.objects().unwrap();
+    let leaf = objects.iter().find(|object| object.child == 0).unwrap().id;
+    let others: Vec<_> = objects.iter().filter(|object| object.id != leaf).collect();
+    let (start, mut exact) = (make::SINGLE + 1, 0);
+    for (parent, next) in others.iter().zip(others.iter().skip(1)) {
+        let of = parent.properties.iter().filter(|p| p.data.len() <= 2);
+        for (number, moves) in of.flat_map(|p| [(p.id, false), (p.id, true)]) {
+            let value = |object: &Object| {
+                let own = object.properties.iter().find(|p| p.id == number);
+                let default = base.layout().objects as usize + 2 * usize::from(number) - 2;
+                let data = own.map_or(&story[default..default + 2], |p| {
+                    &p.data[..p.data.len().min(2)]
+                });
+                data.iter()
+                    .fold(0u16, |all, &byte| all << 8 | u16::from(byte))
+            };
+            let wanted = value(parent);
+            let [high, low] = wanted.to_be_bytes();
+            let ids = [leaf, parent.id, next.id].map(|id| id as u8);
+            let code = [
+                // insert_obj leaf parent; get_parent leaf -> l1; get_prop l1 number -> l2
+                &[0x0e, ids[0], ids[1], 0x93, ids[0], 1, 0x51, 1, number, 2][..],
+                // je l2 wanted ?~rtrue
+                &[0xc1, 0x8f, 2, high, low, 0x41],
+                // insert_obj leaf next
+                &[0x0e, ids[0], ids[2]][..if moves { 3 } else { 0 }],
+                // get_parent leaf -> l3; add l3 1 -> g05; rtrue
+                &[0x93, ids[0], 3, 0x54, 3, 1, 21, 0xb0],
+            ]
+            .concat();
+            let mut bytes = story.clone();
+            bytes[start..start + code.len()].copy_from_slice(&code);
+            let story = Story::new(bytes).unwrap();
+            let (_, open) = hold("a test", &story, false, 100, &LINES);
+            assert!(open.is_empty());
+            let facts = analyze(&story, &Module::new(&story, &[], false).text, "").all;
+            let mut single = facts
+                .iter()
+                .filter(|(key, _)| key.0 == Some(make::SINGLE as u32));
+            let known = single.find(|(_, fact)| fact.name == "arith.addi");
+            let known = &known.unwrap().1.operands[0];
+            let can = objects.iter().filter(|&object| value(object) == wanted);
+            let can: BTreeSet<_> = can
+                .map(|o| o.id)
+                .chain((wanted == 0).then_some(0))
+                .collect();
+            if !moves && can.len() <= 16 {
+                assert_eq!(BTreeSet::from_iter(known.values()), can, "{number}");
+                exact += 1;
+            } else if moves {
+                assert!(known.has(next.id), "{number}");
+            }
+        }
+    }
+    assert!(exact > 10, "{exact}");
 }
 
 /// An attribute of what is no object is in a property, as the address of an entry wraps. No fact holds

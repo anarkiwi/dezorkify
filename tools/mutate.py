@@ -22,6 +22,7 @@ SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
 BASIS = Path("mlir/basis.cpp")
 LOOPS = Path("mlir/loops.cpp")
+EQUAL = Path("mlir/equal.cpp")
 DIALECT = Path("mlir/z.cpp")
 DESCENT = Path("src/descend.rs")
 AUDIT = Path("src/audit.rs")
@@ -146,7 +147,7 @@ CHANGES = [
         "fork.getTrueDest() == block",
         "fork.getTrueDest() != block",
     ),
-    ("a test has one direction", ANALYSIS, "compared(any, swapped(how),", "compared(any, how,"),
+    ("a test has one direction", ANALYSIS, "swapped(how), lhs)", "how, lhs)"),
     ("more is one too much", ANALYSIS, "other->low + 1, z::Most", "other->low + 2, z::Most"),
     (
         "a write leaves the old value",
@@ -575,6 +576,46 @@ CHANGES = [
         ANALYSIS,
         "Any value() const { return run.value_or(any); }",
         "Any value() const { return any; }",
+    ),
+    (
+        "a write between two reads is nothing",
+        EQUAL,
+        "version = ++versions;\n        continue;",
+        "continue;",
+    ),
+    ("a write on one of two ways is nothing", EQUAL, "joins.contains(block)", "false"),
+    (
+        "reads with any operands are equal",
+        EQUAL,
+        "key.second.push_back(first(operand).getAsOpaquePointer());",
+        "(void)operand;",
+    ),
+    (
+        "equal operands have to be the same",
+        EQUAL,
+        "first(operand).getAsOpaquePointer()",
+        "operand.getAsOpaquePointer()",
+    ),
+    (
+        "a test of a property says nothing of its object",
+        ANALYSIS,
+        "get && first(get.getObject()) == first(value)",
+        "false && get",
+    ),
+    ("what a test of a property needs is not asked", ANALYSIS, "mayAssume(op, Tables);", "true;"),
+    (
+        "a global that an object is read from is not tested",
+        ANALYSIS,
+        "(isa<z::Prop>(user) &&",
+        "(false &&",
+    ),
+    ("what is written passes no test", OBJECTS, "object ? written : nullptr", "nullptr"),
+    ("0 has what is written", OBJECTS, "object ? written : nullptr", "written"),
+    (
+        "the name of an object names routines",
+        ANALYSIS,
+        "objects->isOther(address, address + 1)",
+        "false",
     ),
     ("no fact needs what it is not found without", BASIS, "missing |= place.bit;", ""),
     ("a block that a run does not reach has facts", BASIS, "place.live && !holds", "!holds"),

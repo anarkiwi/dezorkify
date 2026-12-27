@@ -238,10 +238,31 @@ impl Module {
                 }
             }
         }
-        // The words before all routines are data.
+        // The words before all routines are data, but for what else the objects have.
+        let entries = if self.version == 3 {
+            (62, 9)
+        } else {
+            (126, 14)
+        };
+        let mut other = HashSet::new();
+        for object in story.objects().iter().flatten() {
+            let end = layout.objects + entries.0 + u32::from(object.id) * entries.1;
+            other.extend(end - entries.1..end);
+            let table = word(bytes, end as usize - 2).into();
+            let last = object.properties.last();
+            let last = last.map_or(table + 1 + 2 * u32::from(bytes[table as usize]), |p| {
+                p.address + p.data.len() as u32
+            });
+            let data = object.properties.iter();
+            let data = data.flat_map(|p| p.address..p.address + p.data.len() as u32);
+            let data: HashSet<_> = data.collect();
+            other.extend((table..=last).filter(|at| !data.contains(at)));
+        }
         let first = self.addresses.keys().min().unwrap_or(&u32::MAX);
         let end = layout.length.min(1 << 16).min(*first) as usize;
-        let mut named: HashSet<u16> = (0..end - 1).map(|at| word(bytes, at)).collect();
+        let is_data = |&at: &usize| [at, at + 1].iter().all(|&at| !other.contains(&(at as u32)));
+        let words = (0..end - 1).filter(is_data);
+        let mut named: HashSet<u16> = words.map(|at| word(bytes, at)).collect();
         let mut variables = HashSet::new();
         let (mut properties, mut shaped) = (HashSet::new(), false);
         let mut sets_properties = false;

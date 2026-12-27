@@ -2684,3 +2684,202 @@ func.func @start() -> i16 {
   cf.br ^turn(%a : i16)
 }
 }
+
+// -----
+
+// A test of a property says which objects a value can be, also through another
+// read of the same parent, as long as nothing is written in between. The property
+// is 7, none and 9 of the three objects.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 165 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -103, 0, 0, 0, 0, 0, 0, 0, 0,
+        -98, 0, 0, 0, 0, 0, 0, 0, 0, -96, 0, 37, 0, 7, 0, 0, 0, 0, 37, 0, 9, 0]> : tensor<165xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start(%x: i16) -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %nine = arith.constant 9 : i16
+  %any = z.random %five
+  %is = arith.cmpi eq, %any, %one : i16
+  %a = z.parent %one
+  %has = z.prop %a[%five]
+  %no = arith.cmpi eq, %has, %zero : i16
+  cf.cond_br %no, ^none, ^some
+^none:
+  // CHECK: arith.addi {{.*}}{z.in = [#z.numbers<0, 2>,
+  // PROVEN: arith.addi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %none = arith.addi %a, %one : i16
+  cf.br ^next
+^some:
+  // CHECK: arith.addi {{.*}}{z.in = [#z.numbers<1, 3>,
+  // PROVEN: arith.addi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %some = arith.addi %a, %one : i16
+  %again.one = arith.constant 1 : i16
+  %again = z.parent %again.one
+  // CHECK: arith.subi {{.*}}{z.in = [#z.numbers<1, 3>,
+  %b = arith.subi %again, %one : i16
+  %sibling = z.sibling %one
+  // CHECK: arith.subi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %c = arith.subi %sibling, %one : i16
+  %other = z.parent %five
+  // CHECK: arith.subi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %d = arith.subi %other, %one : i16
+  cf.cond_br %no, ^next, ^side
+^side:
+  cf.cond_br %is, ^write, ^join
+^write:
+  // CHECK: z.insert
+  z.insert %one, %five
+  // The same parent as before, which is another one now.
+  %moved = z.parent %one
+  // CHECK: arith.subi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %e = arith.subi %moved, %one : i16
+  cf.br ^join
+^join:
+  %joined = z.parent %one
+  // CHECK: arith.subi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %f = arith.subi %joined, %one : i16
+  cf.br ^next
+^next:
+  %is.nine = arith.cmpi eq, %nine, %has : i16
+  cf.cond_br %is.nine, ^nine, ^end
+^nine:
+  // CHECK: arith.subi {{.*}}{z.in = [#z.numbers<3>,
+  %g = arith.subi %a, %one : i16
+  cf.br ^end
+^end:
+  return %zero : i16
+}
+}
+
+// -----
+
+// Without TABLES nothing is known of a property, nor of its object.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 165 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -103, 0, 0, 0, 0, 0, 0, 0, 0,
+        -98, 0, 0, 0, 0, 0, 0, 0, 0, -96, 0, 37, 0, 7, 0, 0, 0, 0, 37, 0, 9, 0]> : tensor<165xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start(%x: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %a = z.parent %one
+  %has = z.prop %a[%five]
+  %is = arith.cmpi eq, %has, %seven : i16
+  cf.cond_br %is, ^seven, ^end
+^seven:
+  // CHECK: arith.subi {{.*}}{z.in = [#z.numbers<1>,
+  // PROVEN: arith.subi {{.*}}{z.in = [#z.range<0 to 255 by 1>,
+  %b = arith.subi %a, %one : i16
+  cf.br ^end
+^end:
+  return %one : i16
+}
+}
+
+// -----
+
+// The property that is tested is also written, which 0 does not have. A global keeps what
+// its test says through a call that does not write it.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 165 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -103, 0, 0, 0, 0, 0, 0, 0, 0,
+        -98, 0, 0, 0, 0, 0, 0, 0, 0, -96, 0, 37, 0, 7, 0, 0, 0, 0, 37, 0, 9, 0]> : tensor<165xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start(%x: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  %three = arith.constant 3 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %parent = z.parent %one
+  z.set 16, %parent
+  %a = z.get 16
+  %has = z.prop %a[%five]
+  %is = arith.cmpi eq, %has, %seven : i16
+  cf.cond_br %is, ^seven, ^end
+^seven:
+  %none = func.call @writes(%three) : (i16) -> i16
+  %b = z.get 16
+  // CHECK: arith.subi {{.*}}{z.in = [#z.numbers<1, 2, 3>,
+  %c = arith.subi %b, %one : i16
+  cf.br ^end
+^end:
+  return %one : i16
+}
+func.func @writes(%object: i16) -> i16 {
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  z.setprop %object[%five], %seven
+  return %five : i16
+}
+}
+
+// -----
+
+// The address of a routine in the data of a property names it, and the same bytes in
+// the name of an object do not.
+// CHECK: module attributes {z.assumes = ["LEGAL", "REFERRED"],
+// PROVEN: module attributes {z.assumes = ["LEGAL", "FOUND"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 142 : i32, z.static_end = 256 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -121, 1, 1, 0, 37, 2, 0, 0]> : tensor<142xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start(%x: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  %most = arith.constant 32767 : i16
+  %any = z.random %most
+  // CHECK: z.dispatch
+  %made = z.dispatch %any(%one) []
+  return %made : i16
+}
+// CHECK-LABEL: func.func @named
+func.func @named(%x: i16) -> i16 attributes {z.address = 512 : i32} {
+  // CHECK: arith.constant {z.never}
+  %one = arith.constant 1 : i16
+  %a = arith.addi %x, %one : i16
+  return %a : i16
+}
+// CHECK-LABEL: func.func @referred
+func.func @referred(%x: i16) -> i16 attributes {z.address = 1024 : i32} {
+  %one = arith.constant 1 : i16
+  // CHECK: arith.addi {{.*}}{z.in = [#z.numbers<1>,
+  %a = arith.addi %x, %one : i16
+  return %a : i16
+}
+}
