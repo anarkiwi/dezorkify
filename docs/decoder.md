@@ -8,7 +8,7 @@ The code is written from the Standard, story bytes and this document. Do not rea
 
 ## Scope
 
-In scope: header, memory map, text, dictionary, objects, instructions, recursive descent, cross-references and the commands `info` and `disasm`. Out of scope: execution, grammar tables, HTML, any intermediate representation and anything specific to one game.
+In scope: header, memory map, text, dictionary, objects, instructions, recursive descent, cross-references and the commands `info` and `disasm`. Out of scope: execution, grammar tables, HTML, the [p-code](pcode.md) and anything specific to one game.
 
 ## Library
 
