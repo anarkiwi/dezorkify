@@ -468,6 +468,29 @@ fn a_property_that_is_written_by_an_address_is_named() {
     assert_eq!(opened("a property by its address", &story, &code), [9]);
 }
 
+/// An access through the address of a property is assumed to stay in its data.
+#[test]
+fn an_access_that_leaves_the_data_of_a_property_is_named() {
+    let story = room_for_code();
+    let objects = Story::new(story.clone()).unwrap().objects().unwrap();
+    let mut all = objects
+        .iter()
+        .zip(1..)
+        .flat_map(|(o, n)| o.properties.iter().map(move |p| (n, p)));
+    let (object, property) = all.find(|(_, p)| p.data.len() >= 4).unwrap();
+    let last = (property.data.len() / 2) as u8 - 1;
+    for (index, open) in [(last, vec![]), (last + 1, vec![4])] {
+        // get_prop_addr object property -> sp
+        let at = [0x12, object, property.id, 0];
+        // loadw sp index -> g05; rtrue
+        let read = [&at[..], &[0xcf, 0x9f, 0, index, 21, 0xb0]];
+        assert_eq!(opened("a load", &story, &read), open);
+        // storew sp index 7; rtrue
+        let write = [&at[..], &[0xe1, 0x97, 0, index, 7, 0xb0]];
+        assert_eq!(opened("a store", &story, &write), open);
+    }
+}
+
 /// What is read from a table is written through something that is assumed to be apart from it: an
 /// unknown address, another table, a table for what is printed, and a buffer for a line.
 #[test]

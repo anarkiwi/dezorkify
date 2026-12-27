@@ -625,10 +625,28 @@ private:
   /// The addresses that some of the numbers of a base come from. One that is
   /// such an address itself is that of its own table.
   Any origin(Any base, Any from) {
-    bool own = base->low == base->high && from && from != sets.anywhere &&
-               from->contains(base->low);
+    if (base->low != base->high || !from || from == sets.anywhere)
+      return from;
+    bool own =
+        from->contains(base->low) || llvm::any_of(from->few, [&](int address) {
+          return address >= z::DataOf &&
+                 objects->startingAt(address - z::DataOf, uint16_t(base->low));
+        });
     return own ? sets.of(base->low)->from : from;
   }
+  /// Part of an access, and the addresses that its cells are read through.
+  struct Part {
+    Span span;
+    Any from;
+  };
+  struct Inside {
+    SmallVector<Part> parts;
+    /// Whether nothing is assumed for that.
+    bool proven;
+  };
+  std::optional<Inside> inData(Operation *op, Any base, Any index, int width);
+  bool isWatchedAt(int address);
+  Any content(Operation *op, const Span &span, Any from);
   void loseTables() { set(&Program::tableless); }
   void fillBuffer(Operation *op, unsigned which, Any base, int part, Flow &now);
   /// Say of an operand which addresses it comes from.
@@ -807,7 +825,10 @@ Analyzer::Analyzer(DataFlowSolver &solver, ModuleOp module,
   llvm::DenseSet<int> addresses;
   for (auto [address, routine] : packed)
     addresses.insert(address);
-  sets.setRoutines(std::move(addresses));
+  for (int number = 1; *objects && number <= objects->numbers(); ++number)
+    for (const z::Objects::Data &data : objects->data(number))
+      addresses.insert(int16_t(data.address));
+  sets.setAddresses(std::move(addresses));
 }
 
 LogicalResult Analyzer::initialize(Operation *top) {
@@ -1242,11 +1263,99 @@ template <typename Do> static void each(z::Sets &sets, Any a, Any b, Do &&act) {
       act(m, n);
 }
 
+/// The parts of an access through the address of a property that are in its
+/// data, where all of it is assumed to be. None if the base can be another
+/// address.
+std::optional<Analyzer::Inside> Analyzer::inData(Operation *op, Any base,
+                                                 Any index, int width) {
+  Any from = base->from;
+  if (!from || from == sets.anywhere || from->low < z::DataOf ||
+      !hasObjects(op))
+    return std::nullopt;
+  SmallVector<Part> parts;
+  bool inside = true;
+  // The cells of some data that the access can go to. Without a span they are
+  // `step` apart from the address `at`.
+  auto add = [&](const z::Objects::Data &data, const std::optional<Span> &where,
+                 int at, int step, Any from) {
+    int low = data.address, high = data.address + data.size - width;
+    if (where)
+      at = where->low, step = std::max(where->step, 1);
+    low += ((at - low) % step + step) % step;
+    if (where) {
+      low += std::max(0, at - low);
+      high = std::min(high, where->high);
+    }
+    if (low > high)
+      return;
+    high -= (high - low) % step;
+    parts.push_back({{low, high, low == high ? 0 : step, width}, from});
+  };
+  auto each = [&](Any base, int at, int step, const z::Objects::Data *only) {
+    SmallVector<Any> indices;
+    for (int number : index->few)
+      indices.push_back(sets.of(number));
+    if (indices.empty())
+      indices.push_back(index);
+    for (Any index : indices) {
+      auto where = span(base, index, width);
+      inside &= only && where && where->low >= only->address &&
+                where->last() < only->address + only->size;
+      if (only)
+        add(*only, where, at, step, sets.of(base->low)->from);
+      else
+        for (int address : from->few)
+          for (auto &data : objects->data(address - z::DataOf))
+            add(data, where, at, step, from);
+    }
+  };
+  // An index that wraps keeps the powers of 2 of its stride.
+  int step = std::gcd(width * std::max(index->stride, 1), 1 << 16);
+  bool others = base->all().empty();
+  for (int number : base->all()) {
+    int at = uint16_t(number);
+    const z::Objects::Data *data = nullptr;
+    for (int address : from->few)
+      if (!data)
+        data = objects->startingAt(address - z::DataOf, at);
+    if (data)
+      each(sets.of(number), at, step, data);
+    else if (!base->few.empty())
+      each(sets.of(number), at, step, nullptr);
+    else
+      others = true;
+  }
+  if (others)
+    each(base, 0, 1, nullptr);
+  if (!inside && !assume(op, Bounds))
+    return std::nullopt;
+  return Inside{parts, inside};
+}
+
+/// What an access to some addresses gives, or null if that is not known.
+Any Analyzer::content(Operation *op, const Span &span, Any from) {
+  if (span.low >= dynamicEnd && span.last() < staticEnd)
+    return inFile(span);
+  return span.low >= HeaderBytes && span.last() < dynamicEnd
+             ? table(op, span, from)
+             : nullptr;
+}
+
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
                    int width, const Flow &now) {
   Any other = width == 2 ? sets.all : sets.range(0, UINT8_MAX, 1);
   Any made = nullptr, from = base->from;
   bool rests = false;
+  if (auto inside = inData(op, base, index, width)) {
+    for (const Part &part : inside->parts) {
+      Any found = content(op, part.span, part.from);
+      made = sets.join(made, found ? found : other);
+    }
+    // No run gets here if there is nothing that it can read.
+    if (!made || fact(made) != fact(other))
+      note(origins, op, which, from);
+    return made;
+  }
   each(sets, base, index, [&](Any base, Any index) {
     Any table = origin(base, from);
     // A number wraps, and a range that does can go anywhere.
@@ -1261,11 +1370,8 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       index = sets.of(0);
     }
     auto where = span(base, index, width);
-    Any found = nullptr;
-    if (where && where->low >= dynamicEnd && where->last() < staticEnd)
-      found = inFile(*where);
-    else if (where && where->low >= HeaderBytes && where->last() < dynamicEnd)
-      rests |= (found = this->table(op, *where, table)) != nullptr;
+    Any found = where ? content(op, *where, table) : nullptr;
+    rests |= found && where->low < dynamicEnd;
     made = sets.join(made, found ? found : other);
   });
   if (rests && fact(made) != fact(other))
@@ -1300,6 +1406,23 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
       write(address(base, index), value);
       return now.write(*global, value);
     }
+  if (auto inside = inData(op, base, index, width)) {
+    if (!inside->proven)
+      note(written, op, which, from);
+    if (llvm::any_of(inside->parts,
+                     [](const Part &part) { return part.span.step; }) &&
+        defer())
+      return;
+    for (const Part &part : inside->parts) {
+      write(part.span, value);
+      if (!isWatched(part.span.low, part.span.last()))
+        continue;
+      if (defer())
+        return;
+      change(part.span, value);
+    }
+    return;
+  }
   each(sets, base, index, [&](Any base, Any index) {
     bool single = one(base) && one(index);
     auto where = single ? address(base, index) : span(base, index, width);
@@ -1329,21 +1452,24 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     writeFrom(op, own);
     // The watched places that the base comes from are its own.
     if (known)
-      for (int address : own->few)
-        if (int at = uint16_t(address); isWatched(at, at)) {
-          if (defer())
-            return;
-          change({at, at, 0, 1}, sets.all);
-        }
+      for (int address : own->few) {
+        if (!isWatchedAt(address))
+          continue;
+        if (defer())
+          return;
+        if (address >= z::DataOf)
+          for (auto &data : objects->data(address - z::DataOf))
+            change({data.address, data.address, 0, 1}, sets.all);
+        else
+          change({uint16_t(address), uint16_t(address), 0, 1}, sets.all);
+      }
   });
 }
 
 /// Whether a write through a base that can go far is assumed not to reach a
 /// place that code names. It is not if the base is the address of one.
 bool Analyzer::staysApart(Operation *op, Any base) {
-  auto one = [&](int address) {
-    return isWatched(uint16_t(address), uint16_t(address));
-  };
+  auto one = [&](int address) { return isWatchedAt(address); };
   auto table = span(base, sets.of(0), 1);
   if (table && !isWatched(table->low, table->high))
     return assume(op, Bounds);
@@ -1377,6 +1503,14 @@ bool Analyzer::isWatched(int low, int high) {
                        [&](const z::Objects::Cell &cell) {
                          return all->properties.test(cell.number);
                        }));
+}
+
+/// The same of an address that a base comes from.
+bool Analyzer::isWatchedAt(int address) {
+  if (address < z::DataOf)
+    return isWatched(uint16_t(address), uint16_t(address));
+  const Program *all = read<Program>(programPoint);
+  return all->shaped && all->properties.test(address - z::DataOf);
 }
 
 /// Reached code reads these variables or properties.
@@ -1540,10 +1674,17 @@ void Analyzer::writeFrom(Operation *op, Any from) {
   if (!known)
     return;
   const Cells *tables = read<Cells>(programPoint);
+  // The data of a property and an address in it are the same table.
+  auto isIn = [&](int address, int data) {
+    return data >= z::DataOf && address < z::DataOf &&
+           objects->isIn(data - z::DataOf, uint16_t(address));
+  };
   auto shares = [&](Any owners) {
-    return owners == sets.anywhere ||
-           llvm::any_of(owners->few,
-                        [&](int address) { return from->contains(address); });
+    return owners == sets.anywhere || llvm::any_of(owners->few, [&](int a) {
+             return llvm::any_of(from->few, [&](int b) {
+               return a == b || isIn(a, b) || isIn(b, a);
+             });
+           });
   };
   // What is written stays, so once is enough for the same cells.
   if (!spread.insert(from).second)
@@ -1570,6 +1711,8 @@ void Analyzer::fillBuffer(Operation *op, unsigned which, Any base, int part,
                           Flow &now) {
   Any any = sets.range(0, UINT8_MAX, 1);
   Any count = load(op, which, base, sets.of(0), 1, now);
+  if (!count)
+    return;
   bool open = sets.with(count, nullptr) == any && staysApart(op, base);
   store(op, which, base,
         open ? sets.all : sets.range(1, 1 + part * count->high, 1), 1, sets.all,
@@ -2081,8 +2224,8 @@ Attribute Analyzer::fact(Any any) {
   if (!any || (any->few.empty() && any->low == z::Least &&
                any->high == z::Most && any->stride == 1))
     return UnitAttr::get(context);
-  if (!any->few.empty())
-    return z::NumbersAttr::get(context, SmallVector<int32_t>(any->few));
+  if (!any->all().empty())
+    return z::NumbersAttr::get(context, SmallVector<int32_t>(any->all()));
   return z::RangeAttr::get(context, any->low, any->high, any->stride);
 }
 

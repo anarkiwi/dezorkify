@@ -5,12 +5,20 @@ use std::{
     str::FromStr,
 };
 
+pub const DATA: u32 = 1 << 16;
+
 /// What a value can be.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Known {
     Any,
-    Numbers(Vec<i16>),
-    Range { low: i16, high: i16, step: i32 },
+    /// In order. As an address that a base comes from, one that is `DATA` plus a number is the data
+    /// of the properties with that number.
+    Numbers(Vec<i32>),
+    Range {
+        low: i16,
+        high: i16,
+        step: i32,
+    },
 }
 
 impl Known {
@@ -18,7 +26,7 @@ impl Known {
         let value = value as i16;
         match self {
             Known::Any => true,
-            Known::Numbers(all) => all.contains(&value),
+            Known::Numbers(all) => all.binary_search(&value.into()).is_ok(),
             &Known::Range { low, high, step } => {
                 (low..=high).contains(&value) && (i32::from(value) - i32::from(low)) % step == 0
             }

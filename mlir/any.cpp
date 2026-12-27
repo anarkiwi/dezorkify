@@ -81,7 +81,7 @@ Any Sets::of(ArrayRef<int> numbers, Any from) {
   if (sorted.size() <= Few)
     made.few = sorted;
   else if (llvm::count_if(sorted, [&](int number) {
-             return !routines.contains(number);
+             return !addresses.contains(number);
            }) <= int(Few))
     made.many = sorted;
   made.from = from;
