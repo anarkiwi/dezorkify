@@ -1,6 +1,8 @@
 //! What a story means by an interpretation of its code, against stories whose meaning is known.
 #[path = "common/exits.rs"]
 mod exits;
+#[path = "common/grammar.rs"]
+mod grammar;
 #[path = "common/make.rs"]
 mod make;
 #[path = "common/play.rs"]
@@ -491,7 +493,7 @@ fn facts_say_what_runs_and_what_is_assumed() {
 /// `IDIOMS` is a directory with a story `NAME.story`, its facts `NAME.json` and, if play has to
 /// start with some lines, `NAME.txt` for each name.
 #[test]
-fn exits_hold_in_the_given_stories() {
+fn idioms_hold_in_the_given_stories() {
     let Ok(directory) = std::env::var("IDIOMS") else {
         return;
     };
@@ -506,12 +508,21 @@ fn exits_hold_in_the_given_stories() {
         let story = Story::new(std::fs::read(&path).unwrap()).unwrap();
         let facts = std::fs::read(path.with_extension("json")).unwrap();
         let facts = Facts::read(&facts, &story).unwrap();
-        let exits = interpret(&story, &facts).unwrap().exits;
+        let found = interpret(&story, &facts).unwrap();
+        let exits = found.exits;
         let lines = std::fs::read_to_string(path.with_extension("txt")).unwrap_or_default();
         let lines: Vec<&str> = lines.lines().collect();
         let played = exits::play(story.bytes(), &exits, &lines, &exits::words(&exits));
         let name = path.file_stem().unwrap().display();
-        println!("{name}: {}", exits::row(&exits, &played));
+        println!("{name}: exits {}", exits::row(&exits, &played));
+        let said = grammar::play(story.bytes(), &found.grammar, &lines);
+        println!("{name}: grammar {}", grammar::row(&found.grammar, &said));
+        let (held, other) = (&said.held, &said.other);
+        println!(
+            "  held {held:?}\n  other {other:?}\n  replaced {:?}",
+            said.replaced
+        );
+        wrong.extend(said.wrong.into_iter().map(|one| format!("{name}: {one}")));
         wrong.extend(played.wrong.into_iter().map(|one| format!("{name}: {one}")));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -547,7 +558,7 @@ fn the_command_prints_what_the_library_finds() {
     let text = run(&[]);
     let shut = world.address("shut");
     for line in [
-        "An interpretation of the code, no fact. It assumes DATA, PLACES, WORDS.",
+        "An interpretation of the code, no fact. It assumes CELLS, DATA, LINES, ORDER, PLACES, WORDS.",
         "exits: partial",
         "  2 exits are unknown",
         "  size 1: enter byte 0 ;",
@@ -557,6 +568,8 @@ fn the_command_prints_what_the_library_finds() {
         "  size 7: enter byte 0 if unclear at",
         "  29: south up ;",
         "  31 to 2 \"\" ;",
+        "grammar: nothing",
+        "  no word was found that gives the index of an entry in a table",
         "which is 0 or one of [2 \"\"] ;",
         &format!("  28 to 3 \"\" if g02 is not 0 or prints {shut:05x} ;"),
         &format!("  30 to 1 \"\" if 7 \"\" has attribute 11 or prints {shut:05x} ;"),

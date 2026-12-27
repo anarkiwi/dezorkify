@@ -2,12 +2,16 @@
 //! the analysis do not rest on them.
 mod exits;
 mod flow;
+mod grammar;
+mod lines;
 mod whole;
 mod words;
 
 pub use exits::{
     Act, Attribute, Datum, Deed, Direction, Exit, Exits, Extent, Kind, Reader, Rule, Test,
 };
+
+pub use grammar::{Choice, Grammar, Line, Preposition, Table, Verb, Wanted};
 
 use crate::{Error, Facts, Story, disassemble};
 use serde::Serialize;
@@ -22,10 +26,11 @@ pub struct Idioms {
     /// What the interpretation assumes beside what each item names, by name.
     pub assumes: Vec<&'static str>,
     pub exits: Exits,
+    pub grammar: Grammar,
 }
 
 /// Assumptions (docs/idioms.md).
-const ASSUMES: [&str; 3] = ["DATA", "PLACES", "WORDS"];
+const ASSUMES: [&str; 6] = ["CELLS", "DATA", "LINES", "ORDER", "PLACES", "WORDS"];
 
 /// Name the idioms of a story from its code and the facts about it.
 pub fn interpret(story: &Story, facts: &Facts) -> Result<Idioms, Error> {
@@ -38,5 +43,6 @@ pub fn interpret(story: &Story, facts: &Facts) -> Result<Idioms, Error> {
         story: story.sha256(),
         assumes: ASSUMES.to_vec(),
         exits: exits::find(&whole, &words)?,
+        grammar: grammar::find(&whole, &words),
     })
 }

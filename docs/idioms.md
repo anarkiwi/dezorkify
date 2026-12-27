@@ -1,6 +1,6 @@
 # Idioms
 
-`dezorkify idioms STORY FILE [--json]` names what the code of a story does in terms of its source: so far, the exits of each place. `FILE` is the [file of facts](facts.md) of the story.
+`dezorkify idioms STORY FILE [--json]` names what the code of a story does in terms of its source: the exits of each place, and the grammar: what a command can be and which routines it runs. `FILE` is the [file of facts](facts.md) of the story.
 
 **This is an interpretation, and no part of the facts.** It reads them and nothing of it goes back into the analysis. Each item names the instructions and data that it comes from. A story whose code does not fit gives nothing, and says why.
 
@@ -39,17 +39,49 @@ Nothing is known of a layout before. All comes from the code that reads the data
 
 `extent` is `whole`, `partial` or `nothing`, and `missing` says what is not there and why. `readers` has the rule for each size with its deeds: the instruction, where the act is done, the tests, and the assumptions of the facts at these instructions.
 
+## Grammar
+
+The code that takes the lines of a verb is followed for the number of each verb:
+
+1. **Verbs.** A `loadw` of a known table is a candidate if its index comes, through arithmetic with constants, from the number of a word. The number can go through words of memory. The story's own routine gives it for each word of the dictionary, as for directions.
+2. **Runs.** From there the code runs for each verb over all ways that it can take. Only addresses in the table, what is read there, and constants have a value. A branch that they do not decide goes both ways. A routine that gets such an address is entered. That gives each byte that is read, by which instruction, and what it is compared with.
+3. **Actions.** A `loadw` whose result is called is a table of routines. What was read in a line and is its index is the number of an action. If there is none, it is no grammar.
+4. **Lines.** The code adds the offset of the action to an address: a line starts there, and ends where the next one starts. So lines can have any form and different lengths.
+5. **The other bytes** of a line have the meaning of their use:
+
+| Field | The byte is |
+| --- | --- |
+| `prepositions` | compared with the number of a word of the input. `place` counts the words of memory where the parser keeps these numbers, in their order |
+| `objects` | compared with a variable that is only set to constants and counted. If nothing is, it is the last place that the parser looks for an object for when the command has none |
+| `attributes` | a number that `test_attr` gets when the parser looks for an object, with the `place` of the preposition that the same call gets. A number that the facts exclude there, such as 0, is left out |
+| `action`, `routines` | the number of the action, at the address `at`, and what each of `tables` has for it |
+| `others` | read for a use that is not known here |
+
+`choices` has the code that takes the lines and the assumptions of the facts at all instructions that read them. An action can have a routine in more than one table: `tables` says where each is loaded and called, not what it is for. A line with the same `objects` and `prepositions` as one before it is only reached if the parser passes over that one.
+
+The command prints `*` for an object:
+
+```
+254: get take ; 00c43 by 01053
+  * in/into * (1 has attribute 5) -> 3 01160 01170 ; 00c44
+```
+
 ## Assumptions
 
 | Name | Says |
 | --- | --- |
-| `DATA` | The data of the properties are as in the file |
+| `CELLS` | Code writes to a table only where the facts know its address. If the index is unknown and nothing else says what a word of the table has, it can be what is written |
+| `DATA` | The data of the properties and the lines of verbs are as in the file |
+| `LINES` | The address that code adds the offset of an action to is the start of a line, and what is read before the next one belongs to it |
+| `ORDER` | The parser keeps the numbers of prepositions in the order that they have in a command |
 | `PLACES` | Each object that has a property with the number of a direction can be the place of the player |
 | `WORDS` | A routine gives the same number for a word in play as at the start of the story |
 
 ## Limits
 
-Some later stories have a parser that keeps words in tables of its own. The number of a direction is not followed through these. So their rules are found, but no words and no exits, and the extent is `partial`.
+Some later stories have a parser that is a machine with a stack: tables say for each state and kind of word what it does next. The dictionary has a pointer to the lines of a verb there, not a number, and the parser takes it from a record that an earlier step made in memory. The numbers of directions go the same way. So the rules of exits are found, but no words, no exits, and no grammar.
+
+Attribute 0 is ambiguous: a line can have it for no attribute, and it is left out only where the facts know that no test gets it.
 
 ## Checks
 
@@ -57,6 +89,8 @@ Some later stories have a parser that keeps words in tables of its own. The numb
 | --- | --- |
 | `tests/idioms.rs`: small worlds in which the meaning of each size is known, and changes of their code | Rules that are wrong, or that hold for code that does something else |
 | `tests/common/exits.rs`: play with each direction in each place that these lead to, and in each other place with the player put there. The first place that the reader puts the player in, the text, and the number that the word gave are compared with the exit | Exits that are not what happens |
+| `tests/grammar.rs`: parsers with two forms of lines and known tables, and changes of their code | The same for grammar |
+| `tests/common/grammar.rs`: play with a command for each word of a verb and each form of its lines. The line that the parser takes the action from and the routine that is called are compared with those that were derived | Lines that are not what happens |
 | `tests/mlir.rs`: that play for published stories, with the facts of the plugin. `IDIOMS=DIRECTORY` does the same in `tests/idioms.rs` for other stories with their files | Rules that do not hold in published stories |
 | `tools/mutate.py`: mutations of the interpretation | Tests that prove nothing |
 

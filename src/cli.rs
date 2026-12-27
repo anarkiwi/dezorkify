@@ -36,7 +36,7 @@ enum Command {
     Pcode(Code),
     /// Print what the analysis of p-code found at some instructions.
     Facts(facts::Show),
-    /// Interpret the code: print the exits that it has in terms of its source.
+    /// Interpret the code: print the exits and the grammar that it has in terms of its source.
     Idioms(idioms::Name),
     /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
     /// code that is reached from the start.

@@ -47,7 +47,7 @@ struct Asked<'a> {
 }
 
 /// The first two operands of the next instruction, of which the first is on top of the stack.
-fn operands(machine: &Machine, story: &Story, pc: u32) -> [u16; 2] {
+pub fn operands(machine: &Machine, story: &Story, pc: u32) -> [u16; 2] {
     let mut frame = machine.frames().pop().unwrap();
     let insn = story.decode(pc).unwrap();
     [0, 1].map(|n| match insn.operands()[n] {
@@ -107,21 +107,16 @@ fn go(machine: &mut Machine, line: &str, asked: &mut Asked) -> Option<String> {
     matches!(stop, Stop::Line { .. }).then_some(text)
 }
 
-/// Give every word of a direction in every place that these lead to from the state after the lines.
-/// A line `#N` is the key N, and the return key is given where a story waits for another key.
-pub fn play(story: &[u8], exits: &Exits, lines: &[&str], words: &[(String, u16)]) -> Played {
-    let mut played = Played::default();
-    if words.is_empty() {
-        return played;
-    }
-    let read = Story::new(story.to_vec()).unwrap();
+/// A machine that got these lines. A line `#N` is the key N. Where a story waits for a key and the
+/// next line is none, it gets the return key.
+pub fn opened(story: &[u8], lines: &[&str]) -> Option<Machine> {
     let mut machine = Machine::new(play::program(story.to_vec()), play::seeded(1));
     let mut stop = machine.run(&mut (), BUDGET);
     for line in lines.iter().map(Some).chain([None]) {
         let mut seen = BTreeSet::new();
         while let (Stop::Key { .. }, false) = (stop, line.is_some_and(|l| l.starts_with('#'))) {
             if !seen.insert(machine.take_output().text) {
-                return played;
+                return None;
             }
             machine.give(&Input::Key(13)).unwrap();
             stop = machine.run(&mut (), BUDGET);
@@ -136,6 +131,19 @@ pub fn play(story: &[u8], exits: &Exits, lines: &[&str], words: &[(String, u16)]
         }
     }
     machine.take_output();
+    Some(machine)
+}
+
+/// Give every word of a direction in every place that these lead to from the state after the lines.
+pub fn play(story: &[u8], exits: &Exits, lines: &[&str], words: &[(String, u16)]) -> Played {
+    let mut played = Played::default();
+    if words.is_empty() {
+        return played;
+    }
+    let read = Story::new(story.to_vec()).unwrap();
+    let Some(mut machine) = opened(story, lines) else {
+        return played;
+    };
     let mut asked = Asked {
         story: &read,
         exits,

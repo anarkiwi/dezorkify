@@ -2,7 +2,7 @@
 use super::facts;
 use crate::{
     Story,
-    idioms::{Act, Datum, Exit, Exits, Kind, Test},
+    idioms::{Act, Datum, Exit, Exits, Grammar, Kind, Line, Test},
     interpret,
 };
 use clap::Args;
@@ -34,6 +34,7 @@ pub fn name(options: &Name, story: &Story, out: &mut impl Write) -> Result<(), B
         .map(|o| (o.id, o.name))
         .collect();
     exits(&idioms.exits, &names, out)?;
+    grammar(&idioms.grammar, out)?;
     Ok(())
 }
 
@@ -146,5 +147,69 @@ fn shown(exit: &Exit, names: &Names) -> String {
         Kind::Text => format!("prints {at:05x}"),
         _ => format!("or prints {at:05x}"),
     }));
+    all.join(" ")
+}
+
+fn grammar(found: &Grammar, out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(out, "\ngrammar: {}", found.extent)?;
+    for missing in &found.missing {
+        writeln!(out, "  {missing}")?;
+    }
+    for choice in &found.choices {
+        let assumes = Vec::from_iter(choice.assumes.iter().map(String::as_str)).join(", ");
+        let (at, routine, table) = (choice.at, choice.routine, choice.table);
+        writeln!(
+            out,
+            "\nlines by the table {table:05x} at {at:05x} in {routine:05x} ; assumes [{assumes}]"
+        )?;
+    }
+    for table in &found.tables {
+        let by: Vec<_> = table.by.iter().map(|at| format!("{at:05x}")).collect();
+        let (address, at, by) = (table.address, table.at, by.join(" "));
+        writeln!(
+            out,
+            "routines by the table {address:05x} at {at:05x} ; {by}"
+        )?;
+    }
+    for verb in &found.verbs {
+        let by: Vec<_> = verb.by.iter().map(|at| format!("{at:05x}")).collect();
+        let (words, by) = (verb.words.join(" "), by.join(" "));
+        writeln!(
+            out,
+            "\n{}: {words} ; {:05x} by {by}",
+            verb.number, verb.address
+        )?;
+        for line in &verb.lines {
+            writeln!(out, "  {} ; {:05x}", pattern(line), line.address)?;
+        }
+    }
+    Ok(())
+}
+
+/// The form of a line, in which `*` is an object, and its action.
+fn pattern(line: &Line) -> String {
+    let objects = usize::from(line.objects.unwrap_or(0));
+    let last = line.prepositions.iter().map(|p| p.place).max();
+    let mut all = Vec::new();
+    for place in 0..=objects.max(last.unwrap_or(0)) {
+        for preposition in line.prepositions.iter().filter(|p| p.place == place) {
+            all.push(match &preposition.words[..] {
+                [] => format!("<{}>", preposition.number),
+                words => words.join("/"),
+            });
+        }
+        all.extend((1..=objects).contains(&place).then(|| "*".into()));
+    }
+    for wanted in &line.attributes {
+        let place = wanted.place.map_or("?".into(), |place| place.to_string());
+        all.push(format!("({place} has attribute {})", wanted.number));
+    }
+    all.push(format!("-> {}", line.action));
+    let name = |at: &Option<u32>| at.map_or("-".into(), |at| format!("{at:05x}"));
+    all.extend(line.routines.iter().map(name));
+    if !line.others.is_empty() {
+        let others: Vec<_> = line.others.iter().map(|at| format!("{at:05x}")).collect();
+        all.push(format!("; not known: {}", others.join(" ")));
+    }
     all.join(" ")
 }
