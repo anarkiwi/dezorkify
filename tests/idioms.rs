@@ -517,6 +517,9 @@ fn idioms_hold_in_the_given_stories() {
         println!("{name}: exits {}", exits::row(&exits, &played));
         let said = grammar::play(story.bytes(), &found.grammar, &lines);
         println!("{name}: grammar {}", grammar::row(&found.grammar, &said));
+        let wants = grammar::wants(story.bytes(), &found.grammar, &lines, &said.nouns);
+        println!("{name}: {wants}");
+        wrong.extend(wants.wrong.into_iter().map(|one| format!("{name}: {one}")));
         let (held, other) = (&said.held, &said.other);
         println!(
             "  held {held:?}\n  other {other:?}\n  replaced {:?}",

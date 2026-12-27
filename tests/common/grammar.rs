@@ -5,7 +5,7 @@ use crate::{
     play::BUDGET,
 };
 use dezorkify::{
-    Input, Machine, Observer, Operand, Snapshot, Story,
+    Input, Machine, Observer, Op, Operand, Snapshot, Story,
     idioms::{Grammar, Line, Verb},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -280,4 +280,134 @@ pub fn row(grammar: &Grammar, played: &Played) -> String {
         played.nouns,
         grammar.missing.join("; "),
     )
+}
+
+/// The attributes that the parser gives to `test_attr` when it looks for an object itself.
+#[derive(Debug, Default)]
+pub struct Wants {
+    /// All derived attributes with their numbers, those whose byte was read, and those whose number
+    /// a test got after that.
+    pub all: BTreeMap<u32, u16>,
+    pub read: BTreeSet<u32>,
+    pub seen: BTreeSet<u32>,
+    pub tests: usize,
+    pub wrong: BTreeSet<String>,
+}
+
+/// What a turn reads of the derived attributes, and what tests of a number that varies get.
+struct Looks<'a> {
+    story: &'a Story,
+    /// The place and the number of the attribute at each address.
+    known: &'a BTreeMap<u32, (Option<usize>, u16)>,
+    /// The loads of the routines of actions. From the first one on the parser is done.
+    acts: BTreeSet<u32>,
+    done: bool,
+    /// Whether the number of each `test_attr` varies.
+    tests: BTreeMap<u32, bool>,
+    /// Each address that was read, with the first test after that and the number that it got.
+    looks: Vec<(u32, Option<(u32, u16)>)>,
+}
+
+impl Observer for Looks<'_> {
+    const STEPS: bool = true;
+    const MEMORY: bool = true;
+
+    fn step(&mut self, machine: &Machine, pc: u32) -> bool {
+        self.done |= self.acts.contains(&pc);
+        if self.done {
+            return true;
+        }
+        let story = self.story;
+        let varies = *self.tests.entry(pc).or_insert_with(|| {
+            let insn = story.decode(pc).unwrap();
+            insn.op == Op::TestAttr && insn.operands()[1].constant().is_none()
+        });
+        if let (true, Some(look)) = (varies, self.looks.last_mut()) {
+            look.1
+                .get_or_insert_with(|| (pc, operands(machine, story, pc)[1]));
+        }
+        true
+    }
+
+    fn read(&mut self, _: u32, address: u32, size: u8, _: u16) {
+        if size == 1 && !self.done && self.known.contains_key(&address) {
+            self.looks.push((address, None));
+        }
+    }
+}
+
+/// Give each line without its last object, for which the parser then looks.
+pub fn wants(story: &[u8], grammar: &Grammar, lines: &[&str], nouns: &[String]) -> Wants {
+    let mut wants = Wants::default();
+    let all = || grammar.verbs.iter().flat_map(|verb| &verb.lines);
+    let known = all().flat_map(|line| &line.attributes);
+    let known: BTreeMap<_, _> = known.map(|a| (a.at, (a.place, a.number))).collect();
+    let read = Story::new(story.to_vec()).unwrap();
+    let Some(mut machine) = opened(story, lines).filter(|_| !known.is_empty()) else {
+        return wants;
+    };
+    wants.all = known.iter().map(|(&at, known)| (at, known.1)).collect();
+    let mut looks = Looks {
+        story: &read,
+        known: &known,
+        acts: grammar.tables.iter().map(|table| table.at).collect(),
+        done: false,
+        tests: BTreeMap::new(),
+        looks: Vec::new(),
+    };
+    let start = machine.snapshot();
+    let mut commands = BTreeSet::new();
+    for verb in &grammar.verbs {
+        for line in verb.lines.iter().filter(|line| !line.attributes.is_empty()) {
+            for given in 0..usize::from(line.objects.unwrap()) {
+                let mut words = vec![verb.words[0].clone()];
+                for place in 1..=given + 1 {
+                    let mut all = line.prepositions.iter().filter(|p| p.place == place);
+                    words.extend(all.next().and_then(|p| p.words.first().cloned()));
+                    words.extend(nouns.get(place - 1).filter(|_| place <= given).cloned());
+                }
+                commands.insert((words.join(" "), given + 1));
+            }
+        }
+    }
+    for (command, missing) in commands {
+        machine.restore(&start).unwrap();
+        looks.looks.clear();
+        looks.done = false;
+        if machine.give(&Input::Line(command.clone())).is_err() {
+            continue;
+        }
+        machine.run(&mut looks, BUDGET);
+        for (at, test) in &looks.looks {
+            let (place, number) = known[at];
+            wants.read.insert(*at);
+            if let &Some((pc, got)) = test {
+                wants.tests += 1;
+                if got == number && place == Some(missing) {
+                    wants.seen.insert(*at);
+                } else {
+                    let what =
+                        format!("{command}: {at:x} is {number} for {place:?}, {pc:x} got {got}");
+                    wants.wrong.insert(what);
+                }
+            }
+        }
+    }
+    wants
+}
+
+impl std::fmt::Display for Wants {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        for zero in [false, true] {
+            let of = |at: &&u32| (self.all[*at] == 0) == zero;
+            let [all, read, seen] = [
+                self.all.keys().filter(of).count(),
+                self.read.iter().filter(of).count(),
+                self.seen.iter().filter(of).count(),
+            ];
+            let name = if zero { ", attribute 0" } else { "attributes" };
+            write!(f, "{name}: {seen} tested, {read} read, {all} derived")?;
+        }
+        write!(f, ", {} tests, {} disagree", self.tests, self.wrong.len())
+    }
 }

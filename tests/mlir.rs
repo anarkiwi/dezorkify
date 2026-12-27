@@ -871,6 +871,10 @@ fn idioms_hold_in_published_stories() {
         println!("{id}: {}", grammar::row(&found.grammar, &played));
         assert_eq!(played.wrong, [""; 0], "{id}");
         assert!(played.forms.0 >= forms, "{id}");
+        let wants = grammar::wants(story.bytes(), &found.grammar, lines, &played.nouns);
+        println!("{id}: {wants}");
+        assert_eq!(wants.wrong, Default::default(), "{id}");
+        assert_eq!(wants.seen.is_empty(), forms == 0, "{id}");
         assert_eq!(found.grammar.missing.is_empty(), forms > 0, "{id}");
     });
 }

@@ -105,7 +105,7 @@ Attribute 0 is ambiguous: a line can have it for no attribute, and it is left ou
 | `tests/common/exits.rs`: play with each direction in each place that these lead to, and in each other place with the player put there. The first place that the reader puts the player in, the text, and the number that the word gave are compared with the exit | Exits that are not what happens |
 | `tests/grammar.rs`: parsers with two forms of lines and known tables, and changes of their code | The same for grammar |
 | `tests/parser.rs`: a parser with a stack, records and synonyms, and changes of its code | The same for runs with each word |
-| `tests/common/grammar.rs`: play with a command for each word of a verb and each form of its lines. The line that the parser takes the action from and the routine that is called are compared with those that were derived | Lines that are not what happens |
+| `tests/common/grammar.rs`: play with a command for each word of a verb and each form of its lines. The line that the parser takes the action from and the routine that is called are compared with those that were derived. Then the same commands without their last object, for which the parser looks: the first `test_attr` with a variable number after it has read the byte of an attribute has to get that number, and the object that is missing has to be that of its `place` | Lines and attributes that are not what happens |
 | `tests/mlir.rs`: that play for published stories, with the facts of the plugin. `IDIOMS=DIRECTORY` does the same in `tests/idioms.rs` for other stories with their files | Rules that do not hold in published stories |
 | `tools/mutate.py`: mutations of the interpretation | Tests that prove nothing |
 
