@@ -14,6 +14,7 @@
 
 #include "any.h"
 #include "basis.h"
+#include "equal.h"
 #include "facts.h"
 #include "loops.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
@@ -497,7 +498,13 @@ struct Options {
 /// A test that is behind a block, and whether it holds.
 using Test = std::pair<Value, bool>;
 
-/// A test, the tests that it is made of and all that they compare.
+/// The property that a value was read from, if it is one.
+static z::Prop propertyOf(Value value) {
+  return value.getDefiningOp<z::Prop>();
+}
+
+/// A test, the tests that it is made of, all that they compare, and the objects
+/// whose properties they compare.
 static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
   llvm::SmallSetVector<Value, 8> parts;
   parts.insert(test);
@@ -505,7 +512,11 @@ static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
     if (Operation *op = parts[n].getDefiningOp();
         parts[n].getType().isInteger(1) &&
         isa_and_present<arith::CmpIOp, arith::OrIOp, arith::AndIOp>(op))
-      parts.insert(op->operand_begin(), op->operand_end());
+      for (Value part : op->getOperands()) {
+        parts.insert(part);
+        if (z::Prop get = propertyOf(part))
+          parts.insert(get.getObject());
+      }
   return parts;
 }
 
@@ -568,6 +579,14 @@ private:
   Any at(Value value);
   Any limit(Any any, Value value, Value test, bool holds);
   Any compared(Any any, arith::CmpIPredicate how, Any other);
+  Any withProperty(Any any, z::Prop get, arith::CmpIPredicate how, Any other);
+  /// The first of the values that are equal to this one.
+  Value first(Value value) const { return equals.first(value); }
+  /// Whether a test says something of a value.
+  bool isAbout(Value test, Value value) const {
+    return llvm::any_of(
+        partsOf(test), [&](Value part) { return first(part) == first(value); });
+  }
   ArrayRef<Test> testsOf(Block *block, Value value);
   Any compute(Operation *op, ArrayRef<Any> operands, bool grows = true);
   Any numbersOf(Operation *op, ArrayRef<Any> operands, bool grows);
@@ -724,6 +743,7 @@ private:
             : z::RangeAttr::get(module.getContext(), z::Least, z::Most, 1);
   }
   bool hasObjects(Operation *op);
+  bool areKnown(Operation *op, Any numbers);
   Any property(Operation *op, Any objects, Any numbers);
   void refer(const llvm::BitVector &targets);
   /// Write some bytes from an address on.
@@ -752,6 +772,7 @@ private:
   /// Whether the run may assume this of an operation. A fact that rests on it
   /// says so.
   bool assume(Operation *op, StringRef what);
+  bool mayAssume(Operation *op, StringRef what) const;
 
   // Addresses.
   std::optional<Span> span(Any base, Any index, int width);
@@ -778,6 +799,7 @@ private:
   std::optional<z::Objects> objects;
   DominanceInfo dominance;
   std::unique_ptr<Cycles> cycles;
+  z::Equals equals;
   /// The loop of each header, and for each of its roots the arguments that the
   /// runs do not tell.
   struct Runs {
@@ -846,6 +868,9 @@ private:
   /// An operation by its name, its predicate and the type of its operands.
   using Kind = std::tuple<void *, int, Type>;
   DenseMap<std::tuple<Kind, int, Any, Any>, Any> computed;
+  /// The objects of a set whose property with a number passes a comparison, for
+  /// what is written to it.
+  DenseMap<std::tuple<Any, int, int, Any, Any>, Any> passing;
   /// An operation of each kind, whose operands are arguments of the block.
   DenseMap<Kind, Operation *> models;
   Block scratch;
@@ -948,15 +973,20 @@ LogicalResult Analyzer::initialize(Operation *top) {
     routines.set(routine);
   Program *all = program();
   all->named.resize(functions.size());
-  // The words before all routines are data.
+  // The words before all routines are data, but for those that have a part of
+  // something else of an object.
   int data = staticEnd;
   for (func::FuncOp function : functions)
     if (auto address = function->getAttrOfType<IntegerAttr>("z.address"))
       data = std::min(data, int(address.getInt()));
   for (int address = 0; address + 1 < data; ++address)
-    if (auto found = packed.find(wordAt(address)); found != packed.end())
+    if (auto found = packed.find(wordAt(address));
+        found != packed.end() &&
+        !(*objects && objects->isOther(address, address + 1)))
       all->named.set(found->second);
 
+  for (func::FuncOp function : functions)
+    equals.add(function.getBody(), dominance);
   for (func::FuncOp function : functions)
     for (Block &block : function.getBody())
       if (z::Loop loop(&block, dominance); loop) {
@@ -1048,11 +1078,14 @@ Any Analyzer::resultOf(Operation *op) {
   return computeRange(op, in);
 }
 
+bool Analyzer::mayAssume(Operation *op, StringRef what) const {
+  auto place = dyn_cast<FileLineColLoc>(op->getLoc());
+  return options.assumed.contains(what) &&
+         !options.open.contains(place ? place.getLine() : 0);
+}
+
 bool Analyzer::assume(Operation *op, StringRef what) {
-  unsigned line = 0;
-  if (auto place = dyn_cast<FileLineColLoc>(op->getLoc()))
-    line = place.getLine();
-  if (!options.assumed.contains(what) || options.open.contains(line))
+  if (!mayAssume(op, what))
     return false;
   if (writing) {
     used.insert(what);
@@ -1075,8 +1108,12 @@ Any Analyzer::at(Value value) {
   return any;
 }
 
-/// The tests of a value on the edges that all paths to a block take.
+/// The tests of a value, or of one that is equal to it, on the edges that all
+/// paths to a block take.
 ArrayRef<Test> Analyzer::testsOf(Block *block, Value value) {
+  value = first(value);
+  if (value.getDefiningOp<arith::ConstantOp>())
+    return {};
   auto found = tests.find({block, value});
   if (found != tests.end())
     return found->second;
@@ -1089,7 +1126,7 @@ ArrayRef<Test> Analyzer::testsOf(Block *block, Value value) {
     auto fork = before ? dyn_cast<cf::CondBranchOp>(before->getTerminator())
                        : cf::CondBranchOp();
     if (fork && fork.getTrueDest() != fork.getFalseDest() &&
-        partsOf(fork.getCondition()).contains(value))
+        isAbout(fork.getCondition(), value))
       made.push_back({fork.getCondition(), fork.getTrueDest() == block});
   }
   return tests[{block, value}] = std::move(made);
@@ -1142,9 +1179,30 @@ Any Analyzer::compared(Any any, arith::CmpIPredicate how, Any other) {
   }
 }
 
+/// The objects whose property can pass a test.
+Any Analyzer::withProperty(Any any, z::Prop get, arith::CmpIPredicate how,
+                           Any other) {
+  Any numbers = read<Known>(get.getProperty())->value();
+  if (!any || !other || !numbers)
+    return nullptr;
+  if (!areKnown(get, numbers))
+    return any;
+  Any made = nullptr;
+  for (int number : numbers->few) {
+    Any written = read<Known>(getLatticeAnchor<Property>(number))->any;
+    Any &pass = passing[{any, number, int(how), other, written}];
+    if (!pass)
+      pass = objects->where(sets, any, number, written, [&](Any can) {
+        return compared(can, how, other) != nullptr;
+      });
+    made = sets.join(made, pass);
+  }
+  return made;
+}
+
 /// What is left of a value if a test holds or not.
 Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
-  if (test == value)
+  if (first(test) == first(value))
     return any ? sets.meet(any, sets.of(holds)) : nullptr;
   Operation *op = test.getDefiningOp();
   if (auto compare = dyn_cast_if_present<arith::CmpIOp>(op)) {
@@ -1152,10 +1210,15 @@ Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
     if (!holds)
       how = arith::invertPredicate(how);
     Value lhs = compare.getLhs(), rhs = compare.getRhs();
-    if (lhs == value)
-      any = compared(any, how, read<Known>(rhs)->value());
-    if (rhs == value)
-      any = compared(any, swapped(how), read<Known>(lhs)->value());
+    for (auto [part, how, by] :
+         {std::tuple(lhs, how, rhs), std::tuple(rhs, swapped(how), lhs)}) {
+      Any other = read<Known>(by)->value();
+      if (first(part) == first(value))
+        any = compared(any, how, other);
+      if (z::Prop get = propertyOf(part);
+          get && first(get.getObject()) == first(value))
+        any = withProperty(any, get, how, other);
+    }
     return any;
   }
   if (!isa_and_present<arith::OrIOp, arith::AndIOp>(op) ||
@@ -1707,13 +1770,20 @@ bool Analyzer::hasObjects(Operation *op) {
   return true;
 }
 
+/// Whether the values of the properties that an operation reads are known, if
+/// that is assumed of it.
+bool Analyzer::areKnown(Operation *op, Any numbers) {
+  auto exists = [&](int number) {
+    return number > 0 && number <= objects->numbers();
+  };
+  return !numbers->few.empty() && llvm::all_of(numbers->few, exists) &&
+         *objects && !read<Program>(programPoint)->shapeless &&
+         mayAssume(op, Tables);
+}
+
 /// What an operation can read from properties of objects.
 Any Analyzer::property(Operation *op, Any objects, Any numbers) {
-  auto exists = [&](int number) {
-    return number > 0 && number <= this->objects->numbers();
-  };
-  if (numbers->few.empty() || !llvm::all_of(numbers->few, exists) ||
-      !hasObjects(op))
+  if (!areKnown(op, numbers) || !hasObjects(op))
     return sets.all;
   name(&Program::properties, numbers->few);
   Any made = nullptr;
@@ -1957,8 +2027,12 @@ void Analyzer::makeVersions(func::FuncOp function) {
   DenseMap<Block *, Variables> writes, joins, asked;
   // A read whose value is tested starts a version that is equal to that.
   auto isTested = [](Operation *op) {
-    return isa<z::Get>(op) &&
-           llvm::any_of(op->getUsers(), llvm::IsaPred<arith::CmpIOp>);
+    return isa<z::Get>(op) && llvm::any_of(op->getUsers(), [](Operation *user) {
+             return isa<arith::CmpIOp>(user) ||
+                    (isa<z::Prop>(user) &&
+                     llvm::any_of(user->getUsers(),
+                                  llvm::IsaPred<arith::CmpIOp>));
+           });
   };
   DenseMap<Block *, SmallVector<Block *, 2>> frontier;
   auto above = [&](Block *block) {
@@ -2388,9 +2462,8 @@ void Analyzer::branch(BranchOpInterface op) {
     if (fork && fork.getTrueDest() != fork.getFalseDest())
       test = fork.getCondition();
     auto after = [&](Any any, Value value) {
-      return test && partsOf(test).contains(value)
-                 ? limit(any, value, test, n == 0)
-                 : any;
+      return test && isAbout(test, value) ? limit(any, value, test, n == 0)
+                                          : any;
     };
     bool possible = true;
     auto isOn = [&, n = n](const Edge &link) { return link.successor == n; };

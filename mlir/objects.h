@@ -36,6 +36,10 @@ public:
 
   /// What the file gives for a property of these objects.
   Any value(Sets &sets, Any objects, int number);
+  /// The objects whose property can pass a test, if these numbers are written
+  /// to it. That of 0 is always 0.
+  Any where(Sets &sets, Any objects, int number, Any written,
+            llvm::function_ref<bool(Any)> test);
   /// The address of its data, or 0 for an object that has none. It comes from
   /// the data of the property.
   Any address(Sets &sets, Any objects, int number);
@@ -56,6 +60,12 @@ public:
   bool isEntry(int low, int high) const {
     return entry.find_first_in(low, high + 1) >= 0;
   }
+  /// Whether any of these bytes is of an object but not of the data of its
+  /// properties: its entry, its name, or the layout.
+  bool isOther(int low, int high) const {
+    return isEntry(low, high) || isShape(low, high) ||
+           names.find_first_in(low, high + 1) >= 0;
+  }
   /// Whether any of these bytes says how the tables are laid out.
   bool isShape(int low, int high) const {
     return shape.find_first_in(low, high + 1) >= 0;
@@ -74,7 +84,7 @@ private:
   /// By number.
   std::vector<std::vector<Data>> parts;
   llvm::DenseMap<std::pair<int, int>, const Cell *> places;
-  llvm::BitVector shape, entry;
+  llvm::BitVector shape, entry, names;
   llvm::DenseMap<std::pair<Any, int>, Any> values, addresses;
 };
 

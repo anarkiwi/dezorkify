@@ -7,7 +7,7 @@ using namespace llvm;
 using namespace z;
 
 Objects::Objects(ArrayRef<char> bytes, int version)
-    : bytes(bytes), shape(1 << 16), entry(1 << 16) {
+    : bytes(bytes), shape(1 << 16), entry(1 << 16), names(1 << 16) {
   if (!read(bytes, version)) {
     cells.clear();
     return;
@@ -61,7 +61,11 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
     this->entry.set(entry, name);
     shape.set(name, name + 2);
     shape.set(at);
-    at += 1 + 2 * byteAt(at);
+    int properties = at + 1 + 2 * byteAt(at);
+    if (properties >= end)
+      return false;
+    names.set(at + 1, properties);
+    at = properties;
     ++count;
     // The search for a property goes to 0 or to the first number that is not
     // greater. So one that comes after a lesser number is never found.
@@ -116,6 +120,17 @@ Any Objects::value(Sets &sets, Any objects, int number) {
                                             uint8_t(bytes[cell->address + 1])));
   });
   return made = sets.of(all);
+}
+
+Any Objects::where(Sets &sets, Any objects, int number, Any written,
+                   function_ref<bool(Any)> test) {
+  SmallVector<int> all;
+  for (int object = 0; object <= count; ++object)
+    if (objects->contains(object) &&
+        test(sets.join(value(sets, sets.of(object), number),
+                       object ? written : nullptr)))
+      all.push_back(object);
+  return sets.meet(objects, sets.of(all));
 }
 
 Any Objects::address(Sets &sets, Any objects, int number) {
