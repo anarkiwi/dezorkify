@@ -403,6 +403,22 @@ fn find(bytes: &[u8], address: u16) -> [u8; 9] {
     [0xf7, 0x07, bytes[at], bytes[at + 1], high, low, 1, 0, 0xc2]
 }
 
+/// The routine that the story starts with is a target like others if data names it.
+#[test]
+fn a_main_routine_can_be_dispatched_to() {
+    for version in [3, 4, 5, 8] {
+        let story = Story::new(make::main_that_calls_itself(version)).unwrap();
+        let facts = analyze(&Module::new(&story, &[], false).text, &BTreeSet::new());
+        let name = format!("r{:x}", make::CODE);
+        let mut targets = facts.routines[&name]
+            .iter()
+            .filter_map(|f| f.targets.as_ref());
+        assert_eq!(targets.next(), Some(&[name.clone()].into()));
+        let (held, open) = hold("main", &story, false, 1000, &LINES);
+        assert!(held > 0 && open.is_empty());
+    }
+}
+
 /// A store through an unknown address writes to a global of which more is known. So nothing is
 /// assumed of it any more, and all facts hold.
 #[test]

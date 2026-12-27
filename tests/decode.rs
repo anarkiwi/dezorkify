@@ -1,5 +1,5 @@
 //! Instructions encoded by hand, and the opcodes of the Standard in every version.
-use dezorkify::{Branch, Operand::*, Story, Target};
+use dezorkify::{Audit, Basis, Branch, Kind, Operand::*, Story, Target, audit, disassemble};
 
 const CODE: usize = 0x200;
 
@@ -220,4 +220,35 @@ fn stories_that_cannot_be_opened() {
     let mut padded = story(5, &[]);
     padded[0x1a..0x1c].copy_from_slice(&[0x01, 0xff]);
     assert_eq!(Story::new(padded).unwrap().layout().length, 0x7fc);
+}
+
+/// The code at the initial PC is a routine if the byte before it is a header that something names.
+#[test]
+fn a_main_routine_that_is_named_has_an_address() {
+    let main = CODE as u32;
+    for version in [3, 4, 5, 7, 8] {
+        let scale = [2, 4, 4, 4, 4, 8][usize::from(version) - 3];
+        let packed = ((CODE / scale) as u16).to_be_bytes();
+        // The routine has `rtrue`, or pushes the packed address first.
+        let push = [0xe8, 0x3f, packed[0], packed[1], 0xb0];
+        let address = |header: u8, data: [u8; 2], code: &[u8]| {
+            let mut bytes = story(version, &[&[header], code].concat());
+            bytes[6..8].copy_from_slice(&(CODE as u16 + 1).to_be_bytes());
+            bytes[0x140..0x142].copy_from_slice(&data);
+            let story = Story::new(bytes).unwrap();
+            let found = disassemble(&story, &[], false);
+            let [routine] = &found.routines[..] else {
+                panic!("version {version}: {:?}", found.routines)
+            };
+            assert_eq!((routine.entry, routine.basis), (main + 1, Basis::Decoded));
+            let Audit { spans, .. } = audit(&story);
+            let start = spans.iter().find(|s| s.kind == Kind::Routine);
+            assert_eq!(start.unwrap().address, routine.address.unwrap_or(main + 1));
+            routine.address
+        };
+        assert_eq!(address(0, [0, 0], &[0xb0]), None);
+        assert_eq!(address(0, packed, &[0xb0]), Some(main));
+        assert_eq!(address(0, [0, 0], &push), Some(main));
+        assert_eq!(address(1, packed, &[0xb0]), None);
+    }
 }

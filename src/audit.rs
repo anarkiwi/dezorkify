@@ -1,6 +1,6 @@
 //! What every byte of a story is, and what does not fit together.
 use crate::{
-    Disassembly, Story,
+    Disassembly, Routine, Story,
     claims::{Ground, constants},
     descend::{Decoder, SCHEMA, find},
     map::{Kind, Map, Span},
@@ -90,6 +90,31 @@ pub fn audit_with(story: &Story, progress: impl FnMut(u32, u32)) -> Audit {
     let map = Map::new(story);
     let found = find(story, &decoder, &map, &[], true, progress);
     Auditor::new(story, &decoder.ends, &found, map).run()
+}
+
+/// The texts where the listing has routines that are none.
+///
+/// Between two texts, a chain of texts can fill all bytes that routines and padding do not. Then
+/// nothing there is a routine, unless used code from elsewhere calls it.
+pub(crate) fn misread(
+    story: &Story,
+    ends: &[u32],
+    found: &Disassembly,
+    map: Map,
+) -> Vec<(u32, u32)> {
+    let mut auditor = Auditor::new(story, ends, found, map);
+    auditor.fill();
+    let spans = auditor.map.spans();
+    let between = spans.split(|s| s.kind == Kind::Text);
+    // Those before the first text and after the last are not between two.
+    let inner = between.skip(1).filter(|gap| {
+        gap.last()
+            .is_some_and(|last| last.address + last.length < story.layout().length)
+    });
+    inner
+        .filter_map(|gap| auditor.chain(gap))
+        .flatten()
+        .collect()
 }
 
 /// The number of bytes that have a property before each address.
@@ -200,7 +225,8 @@ impl<'a> Auditor<'a> {
         });
     }
 
-    fn run(mut self) -> Audit {
+    /// Give all bytes a kind, and return the texts that nothing used names.
+    fn fill(&mut self) -> Vec<Finding> {
         let kinds = &mut self.map.kinds;
         let high = kinds.len().min(self.found.start as usize);
         for kind in kinds[high..].iter_mut().filter(|k| **k == Kind::Data) {
@@ -212,6 +238,53 @@ impl<'a> Auditor<'a> {
         self.prints();
         let stranded_texts = self.gaps();
         self.pad();
+        stranded_texts
+    }
+
+    /// The texts from the start to the end of a gap between two others, if the gap has a routine
+    /// and unexplained bytes, but nothing that used code from outside calls and no other code.
+    fn chain(&self, gap: &[Span]) -> Option<Vec<(u32, u32)>> {
+        let has = |kind| gap.iter().any(|s| s.kind == kind);
+        let known = |s: &Span| matches!(s.kind, Kind::Routine | Kind::Unexplained | Kind::Padding);
+        if !(has(Kind::Routine) && has(Kind::Unexplained) && gap.iter().all(known)) {
+            return None;
+        }
+        let last = gap.last()?;
+        let (mut at, limit) = (gap[0].address, last.address + last.length);
+        let gap = at..limit;
+        let routines = &self.found.routines;
+        let first = routines.partition_point(|r| r.start() < at);
+        let inside = first..routines.partition_point(|r| r.start() < limit);
+        let is_used = |pc: &u32| !gap.contains(pc) && self.ground(&[*pc]) != Ground::Stranded;
+        let is_called = |r: &Routine| {
+            let calls = self.found.xrefs.routines.get(&r.start());
+            r.ground == Ground::Reached || calls.is_some_and(|pcs| pcs.iter().any(is_used))
+        };
+        // What starts before the gap can have a part of it.
+        let goes_in = |r: &Routine| r.entry.max(r.code.last().map_or(0, |l| l.insn.next)) > at;
+        if routines[inside].iter().any(is_called) || routines[..first].iter().any(goes_in) {
+            return None;
+        }
+        let mut texts = Vec::new();
+        loop {
+            let (from, _) = self.story.layout().string_from(at)?;
+            if from >= limit {
+                return (from == limit).then_some(texts);
+            }
+            at = self
+                .ends
+                .get(from as usize)
+                .copied()
+                .filter(|&end| end != 0)?;
+            if !self.is_text(from) {
+                return None;
+            }
+            texts.push((from, at));
+        }
+    }
+
+    fn run(mut self) -> Audit {
+        let stranded_texts = self.fill();
         let spans = self.map.spans();
         let mut bytes: BTreeMap<Kind, u32> = Kind::ALL.into_iter().map(|kind| (kind, 0)).collect();
         for span in &spans {

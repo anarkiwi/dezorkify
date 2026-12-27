@@ -508,6 +508,18 @@ pub fn single(
     (story, at)
 }
 
+/// A story whose first routine calls itself once, through a global that has its packed address.
+pub fn main_that_calls_itself(version: u8) -> Vec<u8> {
+    let (mut story, _) = single(version, forms(version)[0], 2, Way::Locals, 0, true);
+    let scale = [2, 4, 4, 4, 4, 8][usize::from(version) - 3];
+    let globals = [0, 0, ((CODE / scale) >> 8) as u8, (CODE / scale) as u8];
+    story[GLOBALS + 10..][..4].copy_from_slice(&globals);
+    // jz g05 ?~rtrue; store g05 1; call g06 -> sp; quit
+    let code = [0, 0xa0, 21, 0x41, 0x0d, 21, 1, 0xe0, 0xbf, 22, 0, 0xba];
+    story[CODE..][..code.len()].copy_from_slice(&code);
+    story
+}
+
 /// The packed address of the routine that the instruction can call.
 pub fn called(version: u8) -> u16 {
     (CALLED / [2, 4, 4, 4, 4, 8][usize::from(version) - 3]) as u16

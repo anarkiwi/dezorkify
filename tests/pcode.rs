@@ -6,6 +6,7 @@ mod play;
 #[path = "common/shadow.rs"]
 mod shadow;
 use dezorkify::{Input, Machine, Program, Stop, Story};
+use make::main_that_calls_itself;
 use make::{CALLED, EDGES, GLOBALS, SINGLE, TABLES, Way, called, forms, random_story, single};
 use play::{cached, compile, seeded};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -130,6 +131,23 @@ fn a_named_top_has_a_place() {
     let story = open(&bytes);
     let module = Module::new(&story, &[SINGLE as u32], false);
     assert_eq!(try_single(&module, &story, start + 6, &[[1; 4]]), 1);
+}
+
+/// Data names the routine that the story starts with, and it calls itself by that.
+#[test]
+fn a_main_routine_can_be_called() {
+    for version in (3..=8).filter(|&v| v != 6) {
+        let bytes = main_that_calls_itself(version);
+        let story = open(&bytes);
+        let module = Module::new(&story, &[], false);
+        let name = format!("@r{:x}", make::CODE);
+        assert!(module.text.contains(&format!("z.entry = {name}")));
+        assert!(module.text.contains(&format!("func.func {name}(")));
+        let agreed = agree_with(&module, &story, 1, 1000, &LINES, false)
+            .unwrap()
+            .0;
+        assert!(agreed >= 1000, "version {version}: {agreed}");
+    }
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Recursive descent from known routines, and a sweep for others.
 use crate::{
     Insn, Layout, Operand, Story,
-    claims::{Contest, Ground, Settled, ground},
+    audit::misread,
+    claims::{Contest, Ground, Settled, constants, ground},
     decode::decode_with,
     layout::{Error, ErrorKind, Memory},
     map::Map,
@@ -42,7 +43,7 @@ pub struct Disassembly {
 
 #[derive(Debug, Serialize)]
 pub struct Routine {
-    /// The header, unless the code at the initial PC has none.
+    /// The header. The code at the initial PC needs none (S 5.5), and has one if it is called or named.
     pub address: Option<u32>,
     pub entry: u32,
     pub locals: Vec<u16>,
@@ -122,16 +123,17 @@ pub(crate) fn find(
 ) -> Disassembly {
     let layout = story.layout();
     let mut errors = BTreeMap::new();
-    let decoded = decoder.descend(routines, &mut errors);
-    let mut groups = decoded.groups(Ground::Reached);
-    let reached = groups.len();
+    let mut decoded = decoder.descend(routines, &mut errors);
     let start = decoded.start(layout);
     let data = map.words(story.memory(), start);
+    decoded.head(decoder, &data);
+    let mut groups = decoded.groups(Ground::Reached);
+    let reached = groups.len();
     ground(&mut groups, &data, layout);
     let mut settled = Settled::default();
-    if sweep {
-        let region = Sweep::new(decoder, start, &decoded);
-        loop {
+    let region = sweep.then(|| Sweep::new(decoder, start, &decoded));
+    loop {
+        while let Some(region) = &region {
             let found = region.clone().run(&settled, &mut progress);
             groups.truncate(reached);
             groups.extend(found.groups(Ground::Stranded));
@@ -140,30 +142,39 @@ pub(crate) fn find(
                 break;
             }
         }
+        let mut report = Disassembly {
+            schema: SCHEMA,
+            version: layout.version,
+            sha256: story.sha256(),
+            initial_pc: layout.initial_pc,
+            routines: Vec::new(),
+            unresolved: Vec::new(),
+            errors: Vec::new(),
+            xrefs: Xrefs::default(),
+            contests: settled.contests.clone(),
+            start,
+        };
+        let list = |g: &Group| Routine::new(story, g, &mut errors);
+        report.routines = groups.iter().map(list).collect();
+        report.routines.sort_by_key(Routine::start);
+        report.refer(layout);
+        let texts = region
+            .as_ref()
+            .map(|_| misread(story, &decoder.ends, &report, map.clone()))
+            .unwrap_or_default();
+        let known = settled.texts.len();
+        settled.texts.extend(texts);
+        if settled.texts.len() > known {
+            continue;
+        }
+        let failure = |(pc, error)| Failure { pc, error };
+        report.errors = errors.into_iter().map(failure).collect();
+        return report;
     }
-    let mut report = Disassembly {
-        schema: SCHEMA,
-        version: layout.version,
-        sha256: story.sha256(),
-        initial_pc: layout.initial_pc,
-        routines: Vec::new(),
-        unresolved: Vec::new(),
-        errors: Vec::new(),
-        xrefs: Xrefs::default(),
-        contests: settled.contests,
-        start,
-    };
-    let list = |g| Routine::new(story, g, &mut errors);
-    report.routines = groups.into_iter().map(list).collect();
-    let failure = |(pc, error)| Failure { pc, error };
-    report.errors = errors.into_iter().map(failure).collect();
-    report.routines.sort_by_key(Routine::start);
-    report.refer(layout);
-    report
 }
 
 impl Routine {
-    fn new(story: &Story, group: Group, errors: &mut BTreeMap<u32, Error>) -> Routine {
+    fn new(story: &Story, group: &Group, errors: &mut BTreeMap<u32, Error>) -> Routine {
         let layout = story.layout();
         let locals = |a| layout.locals(story.memory(), a).ok();
         let reached = group.ground == Ground::Reached;
@@ -196,7 +207,7 @@ impl Routine {
                 Basis::Candidate
             },
             ground: group.ground,
-            code: group.code.into_iter().map(line).collect(),
+            code: group.code.iter().copied().map(line).collect(),
         }
     }
 
@@ -370,6 +381,24 @@ impl Code {
     fn start(&self, layout: &Layout) -> u32 {
         let first = self.routines.keys().next().copied();
         first.unwrap_or(u32::MAX).min(layout.high)
+    }
+
+    /// The byte before the initial PC is the header of a routine without locals if something names it
+    /// as one. `data` has the number of words of data with each value.
+    fn head(&mut self, decoder: &Decoder, data: &[u32]) {
+        let layout = decoder.layout;
+        let Some((pc, address)) = self.start.and_then(|pc| Some((pc, pc.checked_sub(1)?))) else {
+            return;
+        };
+        let header = layout.header(decoder.memory, address);
+        let packed = layout.packed_routine(address).filter(|&n| n != 0);
+        let named = |n| {
+            data[usize::from(n)] != 0 || self.insns.values().flat_map(constants).any(|c| c == n)
+        };
+        if header == Ok((pc, 0)) && packed.is_some_and(named) {
+            self.routines.insert(address, pc);
+            self.start = None;
+        }
     }
 
     /// Give each instruction to the routine with the nearest entry before it.
