@@ -20,8 +20,9 @@ SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
 DIALECT = Path("mlir/z.cpp")
 DESCENT = Path("src/descend.rs")
+AUDIT = Path("src/audit.rs")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
-LISTING_TESTS = "cargo test --release --locked --test decode".split()
+LISTING_TESTS = "cargo test --release --locked --test audit --test decode".split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -73,6 +74,27 @@ CHANGES = [
         "packed.is_some_and(named)",
         "packed.is_some_and(|n| named(n) || n > 0)",
     ),
+    (
+        "no chain of texts is found",
+        DESCENT,
+        "if settled.texts.len() > known {",
+        "if false {",
+    ),
+    (
+        "routines that fill a gap are text",
+        AUDIT,
+        "has(Kind::Routine) && has(Kind::Unexplained)",
+        "has(Kind::Routine)",
+    ),
+    ("a chain of texts can go too far", AUDIT, "(from == limit).then_some", "true.then_some"),
+    (
+        "a chain has any characters",
+        AUDIT,
+        "if !self.is_text(from) {\n                return None;",
+        "if false {\n                return None;",
+    ),
+    ("a routine that is called is text", AUDIT, "routines[inside].iter().any(is_called)", "false"),
+    ("code from outside is text", AUDIT, "|| routines[..first].iter().any(goes_in)", ""),
     (
         "a write is always one",
         ANALYSIS,
@@ -446,7 +468,7 @@ def noticed(path: Path) -> str:
         build = ["mlir/build.sh", str(Path(os.environ["Z_PLUGIN"]).parent)]
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
-    listing = LISTING_TESTS if path == DESCENT else TESTS
+    listing = LISTING_TESTS if path in (DESCENT, AUDIT) else TESTS
     tests = PLUGIN_TESTS if plugin else listing
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:

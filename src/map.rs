@@ -54,6 +54,7 @@ impl Kind {
 }
 
 /// The kind of each byte that is known without code.
+#[derive(Clone)]
 pub(crate) struct Map {
     /// `Data` where nothing is known.
     pub kinds: Vec<Kind>,

@@ -185,6 +185,81 @@ fn a_print_outranks_a_word_of_data() {
     }
 }
 
+/// A program whose one text that nothing prints has other bytes, and the address of that text.
+fn between(version: u8, change: impl Fn(&mut [u8])) -> (Planted, u32) {
+    let story = Planted::text(version);
+    let (_, pc) = story.printer("Nobody reads this.");
+    let (_, other) = story.printer(" 8 bats are here.");
+    let at = story.printed(pc);
+    let story = story.prints(pc, story.string(story.printed(other)));
+    let end = story.story.text(at).unwrap().1;
+    let mut text = story.bytes[at as usize..end as usize].to_vec();
+    assert_eq!(text.len(), 14);
+    // A routine without locals, and `rtrue`.
+    text[..2].copy_from_slice(&[0x00, 0xb0]);
+    change(&mut text);
+    (story.with(at, &text), at)
+}
+
+/// Bytes between two texts are text if a chain of texts fills them and routines do not.
+#[test]
+fn what_is_between_texts_is_no_routine() {
+    for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
+        let (story, at) = between(version, |_| ());
+        assert!(!story.lists(at), "version {version}");
+        let found = story.audit();
+        assert_eq!(kind(&found, at), Kind::Text);
+        assert_eq!(found.stranded_texts[0].address, at);
+        // The text has no end, or a character that is not defined.
+        let (story, at) = between(version, |text| text[12] &= 0x7f);
+        assert!(story.lists(at), "version {version}");
+        let (story, at) = between(version, |text| {
+            text[2..6].copy_from_slice(&[0x14, 0xc0, 0x04, 0xa5]);
+        });
+        assert!(story.lists(at), "version {version}");
+        // add 32 6 -> sp, twice; inc g00; nop; ret 6
+        let code = [0, 0x14, 32, 6, 0, 0x14, 32, 6, 0, 0x95, 16, 0xb4, 0x9b, 6];
+        let (story, at) = between(version, |text| text.copy_from_slice(&code));
+        assert!(story.lists(at), "version {version}");
+        assert_eq!(story.story.text(at).unwrap().1, at + 14);
+    }
+}
+
+/// Code calls what could be a text. Only that of a routine that something names counts.
+#[test]
+fn a_call_outranks_a_chain_of_texts() {
+    for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
+        let (story, at) = between(version, |_| ());
+        let printers = story.lines();
+        let printers = printers.filter(|(_, l)| l.text.as_deref() == Some(" 8 bats are here."));
+        let [stranded, named] = printers.map(|(_, l)| l.insn.next).collect::<Vec<_>>()[..] else {
+            panic!("version {version}")
+        };
+        let opcode: &[u8] = if version == 3 { &[0xe0, 0x3f] } else { &[0x88] };
+        let packed = story.string(at).to_be_bytes();
+        let call = [opcode, &packed, &[0, 0xb8]].concat();
+        assert!(story.with(named, &call).lists(at), "version {version}");
+        assert!(!story.with(stranded, &call).lists(at), "version {version}");
+    }
+}
+
+/// Reached code jumps between two texts, where a routine could be as well.
+#[test]
+fn code_between_texts_stays() {
+    for version in VERSIONS.filter(|v| ![6, 7].contains(v)) {
+        // `rtrue` is after the routine.
+        let (story, at) = between(version, |text| text[9] = 0xb0);
+        assert!(!story.lists(at), "version {version}");
+        let (_, print) = story.printer("Nothing special.");
+        let next = story.story.decode(print).unwrap().next;
+        let offset = (at + 9 - (next + 3) + 2) as u16;
+        let story = story.with(next, &[&[0x8c][..], &offset.to_be_bytes()].concat());
+        assert!(story.lines().any(|(_, line)| line.insn.pc == at + 9));
+        assert!(story.lists(at), "version {version}");
+        assert_eq!(kind(&story.audit(), at + 9), Kind::Routine);
+    }
+}
+
 /// The named routine with a push or a call of the text that it prints in place of what follows the
 /// print, and the addresses of the print, of the text and of the new instruction.
 fn naming(version: u8, opcode: &[u8], rest: &[u8]) -> (Planted, u32, u32, u32) {
