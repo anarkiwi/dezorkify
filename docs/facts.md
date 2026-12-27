@@ -1,0 +1,150 @@
+# Facts
+
+A file of facts has what the [analysis](pcode.md#analysis) of p-code found of one story, and what each fact [needs](pcode.md#basis). The plugin writes it, and the library reads it without MLIR.
+
+```
+dezorkify pcode story.z5 > story.mlir
+mlir-opt --load-dialect-plugin=z.so --load-pass-plugin=z.so -o /dev/null \
+    '--pass-pipeline=builtin.module(func.func(mem2reg),z-analyze{globals=true basis=true facts=story.json})' story.mlir
+dezorkify facts story.z5 story.json 4b8c
+```
+
+`facts=FILE` is an option of `z-analyze` beside [the others](pcode.md#analysis). `dezorkify facts STORY FILE [HEX ...] [--json]` prints the facts of the instructions at some addresses, or without any what all facts rest on.
+
+```rust
+let facts = dezorkify::Facts::read(&std::fs::read("story.json")?, &story)?;
+for operation in facts.at(0x4b8c) {
+    println!("{} {:?} {:?}", operation.name(), operation.operands(), operation.targets());
+}
+```
+
+[Python](python.md#facts) has the same.
+
+## Choices
+
+* **The pass writes the file**, from the attributes that it has set, with the JSON writer of LLVM. A command that reads the text would have to follow how MLIR prints, and to read text of which nearly all is repeated.
+* **JSON**, as what the other commands print. LLVM and `serde_json` have it, so neither side has a parser or a writer of its own. What makes it compact is that nothing is there twice: equal needs, values and facts have one entry in a table, and a global has an entry only where it changes.
+* **The reader** takes memory in proportion to the file. It checks each number that names something before it is used.
+
+## Keys
+
+An operation is named by three things that do not depend on MLIR:
+
+* its routine, by the address, or by none for the code that a story of all versions but 6 starts with. Two routines can share an instruction, and what is known of it can differ;
+* the address of the instruction. What sets up the locals of a routine has the address of the routine, or 0 where that has none;
+* its place among the operations of that instruction in that routine, in the order of the text that `lift` writes. Constants and slots do not count, as `mem2reg` removes slots, and passes add and merge constants.
+
+`mem2reg` moves no other operation, so the places are those of `lift`. The name of the operation is there too.
+
+## Format
+
+This example is for a story with two routines. `columns` has 240 rows, of which it shows two.
+
+```json
+{
+  "version": [1, 0],
+  "dezorkify": "0.3.0",
+  "story": {"sha256": "SHA256", "release": 1, "serial": "261227", "checksum": 4660},
+  "options": {"assume": ["BOUNDS", "FOUND", "TABLES"], "open": [2100], "globals": true, "basis": true},
+  "assumes": ["LEGAL", "BOUNDS", "TABLES"],
+  "without": {"ALL": ["LEGAL"], "BOUNDS": ["LEGAL", "TABLES"], "TABLES": ["LEGAL", "BOUNDS"]},
+  "needs": [
+    {"assumptions": [], "proven": true},
+    {"assumptions": ["BOUNDS"], "proven": false},
+    {"assumptions": [], "proven": false}
+  ],
+  "values": [
+    {},
+    {"numbers": [1, 5], "needs": 0},
+    {"range": [0, 510, 2], "needs": 1},
+    {"numbers": [1536, 65541]},
+    {"numbers": [0], "needs": 2}
+  ],
+  "facts": [
+    {"name": "cf.br"},
+    {"name": "z.loadw", "in": [0, 1], "out": [2], "from": [3, 0], "assumes": ["BOUNDS"]},
+    {"name": "z.dispatch", "in": [1], "targets": [2112], "needs": 1},
+    {"name": "z.storew", "in": [4, 0, 1], "apart": [0, 3, 0], "assumes": ["BOUNDS"]},
+    {"name": "func.return", "never": true, "needs": 0}
+  ],
+  "routines": [
+    {"code": [[2053, 1, 0], [2060, 2, 4]]},
+    {"address": 2112, "code": [[2060, 2], [2112, 0], [2113, 3, 4]]}
+  ],
+  "globals": {
+    "blocks": [0, 2, 4, 6],
+    "columns": [[0, 1, 2, 4], [0, 0]]
+  }
+}
+```
+
+All addresses are in decimal, as in the other JSON. A number in a table counts from 0.
+
+| Key | Has |
+| --- | --- |
+| `version` | the major and the minor version of the format |
+| `dezorkify` | the version of dezorkify that lifted the story |
+| `story` | the SHA-256 of the whole file, and the release, serial number and checksum of the header. A reader refuses the facts if its story has another SHA-256. The others are for people |
+| `options` | what `z-analyze` was told: the assumptions that it was free to make, the `open` instructions, and whether it wrote `globals` and `basis` |
+| `assumes` | `z.assumes` of the module: the assumptions that all facts together rest on. It is empty if nothing is known |
+| `without` | `z.without`: for each assumption that a run left out, what that run assumed, and for `ALL` what the one with only `FOUND` did. It is absent without `basis` |
+| `needs` | the table of needs. `assumptions` are those without which a fact is not found. `proven` says that it rests on nothing but these and `LEGAL`. If that is false, the fact can need one of several others too |
+| `values` | the table of values. Each has `numbers` in order, or a `range` with the least, the greatest and the step, or neither if it can be anything. `needs` is a place in that table |
+| `facts` | the table of facts of an operation |
+| `routines` | the `address` of each routine, and in `code` a row for each instruction in order of address: the address, and then the place in `facts` for each of its operations |
+| `globals` | the globals at the start of each block that a run can come to, if the option was given |
+
+A fact has these keys. All but `name` can be absent, which says that there is no such fact.
+
+| Key | Attribute | Has |
+| --- | --- | --- |
+| `name` | | the operation with its dialect |
+| `in`, `out` | `z.in`, `z.out` | the value of each operand and result. They are absent if all can be anything |
+| `never` | `z.never` | that no run comes to it. An operation after one of these in its block has this too, with the needs of the first |
+| `targets` | `[...] complete` | the addresses of all routines that a dispatch goes to, in order. It is absent if they are not known |
+| `needs` | `z.needs` | what `never` or `targets` needs |
+| `assumes` | `z.assumes` | what was assumed of it |
+| `from`, `apart` | `z.from`, `z.apart` | the addresses that each base comes from, as values without needs. 65536 plus a number is the data of all properties with that number |
+
+A fact and what it needs are one value, so that no reader takes one without the other. Without `basis` no value has `needs`, and each fact rests on `assumes`. What can be anything needs nothing.
+
+In `globals`, operations have numbers in the order of `routines`. `blocks` has those that start a block. A column is for one global, from variable 16, and has pairs of a place in `blocks` and a value, one after the other: the global has that value from this block on, up to the next pair. So in the example, the first global is 1 or 5 at the operations 0 and 2, and 0 at 4 and 6.
+
+## Versions
+
+A reader takes files with its own major version and any minor one.
+
+* **A minor version only adds.** What was there before keeps its meaning, and holds for a reader that does not know of the rest. New attributes of an operation, forms of a value, and names of assumptions are such additions.
+* **The major version changes** if a fact would be wrong for a reader that does not know the new part.
+* **Nothing is dropped in silence.** `Facts::about.unknown` lists the keys that a reader does not know, and the command names them. `Operation::others` has those of an operation with their values. A value in a form that is not known can be anything.
+* **Assumptions are names**, in every place, and have no bits in the file. One that a reader does not know is given to the program like others, so a program has to treat a name that it does not know as an assumption that does not hold.
+* In a file that has not a newer minor version, a key that is not known is an error.
+
+To add an attribute of an operation:
+
+1. Write it in `Writer::fact` in [facts.cpp](../mlir/facts.cpp), which refuses attributes that it does not know, and raise `Minor`.
+2. Read it as a field of `Fact` in [facts.rs](../src/facts.rs) with a method of `Operation`, and raise `VERSION`.
+3. Read it from the text in `tests/common/facts.rs`, so that the two are compared.
+
+An assumption that the analysis can go without comes from `Assumptions` in [basis.h](../mlir/basis.h), and needs a new minor version but no other change of the format.
+
+## Checks
+
+| Check | Finds |
+| --- | --- |
+| `tests/facts.rs`: the example above, its breakages, and a newer version of it | A reader that differs from this document |
+| `tests/facts.rs`: changed bytes, numbers and ends of a file | Panics |
+| `tests/mlir.rs`: the file against the text of the same run, for fixtures, random and published stories | A writer that differs from the attributes |
+| `tests/mlir.rs`: the keys of all operations against those that the lift has without MLIR | Keys that are not unique, or that depend on a pass |
+| `tests/mlir.rs`: stories played with the facts of the file, and needs against separate runs | Facts that are not true of a story |
+| `tools/mutate.py`: mutations of the writer and the reader | Tests that prove nothing |
+
+## Size
+
+With `globals` and `basis`, for three published stories:
+
+| Story | Text | File | Writing | Reading, with the start of the command |
+| --- | --- | --- | --- | --- |
+| Zork II, release 48 | 18.2 MB | 0.29 MB | 0.06 s | 0.01 s |
+| Shogun | 85.2 MB | 1.01 MB | 0.2 s | 0.02 s |
+| Trinity | 98.3 MB | 1.11 MB | 0.2 s | 0.02 s |

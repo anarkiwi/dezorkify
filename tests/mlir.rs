@@ -11,9 +11,12 @@ mod shadow;
 use dezorkify::{Story, disassemble, lift};
 use indicatif::{ParallelProgressIterator, ProgressIterator};
 use rayon::prelude::*;
-use shadow::{Fact, Facts, Known, Lost, Module, agree_with};
+use shadow::{
+    Lost, Module, agree_with,
+    facts::{ASSUMPTIONS, Fact, Facts, Key, Known, Needed, PROVEN},
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     io::Write,
     path::Path,
@@ -313,25 +316,160 @@ fn counts(get: &str, set: &str, tests: bool) {
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
-/// Analyze p-code with nothing assumed of some instructions.
-fn analyze(text: &str, open: &BTreeSet<u32>) -> Facts {
+/// The options for facts with nothing assumed of some instructions.
+fn without(open: &BTreeSet<u32>) -> String {
     let open: Vec<String> = open.iter().map(u32::to_string).collect();
     match open.is_empty() {
-        true => analyze_with(text, "globals=true"),
-        false => analyze_with(text, &format!("globals=true open={}", open.join(","))),
+        true => "globals=true".into(),
+        false => format!("globals=true open={}", open.join(",")),
     }
 }
 
-/// Analyze p-code with some options.
-fn analyze_with(text: &str, options: &str) -> Facts {
+/// Analyze p-code with some options. Returns the text if it is asked for, and the file of facts.
+fn run(text: &str, options: &str, print: bool) -> (String, Vec<u8>) {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let path = dir.path().join("lifted.mlir");
-    std::fs::write(&path, text).unwrap();
-    let passes = format!("builtin.module(func.func(mem2reg),z-analyze{{{options}}})");
+    let path = |name: &str| dir.path().join(name);
+    let (lifted, facts) = (path("lifted.mlir"), path("facts.json"));
+    std::fs::write(&lifted, text).unwrap();
     let mut command = mlir_opt();
-    command.arg(format!("--pass-pipeline={passes}"));
-    command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]);
-    Facts::read(&String::from_utf8(output(command.arg(&path))).unwrap())
+    command.arg(format!(
+        "--pass-pipeline=builtin.module(func.func(mem2reg),z-analyze{{facts={} {options}}})",
+        facts.display()
+    ));
+    match print {
+        true => command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]),
+        false => command.args(["-o", "/dev/null"]),
+    };
+    let printed = output(command.arg(&lifted));
+    let printed = String::from_utf8(printed).unwrap();
+    (printed, std::fs::read(facts).unwrap())
+}
+
+fn analyze(story: &Story, text: &str, options: &str) -> Facts {
+    Facts::read(&run(text, options, false).1, story)
+}
+
+/// Analyze p-code, and look whether the file has the same facts as the text. Also returns the
+/// operations that no run comes to because of one before them.
+fn analyze_twice(name: &str, story: &Story, text: &str, options: &str) -> (Facts, HashSet<Key>) {
+    let (printed, file) = run(text, options, true);
+    let (expected, after) = Facts::read_text(&printed);
+    let facts = Facts::read(&file, story);
+    assert!(facts.all.keys().eq(expected.all.keys()), "{name}");
+    for ((key, fact), expected) in facts.all.iter().zip(expected.all.values()) {
+        assert_eq!(fact, expected, "{name}: {key:x?}");
+    }
+    assert_eq!(facts.assumes, expected.assumes, "{name}");
+    assert_eq!(facts.without, expected.without, "{name}");
+    (facts, after)
+}
+
+/// The routine, the instruction and the place there of each operation follow from the lift alone.
+/// `attach` takes the facts by these, and refuses others and any that are left.
+#[test]
+fn operations_are_named_by_the_lift() {
+    let fixtures = ["all", "explore", "keys", "play", "repeat", "search", "text"];
+    let versions = |name| (3..=8).filter(move |v| name != "keys" || [5, 6, 8].contains(v));
+    let fixtures = fixtures
+        .iter()
+        .flat_map(|name| versions(*name).map(move |v| (name, v)));
+    let fixtures = fixtures.map(|(name, version)| play::compile(name, version));
+    let random = (0..60).map(|seed| make::random_story(3 + (seed % 6) as u8, seed));
+    let all: Vec<_> = fixtures.chain(random).collect();
+    all.into_par_iter().progress().for_each(|bytes| {
+        let story = Story::new(bytes).unwrap();
+        let mut module = Module::new(&story, &[], true);
+        let facts = analyze(&story, &module.text, "");
+        assert!(!facts.all.is_empty());
+        module.attach(&story, facts);
+    });
+}
+
+/// A routine jumps into another one after it has called it. What each knows of the locals is its own.
+#[test]
+fn routines_that_share_an_instruction_have_facts_of_their_own() {
+    let mut bytes = room_for_code();
+    let (start, shared) = (make::SINGLE + 1, make::CALLED + 1);
+    let [high, low] = make::called(5).to_be_bytes();
+    // From the address after the instruction less 2.
+    let [far, near] = ((shared - (start + 9 - 2)) as u16).to_be_bytes();
+    // call_1n called; store l1 9; jump
+    let code = [0x8f, high, low, 0x0d, 1, 9, 0x8c, far, near];
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(bytes).unwrap();
+    let text = Module::new(&story, &[], true).text;
+    let facts = analyze(&story, &text, "").all;
+    let of = |routine: usize| &facts[&(Some(routine as u32), shared as u32, 0)];
+    assert_eq!(of(make::CALLED).operands[0], Known::Numbers(vec![0]));
+    assert_eq!(of(make::SINGLE).operands[0], Known::Numbers(vec![9]));
+    let (held, open) = hold("a shared instruction", &story, true, 100, &LINES);
+    assert!(held > 0 && open.is_empty());
+}
+
+/// The plugin writes no file whose facts have no story or no address.
+#[test]
+fn a_file_needs_what_names_its_facts() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let head = "module attributes {z.version = 3 : i32, z.entry = @f,
+        z.bytes = dense<0> : tensor<64xi8>";
+    let sha256 = ", z.sha256 = \"00\"";
+    let body = "func.func @f() -> i16 { %a = z.random %a0 LOC return %a : i16 LOC }";
+    let body = body.replace("%a = ", "%a0 = arith.constant 7 : i16\n%a = ");
+    let location = "loc(\"story\":70:0)\n";
+    let slot = body.replace("%a = ", "%s = memref.alloca() : memref<i16> LOC %a = ");
+    let target = body.replace("z.random %a0", "z.dispatch %a0() []");
+    let target = format!(
+        "{target} func.func @g() -> i16 attributes {{z.address = 14 : i32}} {{ %b = arith.constant 1 : i16\nreturn %b : i16 LOC }}"
+    );
+    for (story, body, location, file, wrong) in [
+        (sha256, &body, location, "facts", ""),
+        (sha256, &target, location, "facts", ""),
+        (
+            "",
+            &body,
+            location,
+            "facts",
+            "needs the story of the module",
+        ),
+        (
+            sha256,
+            &body,
+            "\n",
+            "facts",
+            "needs the address of each instruction",
+        ),
+        (
+            sha256,
+            &slot,
+            location,
+            "facts",
+            "needs p-code without slots",
+        ),
+        (
+            sha256,
+            &body,
+            location,
+            "none/facts",
+            "cannot write the facts",
+        ),
+    ] {
+        let text = format!("{head}{story}}} {{ {} }}", body.replace("LOC", location));
+        std::fs::write(path("module"), text).unwrap();
+        let mut command = mlir_opt();
+        let facts = path(file);
+        command.arg(format!(
+            "--pass-pipeline=builtin.module(z-analyze{{facts={}}})",
+            facts.display()
+        ));
+        command.args(["--mlir-print-debuginfo", "-o", "/dev/null"]);
+        let run = command.arg(path("module")).output().unwrap();
+        let errors = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.success(), wrong.is_empty(), "{errors}");
+        assert!(errors.contains(wrong), "{errors}");
+        assert_eq!(facts.exists(), wrong.is_empty());
+        let _ = std::fs::remove_file(facts);
+    }
 }
 
 /// Play a story with its facts. All values that the machine has have to be in them. An instruction
@@ -347,7 +485,11 @@ fn hold(
     let (mut roots, mut open) = (Vec::new(), BTreeSet::new());
     loop {
         let mut module = Module::new(story, &roots, sweep);
-        let facts = analyze(&module.text, &open);
+        let options = without(&open);
+        let facts = match open.is_empty() {
+            true => analyze_twice(name, story, &module.text, &options).0,
+            false => analyze(story, &module.text, &options),
+        };
         module.attach(story, facts);
         match agree_with(&module, story, 1, steps, lines, false) {
             Ok((_, held)) => return (held, open),
@@ -415,12 +557,10 @@ fn find(bytes: &[u8], address: u16) -> [u8; 9] {
 fn a_main_routine_can_be_dispatched_to() {
     for version in [3, 4, 5, 8] {
         let story = Story::new(make::main_that_calls_itself(version)).unwrap();
-        let facts = analyze(&Module::new(&story, &[], false).text, &BTreeSet::new());
-        let name = format!("r{:x}", make::CODE);
-        let mut targets = facts.routines[&name]
-            .iter()
-            .filter_map(|f| f.targets.as_ref());
-        assert_eq!(targets.next(), Some(&[name.clone()].into()));
+        let text = Module::new(&story, &[], false).text;
+        let facts = analyze(&story, &text, "globals=true");
+        let mut targets = facts.all.values().filter_map(|f| f.targets.as_deref());
+        assert_eq!(targets.next(), Some(&[make::CODE as u32][..]));
         let (held, open) = hold("main", &story, false, 1000, &LINES);
         assert!(held > 0 && open.is_empty());
     }
@@ -605,45 +745,42 @@ fn facts_hold_in_published_stories() {
     });
 }
 
-/// The assumptions that the analysis can go without, in the order of their bits in what a fact needs.
-const ASSUMPTIONS: [&str; 6] = [
-    "TABLES",
-    "BOUNDS",
-    "NAMED",
-    "INTERRUPT",
-    "REFERRED",
-    "FOUND",
-];
 const FOUND: u8 = 1 << 5;
-const PROVEN: u8 = 1 << 6;
 
-/// Whether each fact of an operation, in the order of what they need, is not in another run.
-fn lacks(whole: &Fact, part: &Fact) -> Vec<bool> {
-    if whole.needs.is_empty() || part.never {
-        return vec![false; whole.needs.len()];
-    }
+/// What each fact of an operation needs, and whether it is not in another run. That is not said of
+/// `never`, if the operation comes after the first one in its block that has it.
+fn lacks(whole: &Fact, part: &Fact, after: bool, known: bool) -> Vec<(u8, bool)> {
     if whole.never {
-        return vec![true; whole.needs.len()];
+        let own = whole.needs.own.unwrap();
+        return if after {
+            vec![]
+        } else {
+            vec![(own, !part.never)]
+        };
     }
-    let targets = (whole.name == "z.dispatch").then(|| {
-        whole.targets.as_ref().is_some_and(|all| {
-            let found = part.targets.as_ref();
-            !found.is_some_and(|found| found.is_subset(all))
-        })
-    });
-    let values = whole.needs.len() - usize::from(targets.is_some());
+    let holds = |whole: &Known, part: Option<&Known>| match (whole, part) {
+        (_, None | Some(Known::Any)) => false,
+        (whole, Some(part)) => whole == part || part.values().into_iter().all(|n| whole.has(n)),
+    };
+    let mut all = Vec::new();
     // A list is absent if all of it can be anything.
-    let operands = match whole.operands.len() {
-        0 => values - whole.results.len(),
-        count => count,
-    };
-    let lost = |whole: &[Known], part: &[Known], n: usize| {
-        let of = |all: &[Known]| all.get(n).cloned().unwrap_or(Known::Any);
-        !of(whole).holds(&of(part))
-    };
-    let first = (0..operands).map(|n| lost(&whole.operands, &part.operands, n));
-    let last = (0..values - operands).map(|n| lost(&whole.results, &part.results, n));
-    first.chain(last).chain(targets).collect()
+    for (facts, others, needs) in [
+        (&whole.operands, &part.operands, &whole.needs.operands),
+        (&whole.results, &part.results, &whole.needs.results),
+        (&whole.globals, &part.globals, &whole.needs.globals),
+    ] {
+        for (n, (fact, needs)) in facts.iter().zip(needs).enumerate() {
+            assert_eq!(*fact == Known::Any, needs.is_none(), "{whole:?}");
+            let other = others.get(n).filter(|_| known);
+            all.extend(needs.map(|needs| (needs, !part.never && !holds(fact, other))));
+        }
+    }
+    if let Some(targets) = &whole.targets {
+        let others = part.targets.as_ref();
+        let held = others.is_some_and(|all| all.iter().all(|one| targets.contains(one)));
+        all.push((whole.needs.own.unwrap(), !part.never && !held));
+    }
+    all
 }
 
 /// Analyze a story with the needs of its facts, and look whether they are those that separate runs
@@ -651,25 +788,16 @@ fn lacks(whole: &Fact, part: &Fact) -> Vec<bool> {
 /// those that `FOUND` is not enough for.
 fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> (usize, usize) {
     let text = Module::new(story, &[], true).text;
-    let whole = analyze_with(&text, &format!("basis=true {options}"));
+    let options_of_all = format!("basis=true {options}");
+    let (whole, after) = analyze_twice(name, story, &text, &options_of_all);
     let used = ASSUMPTIONS
         .iter()
         .filter(|a| whole.assumes.iter().any(|b| b == *a));
     let mut names: Vec<&str> = used.copied().chain(["ALL"]).collect();
     names.sort_unstable();
-    let runs: Vec<&str> = whole
-        .without
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let runs: Vec<&str> = whole.without.keys().map(String::as_str).collect();
     assert_eq!(runs, names, "{name}");
-    let least = &whole
-        .without
-        .iter()
-        .find(|(name, _)| name == "ALL")
-        .unwrap()
-        .1;
-    let least = if least.iter().any(|a| a == "FOUND") {
+    let least = if whole.without["ALL"].iter().any(|a| a == "FOUND") {
         FOUND
     } else {
         0
@@ -682,11 +810,11 @@ fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> 
         let others = ASSUMPTIONS.iter().filter(|a| *a != without);
         let others: Vec<&str> = others.copied().collect();
         let assume = place.map_or("FOUND".into(), |_| others.join(","));
-        let part = analyze_with(&text, &format!("{options} assume={assume}"));
+        let part = analyze(story, &text, &format!("{options} assume={assume}"));
         assert_eq!(&part.assumes, used, "{name} without {without}");
-        let same = |needs: &[u8], lacks: Vec<bool>, what: &str| {
-            assert_eq!(needs.len(), lacks.len(), "{name} {what}");
-            for (&needs, lacks) in needs.iter().zip(lacks) {
+        let known = !part.assumes.is_empty();
+        for (key, fact) in &whole.all {
+            for (needs, lacks) in lacks(fact, &part.all[key], after.contains(key), known) {
                 let bit = place.map_or(PROVEN, |place| 1 << place);
                 let expected = match place {
                     None => !lacks,
@@ -696,35 +824,22 @@ fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> 
                 assert_eq!(
                     needs & bit != 0,
                     expected,
-                    "{name} without {without}: {what}"
-                );
-            }
-        };
-        for (routine, facts) in &whole.routines {
-            for (fact, other) in facts.iter().zip(&part.routines[routine]) {
-                let known = [&fact.operands, &fact.results]
-                    .iter()
-                    .any(|all| !all.is_empty());
-                assert!(
-                    fact.never || known != fact.needs.is_empty(),
-                    "{name}: {fact:?}"
-                );
-                same(&fact.needs, lacks(fact, other), &fact.name);
-                let globals = fact.globals.iter().enumerate().map(|(n, global)| {
-                    let other = other.globals.get(n).filter(|_| !part.assumes.is_empty());
-                    !global.holds(other.unwrap_or(&Known::Any))
-                });
-                let dead = other.never;
-                same(
-                    &fact.needs_globals,
-                    globals.map(|lost| lost && !dead).collect(),
-                    "globals",
+                    "{name} without {without}: {key:x?} {}",
+                    fact.name
                 );
             }
         }
     }
-    let facts = whole.routines.values().flatten();
-    let needs = facts.flat_map(|fact| fact.needs.iter().chain(&fact.needs_globals));
+    let needs = whole.all.values().flat_map(|fact| {
+        let Needed {
+            operands,
+            results,
+            globals,
+            own,
+        } = &fact.needs;
+        let values = operands.iter().chain(results).chain(globals);
+        values.chain([own]).flatten()
+    });
     let more = needs.clone().filter(|&needs| needs & PROVEN == 0).count();
     (needs.count(), more)
 }

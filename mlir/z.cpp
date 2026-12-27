@@ -107,6 +107,11 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
         return success();
       return op->emitOpError() << "needs a function in '" << name << "'";
     }
+    if (name == "z.dezorkify" || name == "z.sha256") {
+      if (isa<StringAttr>(attr.getValue()))
+        return success();
+      return op->emitOpError() << "needs a string in '" << name << "'";
+    }
     if (name == "z.bytes") {
       auto bytes = dyn_cast<DenseIntElementsAttr>(attr.getValue());
       if (bytes && bytes.getType().getRank() == 1 &&

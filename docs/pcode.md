@@ -49,7 +49,7 @@ What is standard stays standard: a routine is a `func.func`, a branch is `cf.con
 6. A function has a parameter for each local that a call can set, 3 in version 3 and 7 from version 4. `func.call` gives the initial value of the routine for each argument that the instruction leaves out, and `z.given` has the number of arguments where that differs, which is what `z.arguments` gives.
 7. **A read with a timer is a loop**: it waits, and either has the input or calls the routine of the timer, whose value ends the input or goes back to waiting. So a known routine of a timer is a call like others, and needs no assumption.
 8. `z.sys` has the name of the instruction, and says whether it reads or writes memory. `save_undo` writes, as the run can come back to it with other memory.
-9. The module has the version, the ends of dynamic and static memory, the first routine, and the bytes of the file. The meaning is that of code which does not change.
+9. The module has the version, the ends of dynamic and static memory, the first routine, the bytes of the file up to the length in the header, the SHA-256 of the whole file, and the version of dezorkify. The meaning is that of code which does not change.
 
 ## Interfaces
 
@@ -104,6 +104,7 @@ mlir-opt --load-dialect-plugin=z.so --load-pass-plugin=z.so \
 | `open=PC,...` | instructions of which nothing is assumed |
 | `globals=true` | that the globals are written at the start of each block |
 | `basis=true` | that each fact has the assumptions that it needs. This takes a run for each |
+| `facts=FILE` | that all facts are also written to a [file](facts.md), which needs no MLIR to read |
 
 It writes facts as attributes on the same text:
 
@@ -187,7 +188,8 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/mlir.rs`: exact facts of the small examples in `mlir/tests/analysis.mlir`, with all assumptions and with only `FOUND` | Facts that are too wide or too narrow |
 | `tests/mlir.rs`: exact needs in `mlir/tests/basis.mlir`, and those of fixtures, random and published stories against separate runs without each assumption | A basis that names too little or too much |
 | `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact, whether a dispatch goes to one of its targets, and whether what is assumed of each instruction holds. An access that is assumed to stay in the data of a property breaks that if it leaves it. A write that hits what a fact read from a table or a watched place, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
-| `tools/mutate.py`: mutations of the lift and of the analysis | Tests that prove nothing |
+| `tests/mlir.rs`: the [file of facts](facts.md#checks) against the text, for fixtures, random and published stories | A file that says something else |
+| `tools/mutate.py`: mutations of the lift, of the analysis, and of the file of facts | Tests that prove nothing |
 | Later: each `InferIntRangeInterface` against the values of its operation on all bytes and on edge values | Ranges that are too narrow |
 | `tests/mlir.rs`: the resources that each operation reads and writes, against a table of their own | Missing effects |
 | Later: the effects of each summary against the reads and writes that an observer reports | Missing effects of a call |
@@ -201,4 +203,5 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 1. Done: the lift to text in Rust, with the verifier of the dialect and the runs in step with the machine. It is of use without any analysis.
 2. Done: the analysis in the plugin with the lattices of reached, value and state, with widening, and folding.
 3. Done: the values of properties and of other tables, the targets of dispatches, and the basis of each fact. Not done: what the [method](#analysis) lists as not covered, and routines that are taken apart by the constants that they are called with.
-4. Effects and summaries, for the questions that other programs ask.
+4. Done: the [file of facts](facts.md) and its reader, for programs without MLIR.
+5. Effects and summaries, for the questions that other programs ask.

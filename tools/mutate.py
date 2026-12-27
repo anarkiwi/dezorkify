@@ -1,4 +1,6 @@
-"""Break the lift to p-code or its analysis in one place at a time, and list the tests that notice.
+"""Break the lift to p-code, its analysis or the file of facts in one place at a time.
+
+It lists the tests that notice.
 
 Run it from the root of a clean checkout, with the names of changes or files, or with none for all.
 Changes of the plugin need what `tests/mlir.rs` needs, and LLVM to build it to `Z_PLUGIN`. Each file
@@ -22,8 +24,11 @@ BASIS = Path("mlir/basis.cpp")
 DIALECT = Path("mlir/z.cpp")
 DESCENT = Path("src/descend.rs")
 AUDIT = Path("src/audit.rs")
+READER = Path("src/facts.rs")
+WRITER = Path("mlir/facts.cpp")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
 LISTING_TESTS = "cargo test --release --locked --test audit --test decode".split()
+READER_TESTS = "cargo test --release --locked --test facts".split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -518,6 +523,70 @@ CHANGES = [
         "Options others = options;",
         "Options others = options;\n      others.open.clear();",
     ),
+    ("the facts of any story are read", READER, "file.story.sha256 != story.sha256()", "false"),
+    ("any major version is read", READER, "version[0] != VERSION[0]", "false"),
+    ("additions are dropped in silence", READER, "|| unknown.is_empty(), ||", "|| true, ||"),
+    (
+        "additions to a fact have no name",
+        READER,
+        '.chain(names("facts.", self.facts.iter().map(|f| &f.others)))',
+        "",
+    ),
+    ("a global changes one block late", READER, "pair[0] <= block", "pair[0] < block.max(1)"),
+    ("an instruction is at the one before", READER, "place(n).pc < pc", "place(n).pc + 1 < pc"),
+    ("numbers have no order", READER, "good && ascends(all.iter()), wrong", "good, wrong"),
+    ("a value can be the data of a property", READER, "<= i16::MAX.into()", "<= i32::MAX"),
+    (
+        "a block changes back in time",
+        READER,
+        "&& ascends(pairs.iter().map(|pair| pair[0]))",
+        "",
+    ),
+    (
+        "the rest of a block is reached",
+        WRITER,
+        "bool never = false;\n  std::optional<int> why;\n  for (Operation &op : block) {",
+        "for (Operation &op : block) {\n    bool never = false;\n    std::optional<int> why;",
+    ),
+    (
+        "the globals at a constant are lost",
+        WRITER,
+        "globals = all;",
+        "globals = op.hasTrait<OpTrait::ConstantLike>() ? ArrayAttr() : all;",
+    ),
+    (
+        "a result needs what an operand does",
+        WRITER,
+        'list("z.out", op.getNumOperands())',
+        'list("z.out", 0)',
+    ),
+    ("what can be anything needs something", WRITER, "bits.reset();", ";"),
+    ("equal values share their needs", WRITER, "{any, bits.value_or(-1)}", "{any, -1}"),
+    (
+        "a global keeps its first value",
+        WRITER,
+        "columns[n].empty() || columns[n].back().second != number",
+        "columns[n].empty()",
+    ),
+    (
+        "targets need what a result does",
+        WRITER,
+        "bitsAt(bits, op.getNumOperands() + op.getNumResults())",
+        "bitsAt(bits, op.getNumOperands())",
+    ),
+    ("an open dispatch goes nowhere", WRITER, "dispatch && dispatch.getComplete()", "dispatch"),
+    (
+        "constants count as operations",
+        WRITER,
+        "if (op.hasTrait<OpTrait::ConstantLike>())\n      continue;",
+        "",
+    ),
+    (
+        "any location is an address",
+        WRITER,
+        '!location || location.getFilename() != "story"',
+        "!location",
+    ),
     ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
     (
         "a quotient has the wrong corner",
@@ -535,8 +604,8 @@ def noticed(path: Path) -> str:
         build = ["mlir/build.sh", str(Path(os.environ["Z_PLUGIN"]).parent)]
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
-    listing = LISTING_TESTS if path in (DESCENT, AUDIT) else TESTS
-    tests = PLUGIN_TESTS if plugin else listing
+    others = {DESCENT: LISTING_TESTS, AUDIT: LISTING_TESTS, READER: READER_TESTS}
+    tests = PLUGIN_TESTS if plugin else others.get(path, TESTS)
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
         try:

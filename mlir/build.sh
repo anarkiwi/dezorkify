@@ -10,7 +10,7 @@ for kind in op-decls:Z.h op-defs:Z.cpp dialect-decls:ZDialect.h dialect-defs:ZDi
     "$llvm/bin/mlir-tblgen" -I "$llvm/include" "-gen-${kind%:*}" -dialect=z "$here/Z.td" -o "$out/${kind#*:}.inc"
 done
 jobs=
-for part in any objects basis analyze z; do
+for part in any objects basis facts analyze z; do
     "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exceptions -fPIC \
         -isystem "$llvm/include" -I "$out" -c "$here/$part.cpp" -o "$out/$part.o" &
     jobs="$jobs $!"
@@ -18,5 +18,5 @@ done
 for job in $jobs; do
     wait "$job"
 done
-"${CXX:-g++}" -shared "$out/any.o" "$out/objects.o" "$out/basis.o" "$out/analyze.o" "$out/z.o" -o "$out/z.so" \
+"${CXX:-g++}" -shared "$out/any.o" "$out/objects.o" "$out/basis.o" "$out/facts.o" "$out/analyze.o" "$out/z.o" -o "$out/z.so" \
     -L"$llvm/lib" -lMLIR -lLLVM -Wl,--no-undefined
