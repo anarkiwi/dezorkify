@@ -128,7 +128,7 @@ CHANGES = [
         "operand.set(scratch.addArgument(type, op->getLoc()));",
         "(void)operand;",
     ),
-    ("no store goes too far", ANALYSIS, "if (!staysApart(op, base))", "if (false)"),
+    ("no store goes too far", ANALYSIS, "if (single || !staysApart(op, base))", "if (false)"),
     ("an assumption has no name", ANALYSIS, "reasons.push_back(name);", "(void)name;"),
     ("what is printed goes nowhere", ANALYSIS, "    if (toMemory)", "    if (false)"),
     ("dynamic memory stays", ANALYSIS, "where->low >= dynamicEnd", "where->low >= 0"),
@@ -201,7 +201,40 @@ CHANGES = [
     ("a search goes on after a lesser number", OBJECTS, "if (number < before) {", "if (true) {"),
     ("steps have nothing in common", ANALYSIS, "std::gcd(step, span.step)", "1"),
     ("a store to a range is lost", ANALYSIS, "write(*where, value);", "(void)value;"),
-    ("a range is written on its way", ANALYSIS, "if (where && !defer())", "if (where)"),
+    ("a range is written on its way", ANALYSIS, "if (!single && defer())", "if (false)"),
+    (
+        "a watched place is written on its way",
+        ANALYSIS,
+        "where->last())) || defer())",
+        "where->last())))",
+    ),
+    (
+        "a base is apart from its own place",
+        ANALYSIS,
+        "change({at, at, 0, 1}, sets.all);",
+        "(void)at;",
+    ),
+    (
+        "a base is in all watched places",
+        ANALYSIS,
+        "change({at, at, 0, 1}, sets.all);",
+        "change({0, UINT16_MAX, 1, 1}, sets.all);",
+    ),
+    ("cells that are read later are apart", ANALYSIS, "spread.clear();", ""),
+    (
+        "a copy has the size that it can say",
+        ANALYSIS,
+        "bool open = sets.with(in[2]",
+        "bool open = false && sets.with(in[2]",
+    ),
+    ("a range of numbers is all variables", ANALYSIS, "in[0]->contains(n);", "true;"),
+    (
+        "a number that is not known is that of no global",
+        ANALYSIS,
+        "if (can.find_first_unset_in(FirstGlobal, VariableCount) < 0 &&\n"
+        "            assume(op, Named))",
+        "if (few.empty())",
+    ),
     ("a write that goes too far is lost", ANALYSIS, "    if (hit)\n", "    if (false)\n"),
     (
         "a cell has one owner",
@@ -224,8 +257,8 @@ CHANGES = [
     (
         "an address that is not known has no table",
         ANALYSIS,
-        "        write(all, sets.all);",
-        "        (void)all;",
+        "      write(all, sets.all);",
+        "      (void)all;",
     ),
     (
         "attributes need no objects",
@@ -255,8 +288,8 @@ CHANGES = [
     (
         "a buffer has the room that it can say",
         ANALYSIS,
-        "bool open = sets.with",
-        "bool open = false && sets.with",
+        "bool open = sets.with(count",
+        "bool open = false && sets.with(count",
     ),
     ("no write says what it is apart from", ANALYSIS, "note(written, op, which, from);", ""),
     ("no load says what it rests on", ANALYSIS, "note(origins, op, which, from);", ""),

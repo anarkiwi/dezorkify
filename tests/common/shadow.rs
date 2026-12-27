@@ -129,8 +129,9 @@ pub struct Module {
     /// to with `REFERRED`.
     globals: HashSet<u32>,
     referred: HashSet<u32>,
-    /// The bytes of the object tables that facts are about: what `z.prop` reads, and the layout.
-    objects: HashSet<u32>,
+    /// The bytes of the object tables that facts are about: what `z.prop` reads, and the layout. Each
+    /// has the address that its place starts at.
+    objects: HashMap<u32, u32>,
     /// The bytes that facts say something of because they are in a table, with the addresses that
     /// each of the bases comes from which they are read through.
     tables: HashMap<u32, Vec<Origin>>,
@@ -171,7 +172,7 @@ impl Module {
             referred: HashSet::new(),
             tables: HashMap::new(),
             last: None,
-            objects: HashSet::new(),
+            objects: HashMap::new(),
         };
         for line in lines {
             if let Some(line) = line.strip_prefix("func.func @") {
@@ -333,6 +334,14 @@ impl Module {
         all
     }
 
+    /// Where the global or the place in the object tables starts that a byte is of, if facts are
+    /// about it.
+    fn place(&self, at: u32) -> Option<u32> {
+        let global = [Some(at), at.checked_sub(1)].into_iter().flatten();
+        let mut global = global.filter(|at| self.globals.contains(at));
+        global.next().or_else(|| self.objects.get(&at).copied())
+    }
+
     /// Whether a write through a base that comes from some addresses is assumed to miss a byte.
     fn misses(&self, at: u32, origin: &Origin) -> bool {
         let shares = |other: &Origin| match (other, origin) {
@@ -346,28 +355,29 @@ impl Module {
 
     /// The first word of all properties with these numbers, their defaults, and the bytes that say how
     /// the tables are laid out (S 12).
-    fn watched(&self, story: &Story, numbers: &HashSet<u32>) -> HashSet<u32> {
+    fn watched(&self, story: &Story, numbers: &HashSet<u32>) -> HashMap<u32, u32> {
         let (defaults, size) = if self.version == 3 { (31, 9) } else { (63, 14) };
         let base = story.layout().objects;
-        let mut all: HashSet<u32> = numbers
+        let place = |at: u32, size: u32| (at..at + size).map(move |byte| (byte, at));
+        let mut all: HashMap<u32, u32> = numbers
             .iter()
-            .flat_map(|n| [base + 2 * n - 2, base + 2 * n - 1])
+            .flat_map(|n| place(base + 2 * n - 2, 2))
             .collect();
         for object in story.objects().unwrap() {
             let name = base + 2 * defaults + u32::from(object.id) * size - 2;
             let table = u32::from(word(story.bytes(), name as usize));
             let mut at = table + 1 + 2 * u32::from(story.bytes()[table as usize]);
-            all.extend([name, name + 1, table]);
+            all.extend(place(name, 2).chain(place(table, 1)));
             for property in &object.properties {
                 // One or two bytes have the number and the size.
-                all.extend(at..property.address);
+                all.extend(place(at, property.address - at));
                 let length = property.data.len() as u32;
                 if numbers.contains(&property.id.into()) {
-                    all.extend(property.address..property.address + length.min(2));
+                    all.extend(place(property.address, length.min(2)));
                 }
                 at = property.address + length;
             }
-            all.insert(at);
+            all.insert(at, at);
         }
         all
     }
@@ -1050,23 +1060,48 @@ impl<'a> Shadow<'a> {
         if assumes("INTERRUPT") {
             self.state.caller = op.pc;
         }
+        // The operands that a write can be through, with what each comes from.
+        let through = |at: u32| -> Vec<Origin> {
+            let into = |place: usize| {
+                let far = (at as u16).wrapping_sub(values[place]);
+                match op.name.as_str() {
+                    "z.line" => rooms[place].is_some_and(|n| usize::from(far) <= n),
+                    "z.copy" => (place == 1) == (values[1] != 0),
+                    _ => true,
+                }
+            };
+            let origins = (0..op.fact.apart.len()).filter_map(|n| Some((n, apart(n)?)));
+            origins
+                .filter(|&(n, _)| into(n))
+                .map(|(_, from)| from)
+                .collect()
+        };
         let end = self.seen.min(self.state.events.len());
         for event in self.state.events.get(first..end).unwrap_or_default() {
             let broken = match *event {
                 Event::Write(at, size, _) => {
-                    let mut bytes = at..at + u32::from(size);
-                    let global = bytes.any(|at| {
-                        let globals = &self.module.globals;
-                        globals.contains(&at) || at > 0 && globals.contains(&(at - 1))
-                    });
                     // `z.setprop` writes to a property that it names.
-                    let mut bytes = at..at + u32::from(size);
-                    let object =
-                        op.name != "z.setprop" && bytes.any(|at| self.module.objects.contains(&at));
+                    let watched = |at: &u32| {
+                        let place = self.module.place(*at)?;
+                        let object = self.module.objects.contains_key(at);
+                        (op.name != "z.setprop" || !object).then_some(place)
+                    };
+                    let hit: Vec<u32> = (at..at + u32::from(size))
+                        .filter_map(|at| watched(&at))
+                        .collect();
+                    // A base that comes from a place can write there.
+                    let own = |place: &u32| {
+                        through(at)
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .any(|&from| self.module.place(from.into()) == Some(*place))
+                    };
                     match op.name.as_str() {
-                        _ if !global && !object => None,
+                        _ if hit.is_empty() => None,
                         _ if interrupt && self.state.caller != 0 => Some(self.state.caller),
                         _ if stream.as_ref().is_some_and(|s| s.1) => stream.as_ref().map(|s| s.0),
+                        _ if hit.iter().all(own) => None,
                         _ => ["TABLES", "BOUNDS", "NAMED"]
                             .map(assumes)
                             .contains(&true)
@@ -1085,13 +1120,8 @@ impl<'a> Shadow<'a> {
                     missed.then_some(*pc)
                 }
                 (&Event::Write(at, size, _), None) => {
-                    let into = |place: usize| {
-                        let far = (at as u16).wrapping_sub(values[place]);
-                        op.name != "z.line" || rooms[place].is_some_and(|n| usize::from(far) <= n)
-                    };
-                    let origins = (0..op.fact.apart.len()).filter_map(|n| Some((n, apart(n)?)));
-                    let missed = origins.filter(|&(place, _)| into(place)).any(|(_, from)| {
-                        (at..at + u32::from(size)).any(|at| self.module.misses(at, &from))
+                    let missed = through(at).iter().any(|from| {
+                        (at..at + u32::from(size)).any(|at| self.module.misses(at, from))
                     });
                     missed.then_some(op.pc)
                 }
