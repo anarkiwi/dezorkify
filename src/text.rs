@@ -60,8 +60,18 @@ impl Story {
     /// The text at an address of a memory with an earlier end.
     pub(crate) fn text_in(&self, bound: Memory, address: u32) -> Result<(String, u32), Error> {
         let mut out = String::new();
-        let end = self.texts().expand(bound, address, true, &mut out)?;
+        let end = self
+            .texts()
+            .expand(bound, address, u32::MAX, true, &mut out)?;
         Ok((out, end))
+    }
+
+    /// The text of a dictionary word, which ends at an address even if no bit says so (S 13.3).
+    pub(crate) fn word_text(&self, address: u32, end: u32) -> Result<String, Error> {
+        let mut out = String::new();
+        self.texts()
+            .expand(self.memory(), address, end, true, &mut out)?;
+        Ok(out)
     }
 
     /// The texts of the abbreviations table.
@@ -82,7 +92,7 @@ impl Story {
 impl Text<'_> {
     /// Append the text at an address, and return the address after it.
     pub fn append(&self, address: u32, out: &mut String) -> Result<u32, Error> {
-        self.expand(self.memory, address, true, out)
+        self.expand(self.memory, address, u32::MAX, true, out)
     }
 
     /// The addresses of the abbreviations and of what else gives text its meaning, with sizes.
@@ -99,7 +109,7 @@ impl Text<'_> {
         ];
         let entry = move |n| {
             let at = 2 * u32::from(self.memory.word(layout.abbreviations + 2 * n).ok()?);
-            let end = self.expand(self.memory, at, false, &mut String::new());
+            let end = self.expand(self.memory, at, u32::MAX, false, &mut String::new());
             Some((at, end.ok()? - at))
         };
         fixed
@@ -110,14 +120,16 @@ impl Text<'_> {
     fn abbreviation(&self, number: u32, out: &mut String) -> Result<u32, Error> {
         let table = self.layout.abbreviations;
         let address = self.memory.word(table + 2 * number)?;
-        self.expand(self.memory, 2 * u32::from(address), false, out)
+        self.expand(self.memory, 2 * u32::from(address), u32::MAX, false, out)
     }
 
-    /// Append the text at an address, and return the address after it.
+    /// Append the text at an address, and return the address after it. It ends with the word that
+    /// says so, or at `end`.
     fn expand(
         &self,
         bound: Memory,
         mut at: u32,
+        end: u32,
         abbreviations: bool,
         out: &mut String,
     ) -> Result<u32, Error> {
@@ -171,7 +183,7 @@ impl Text<'_> {
                 };
             }
             at += 2;
-            if word & 0x8000 != 0 {
+            if word & 0x8000 != 0 || at >= end {
                 return Ok(at);
             }
         }

@@ -185,6 +185,29 @@ fn dictionaries() {
     assert_eq!(read(&[0, 7, 0x7f, 0xff]).unwrap_err().kind, ErrorKind::End);
 }
 
+/// The size of a word is fixed, so it ends without a bit that says so.
+#[test]
+fn dictionary_words_without_an_end() {
+    // abcdef and defabc, with data that would go on with the text.
+    let entries = [[0x18, 0xe8, 0x25, 0x4b], [0x25, 0x4b, 0x18, 0xe8]];
+    for (version, rest) in [(3, &[][..]), (5, &[0x14, 0xa5])] {
+        let entry = |word: &[u8]| [word, rest, &[0x18, 0xe8]].concat();
+        let size = entry(&entries[0]).len() as u8;
+        let bytes = [
+            &[0, size, 0, 2],
+            &entry(&entries[0])[..],
+            &entry(&entries[1]),
+        ]
+        .concat();
+        let story = Story::new(story(version, 0x500, &[(0x300, &bytes)])).unwrap();
+        let words = story.dictionary().unwrap();
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["abcdef", "defabc"], "version {version}");
+        assert!(words.iter().all(|w| w.data == [0x18, 0xe8]));
+        assert!(Info::new(&story).unwrap().errors.is_empty());
+    }
+}
+
 #[test]
 fn unicode_table_and_undefined_characters() {
     // ZSCII 155 is in the table, 156 is not, and 1 is not defined.

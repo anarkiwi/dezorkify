@@ -30,7 +30,7 @@ impl Story {
             let end = address + encoded;
             Ok(Word {
                 address,
-                text: self.text_in(memory.until(end), address)?.0,
+                text: self.word_text(address, end)?,
                 data: memory.slice(end, size - encoded)?.to_vec(),
             })
         };

@@ -76,7 +76,7 @@ pub struct Error { pub address: u32, pub kind: ErrorKind }   // std::error::Erro
 6. Text follows S 3 with abbreviations, alphabet tables from version 5, ten-bit ZSCII and the Unicode table. An abbreviation inside an abbreviation is an error. Text that ends inside a multi-character construction is legal and the construction is dropped. ZSCII 13 is `\n`.
 7. The number of objects is not stored. Entries end where the lowest property table begins. An object table without entries is legal.
 8. Property sizes follow S 12.4. In versions 4 and later a second size byte of 0 means 64.
-9. The dictionary may be unsorted with a negative count, S 13.
+9. The dictionary may be unsorted with a negative count, S 13. Its words have a fixed size and need no end bit.
 10. No input panics, overflows, loops without end or allocates in proportion to a number that the file only claims. Every read is checked, and an error carries the address that failed.
 11. A file shorter than its header says is an error in `Story::new`. Padding after the stated length is legal and is not code. Versions 1, 2 and above 8 are errors.
 
