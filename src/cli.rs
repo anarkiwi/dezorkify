@@ -1,7 +1,7 @@
 //! The command line.
 mod play;
 
-use crate::{Conflict, Info, Story, audit_with, disassemble_with};
+use crate::{Conflict, Disassembly, Info, Story, audit_with, disassemble_with, lift};
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{
@@ -30,6 +30,8 @@ enum Command {
     },
     /// Print the instructions.
     Disasm(Disasm),
+    /// Print the meaning of each routine as a module of MLIR.
+    Pcode(Code),
     /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
     /// code that is reached from the start.
     Audit {
@@ -48,21 +50,37 @@ enum Command {
     Explore(play::Explore),
 }
 
+/// The routines that a command is about.
 #[derive(Args)]
-struct Disasm {
+struct Code {
     story: PathBuf,
-    /// Print JSON.
-    #[arg(long, conflicts_with = "dot")]
-    json: bool,
-    /// Print a graph of basic blocks in the DOT language.
-    #[arg(long)]
-    dot: bool,
     /// Also start from the routine with its header at this address.
     #[arg(long, value_name = "HEX", value_parser = hexadecimal)]
     routine: Vec<u32>,
     /// Do not look for routines that nothing known calls.
     #[arg(long)]
     no_sweep: bool,
+}
+
+impl Code {
+    fn find(&self) -> Result<(Story, Disassembly), Box<dyn Error>> {
+        let story = open(&self.story)?;
+        let found =
+            show_progress(|step| disassemble_with(&story, &self.routine, !self.no_sweep, step))?;
+        Ok((story, found))
+    }
+}
+
+#[derive(Args)]
+struct Disasm {
+    #[command(flatten)]
+    code: Code,
+    /// Print JSON.
+    #[arg(long, conflicts_with = "dot")]
+    json: bool,
+    /// Print a graph of basic blocks in the DOT language.
+    #[arg(long)]
+    dot: bool,
 }
 
 fn hexadecimal(text: &str) -> Result<u32, std::num::ParseIntError> {
@@ -100,14 +118,16 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
             }
         }
         Command::Disasm(options) => {
-            let (story, sweep) = (open(&options.story)?, !options.no_sweep);
-            let found =
-                show_progress(|step| disassemble_with(&story, &options.routine, sweep, step))?;
+            let (_, found) = options.code.find()?;
             match (options.json, options.dot) {
                 (true, _) => serde_json::to_writer(&mut out, &found)?,
                 (_, true) => found.dot(&mut out)?,
                 _ => found.listing(&mut out)?,
             }
+        }
+        Command::Pcode(options) => {
+            let (story, found) = options.find()?;
+            lift(&story, &found, &mut out)?;
         }
         Command::Audit { story, json } => {
             let story = open(story)?;

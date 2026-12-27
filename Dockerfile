@@ -21,8 +21,30 @@ print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" >/requi
 FROM tools AS sources
 COPY Cargo.toml Cargo.lock ./
 COPY python/Cargo.toml python/
-RUN mkdir src python/src && touch src/lib.rs python/src/lib.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
+RUN mkdir -p src python/src tests && touch src/lib.rs python/src/lib.rs tests/mlir.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
 COPY . .
+
+FROM tools AS llvm
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ \
+    && curl -fsSL --retry 3 -o /etc/apt/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key \
+    && echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/trixie/ llvm-toolchain-trixie-22 main" \
+        >/etc/apt/sources.list.d/llvm.list \
+    && apt-get update && apt-get install -y --no-install-recommends clang-format-22 libmlir-22-dev llvm-22-dev llvm-22-tools \
+        mlir-22-tools \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH=/usr/lib/llvm-22/bin:$PATH
+
+FROM llvm AS dialect
+COPY mlir mlir
+RUN clang-format --style=LLVM --dry-run -Werror mlir/*.cpp mlir/*.h && mlir/build.sh /dialect
+
+FROM llvm AS mlir
+COPY --from=sources /usr/local/cargo/registry /usr/local/cargo/registry
+COPY --from=sources /src /src
+COPY --from=dialect /dialect/z.so /dialect/
+ENV Z_PLUGIN=/dialect/z.so
+RUN cargo clippy --locked --features mlir --test mlir -- -D warnings
+RUN cargo test --release --locked --features mlir --test mlir -- --include-ignored
 
 FROM sources AS wheel
 RUN maturin build --release --locked --out /wheels

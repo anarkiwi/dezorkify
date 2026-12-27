@@ -1,0 +1,390 @@
+//! The plugin with the dialect, and the verifier on the p-code of stories, also with slots promoted.
+//!
+//! `mlir/build.sh` makes the plugin, whose path is in `Z_PLUGIN`. `mlir-opt` and `FileCheck` of the same
+//! LLVM have to be on the path.
+#[path = "common/make.rs"]
+mod make;
+#[path = "common/play.rs"]
+mod play;
+#[path = "common/shadow.rs"]
+mod shadow;
+use dezorkify::{Story, disassemble, lift};
+use indicatif::{ParallelProgressIterator, ProgressIterator};
+use rayon::prelude::*;
+use shadow::{Facts, Lost, Module, agree_with};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+    time::Instant,
+};
+
+const PROMOTE: &str = "--pass-pipeline=builtin.module(func.func(mem2reg))";
+
+fn mlir_opt() -> Command {
+    let plugin = std::env::var("Z_PLUGIN").expect("Z_PLUGIN is the path of the plugin");
+    let mut command = Command::new("mlir-opt");
+    command.arg(format!("--load-dialect-plugin={plugin}"));
+    command.arg(format!("--load-pass-plugin={plugin}"));
+    command
+}
+
+/// The output of a command that has to succeed.
+fn output(command: &mut Command) -> Vec<u8> {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command.output().expect("mlir-opt is required");
+    // The note after an error repeats the whole module.
+    let error = String::from_utf8_lossy(&stderr);
+    let error: String = error
+        .lines()
+        .take(3)
+        .flat_map(|l| l.chars().take(300))
+        .collect();
+    assert!(status.success(), "{error}");
+    stdout
+}
+
+/// Give the output of `mlir-opt` to `FileCheck` with the comments of the file that have a prefix.
+fn check(file: &str, prefix: &str, options: &[&str]) {
+    let found = output(mlir_opt().arg(file).args(options));
+    let mut check = Command::new("FileCheck")
+        .args([file, "--check-prefix", prefix])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("FileCheck is required");
+    check.stdin.take().unwrap().write_all(&found).unwrap();
+    assert!(check.wait().unwrap().success(), "{file}");
+}
+
+#[test]
+fn dialect_refuses_what_has_no_meaning() {
+    let options = ["--split-input-file", "--verify-diagnostics"];
+    output(mlir_opt().arg("mlir/tests/invalid.mlir").args(options));
+}
+
+#[test]
+fn dialect_has_effects_and_ranges() {
+    check("mlir/tests/effects.mlir", "CHECK", &["--cse"]);
+    let options = ["--int-range-optimizations"];
+    check("mlir/tests/ranges.mlir", "CHECK", &options);
+    check("mlir/tests/folds.mlir", "CHECK", &["--canonicalize"]);
+}
+
+/// Exact facts of small examples, with all assumptions and with only one.
+#[test]
+fn analysis_finds_what_can_be() {
+    for (prefix, options) in [("CHECK", ""), ("PROVEN", "{assume=FOUND}")] {
+        let passes = format!("--pass-pipeline=builtin.module(z-analyze{options})");
+        let options = ["--split-input-file", &passes];
+        check("mlir/tests/analysis.mlir", prefix, &options);
+    }
+}
+
+/// Each operation with the resources that it reads and those that it writes, by their first letters.
+/// An access by an address can be one to globals `G`, attributes `A`, links `L` and properties `P`.
+const EFFECTS: [(&str, &str, &str); 44] = [
+    ("%r = z.div %a, %a", "", ""),
+    ("%r = z.rem %a, %a", "", ""),
+    ("%r = z.lsh %a, %a", "", ""),
+    ("%r = z.ash %a, %a", "", ""),
+    ("%r = z.loadb %a[%a]", "AGLMP", ""),
+    ("%r = z.loadw %a[%a]", "AGLMP", ""),
+    ("z.storeb %a, %a[%a]", "", "AGLMP"),
+    ("z.storew %a, %a[%a]", "", "AGLMP"),
+    ("%r = z.scan %a, %a, %a, %a", "AGLMP", ""),
+    ("z.copy %a, %a, %a", "AGLMP", "AGLMP"),
+    ("%r = z.get 16", "G", ""),
+    ("z.set 16, %a", "", "G"),
+    ("z.push %a", "F", "F"),
+    ("%r = z.pop", "F", "F"),
+    ("%r = z.getvar %a", "FG", ""),
+    ("z.setvar %a, %a", "", "FG"),
+    ("%r = z.attr %a[%a]", "A", ""),
+    ("z.setattr %a[%a], true", "A", "A"),
+    ("%r = z.parent %a", "L", ""),
+    ("%r = z.sibling %a", "L", ""),
+    ("%r = z.child %a", "L", ""),
+    ("z.insert %a, %a", "L", "L"),
+    ("z.remove %a", "L", "L"),
+    ("%r = z.prop %a[%a]", "P", ""),
+    ("%r = z.propaddr %a[%a]", "P", ""),
+    ("%r = z.propnext %a[%a]", "P", ""),
+    ("%r = z.proplen %a", "AGLMP", ""),
+    ("z.setprop %a[%a], %a", "P", "P"),
+    ("%r = z.dispatch %a(%a) []", "AGILMOPR", "AGILMOPR"),
+    ("%r = z.arguments", "F", ""),
+    ("%r = z.catch", "F", ""),
+    ("%r, %l = z.line %a, %a, %a, %s", "AGILMP", "AGILMOP"),
+    ("%r, %l = z.key %a, %s", "I", "IO"),
+    ("%r = z.random %a", "R", "R"),
+    ("z.print char(%a)", "AGLMP", "AGLMOP"),
+    ("z.sys \"erase_window\"(%a)", "O", "O"),
+    ("z.sys \"show_status\"() reads", "AGLMOP", "O"),
+    ("%r = z.sys \"get_cursor\"(%a) writes -> i16", "O", "AGLMOP"),
+    (
+        "%r = z.sys \"save\"() reads writes -> i16",
+        "AGLMOP",
+        "AGLMOP",
+    ),
+    ("z.throw %a, %a", "", ""),
+    ("z.jump 100[%a]", "", ""),
+    ("z.stop quit", "", ""),
+    ("z.stop restart", "", ""),
+    ("z.stop fault", "", ""),
+];
+
+#[test]
+fn operations_have_the_effects_of_their_instructions() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("effects.mlir");
+    let functions = EFFECTS.map(|(text, ..)| {
+        let ends = ["z.throw", "z.jump", "z.stop"].map(|end| text.starts_with(end));
+        let end = if ends.contains(&true) { "" } else { "return" };
+        move |n: usize| format!("func.func @f{n}(%a: i16, %s: i1) {{ {text}\n{end} }}\n")
+    });
+    let functions = functions.iter().zip(0..).map(|(function, n)| function(n));
+    std::fs::write(&path, functions.collect::<String>()).unwrap();
+    let mut command = mlir_opt();
+    command.args(["--test-side-effects", "-o", "/dev/null"]);
+    let found = command.arg(&path).output().unwrap();
+    let remarks = String::from_utf8(found.stderr).unwrap();
+    assert!(found.status.success(), "{remarks}");
+    let mut effects: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
+    for remark in remarks.lines() {
+        let Some((place, what)) = remark.split_once(": remark: found an instance of '") else {
+            continue;
+        };
+        let line = place.rsplit(':').nth(1).unwrap().parse().unwrap();
+        let (kind, resource) = what.split_once("' on resource '").unwrap();
+        effects
+            .entry((line, kind))
+            .or_default()
+            .insert(&resource[..1]);
+    }
+    for (n, (text, reads, writes)) in EFFECTS.iter().enumerate() {
+        let mut of = |kind| effects.remove(&(2 * n + 1, kind)).unwrap_or_default();
+        let found = ["read", "write"].map(|kind| of(kind).into_iter().collect::<String>());
+        assert_eq!(found, [*reads, *writes], "{text}");
+    }
+    assert!(effects.is_empty(), "{effects:?}");
+
+    let table = std::fs::read_to_string("mlir/Z.td").unwrap();
+    let definitions = table.split("\ndef ").skip(1);
+    let definitions = definitions.filter(|d| !d.contains("I32EnumAttr<"));
+    let names = definitions.filter_map(|d| {
+        let (_, class) = d.split_once(':')?;
+        let (class, rest) = class.split_once('<')?;
+        let name = rest.trim_start().strip_prefix('"')?.split('"').next()?;
+        (class.trim() != "Resource").then_some(name)
+    });
+    let names: BTreeSet<&str> = names.collect();
+    let tested = EFFECTS.map(|(text, ..)| {
+        let (_, name) = text.split_once("z.").unwrap();
+        name.split([' ', '(']).next().unwrap()
+    });
+    assert_eq!(names, tested.into(), "an operation has no row");
+}
+
+/// Lift a story, and verify it as it is, as it is printed again, and without slots.
+fn verify(name: &str, story: &Story, sweep: bool) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (lifted, printed) = (path("lifted.mlir"), path("printed.mlir"));
+    let found = disassemble(story, &[], sweep);
+    lift(story, &found, &mut File::create(&lifted).unwrap()).unwrap();
+    let again = |from: &Path| output(mlir_opt().arg(from));
+    let text = again(&lifted);
+    std::fs::write(&printed, &text).unwrap();
+    assert!(
+        again(&printed) == text,
+        "{name} is not read as it is printed"
+    );
+    let promoted = output(mlir_opt().arg(PROMOTE).arg(&lifted));
+    let slots = promoted.windows(7).any(|w| w == b"memref.");
+    assert!(!slots, "{name} still has slots");
+}
+
+#[test]
+fn fixtures_and_random_stories_pass() {
+    for version in 3..=8 {
+        for name in ["all", "play", "text"] {
+            let story = Story::new(play::compile(name, version)).unwrap();
+            verify(&format!("{name} {version}"), &story, true);
+        }
+        for seed in 0..4 {
+            let story = Story::new(make::random_story(version, seed)).unwrap();
+            verify(&format!("{seed} {version}"), &story, true);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs fixturecache fetch tests/stories.toml"]
+fn published_stories_pass() {
+    let manifest = std::fs::read_to_string("tests/stories.toml").unwrap();
+    let ids = manifest.lines();
+    let ids = ids.filter_map(|l| l.strip_prefix("[fixtures.")?.strip_suffix(']'));
+    for id in ids.collect::<Vec<_>>().into_iter().progress() {
+        let bytes = std::fs::read(play::cached(id)).unwrap();
+        verify(id, &Story::new(bytes).unwrap(), true);
+    }
+}
+
+/// A counter goes to a constant that is far away, before many blocks that depend on it.
+#[test]
+fn the_time_does_not_depend_on_how_far_a_story_counts() {
+    let blocks = 1000;
+    let mut text = String::from(
+        "module attributes {z.entry = @f, z.version = 3 : i32,
+        z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+        func.func @f() -> i16 {
+        %one = arith.constant 1 : i16
+        %last = arith.constant 30000 : i16
+        cf.br ^b0
+        ^b0:
+        %a = z.get 20
+        %b = arith.addi %a, %one : i16
+        z.set 20, %b
+        %c = arith.cmpi eq, %b, %last : i16
+        cf.br ^b1
+        ",
+    );
+    for n in 1..=blocks {
+        text += &format!("^b{n}:\n%n{n} = z.get 20\ncf.br ^b{}\n", n + 1);
+    }
+    text += &format!(
+        "^b{}:\ncf.cond_br %c, ^end, ^b0\n^end:\nreturn %b : i16\n}}\n}}\n",
+        blocks + 1
+    );
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("far.mlir");
+    std::fs::write(&path, text).unwrap();
+    let start = Instant::now();
+    let passes = "--pass-pipeline=builtin.module(z-analyze)";
+    output(mlir_opt().arg(passes).arg(&path));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// Analyze p-code with nothing assumed of some instructions.
+fn analyze(text: &str, open: &BTreeSet<u32>) -> Facts {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = dir.path().join("lifted.mlir");
+    std::fs::write(&path, text).unwrap();
+    let open: Vec<String> = open.iter().map(u32::to_string).collect();
+    let open = match open.is_empty() {
+        true => String::new(),
+        false => format!(" open={}", open.join(",")),
+    };
+    let passes = format!("builtin.module(func.func(mem2reg),z-analyze{{globals=true{open}}})");
+    let mut command = mlir_opt();
+    command.arg(format!("--pass-pipeline={passes}"));
+    command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]);
+    Facts::read(&String::from_utf8(output(command.arg(&path))).unwrap())
+}
+
+/// Play a story with its facts. All values that the machine has have to be in them. An instruction
+/// that breaks what is assumed of it is analyzed again without that. Returns how many facts held and
+/// those instructions.
+fn hold(
+    name: &str,
+    story: &Story,
+    sweep: bool,
+    steps: u64,
+    lines: &[&str],
+) -> (u64, BTreeSet<u32>) {
+    let (mut roots, mut open) = (Vec::new(), BTreeSet::new());
+    loop {
+        let mut module = Module::new(story, &roots, sweep);
+        let facts = analyze(&module.text, &open);
+        module.attach(story, facts);
+        match agree_with(&module, story, 1, steps, lines, false) {
+            Ok((_, held)) => return (held, open),
+            Err(Lost::Routine(address)) => roots.push(address),
+            Err(Lost::Broken(pc)) => {
+                assert!(open.insert(pc), "{name}: nothing is assumed of {pc}");
+            }
+            Err(lost) => panic!("{name}: {lost:?}"),
+        }
+    }
+}
+
+const LINES: [&str; 8] = ["ball foo ball", "c", "r", "n", "m", "f", "z", "look"];
+
+#[test]
+fn facts_hold_in_fixtures_and_random_stories() {
+    let fixtures = (3..=8)
+        .map(|v| ("play", v))
+        .chain([5, 6, 8].map(|v| ("keys", v)));
+    let fixtures = fixtures.map(|(name, v)| (format!("{name} {v}"), play::compile(name, v)));
+    let random = (0..90u64).map(|seed| {
+        let version = 3 + (seed % 6) as u8;
+        (
+            format!("{seed} {version}"),
+            make::random_story(version, seed),
+        )
+    });
+    let all: Vec<_> = fixtures.chain(random).collect();
+    let all = all.into_par_iter().progress().map(|(name, bytes)| {
+        let story = Story::new(bytes).unwrap();
+        let (held, open) = hold(&name, &story, true, 100_000, &LINES);
+        println!("{name}: {held} facts held, nothing assumed of {open:?}");
+        held
+    });
+    let held: u64 = all.sum();
+    assert!(held > 5_000_000, "{held}");
+}
+
+/// A store through an address from a table writes to a global of which more is known. So nothing is
+/// assumed of it any more, and all facts hold.
+#[test]
+fn an_assumption_that_is_broken_is_named() {
+    let form = make::forms(5)[0];
+    let (mut bytes, _) = make::single(5, form, 2, make::Way::Locals, 0, true);
+    let [table, global] = [make::TABLES as u16, make::GLOBALS as u16 + 10].map(u16::to_be_bytes);
+    bytes[make::TABLES..make::TABLES + 2].copy_from_slice(&global);
+    // store g05 5; loadw table 0 -> sp; storew sp 0 7; inc g05; rtrue
+    let code = [
+        0x0d, 21, 5, 0xcf, 0x1f, table[0], table[1], 0, 0, 0xe1, 0x97, 0, 0, 7, 0x95, 21, 0xb0,
+    ];
+    let start = make::SINGLE + 1;
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(bytes).unwrap();
+    let (_, open) = hold("a store", &story, true, 100, &LINES);
+    assert_eq!(open, [start as u32 + 9].into());
+}
+
+/// The stories of the manifest, and those whose paths are in `Z_STORIES`.
+#[test]
+#[ignore = "needs fixturecache fetch tests/stories.toml"]
+fn facts_hold_in_published_stories() {
+    let manifest = std::fs::read_to_string("tests/stories.toml").unwrap();
+    let ids = manifest.lines();
+    let ids = ids.filter_map(|l| l.strip_prefix("[fixtures.")?.strip_suffix(']'));
+    let words = [
+        "look",
+        "inventory",
+        "take all",
+        "north",
+        "yes",
+        "wait",
+        "open door",
+        "all",
+        "undo",
+    ];
+    let others = std::env::var("Z_STORIES").unwrap_or_default();
+    let others = others.split(':').filter(|path| !path.is_empty());
+    let all: Vec<_> = ids.map(|id| (id, play::cached(id))).collect();
+    let all = others.map(|path| (path, path.into())).chain(all);
+    let all: Vec<_> = all.collect();
+    all.into_par_iter().progress().for_each(|(id, path)| {
+        let story = Story::new(std::fs::read(path).unwrap()).unwrap();
+        let (held, open) = hold(id, &story, true, 1_500_000, &words);
+        println!("{id}: {held} facts held, nothing assumed of {open:?}");
+        assert!(held > 5_000, "{id}: {held}");
+    });
+}

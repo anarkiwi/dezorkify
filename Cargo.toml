@@ -15,6 +15,14 @@ license.workspace = true
 repository.workspace = true
 description = "Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8"
 
+[features]
+# Tests of p-code with `mlir-opt`.
+mlir = []
+
+[[test]]
+name = "mlir"
+required-features = ["mlir"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cranelift = { version = "0.139.1", default-features = false, features = ["std", "frontend", "jit", "module", "native"] }
@@ -31,6 +39,7 @@ thread_local = "1.1.10"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+indicatif = { version = "0.18", features = ["rayon"] }
 proptest = "1"
 rand = "0.9"
 tempfile = "3"
