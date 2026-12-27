@@ -1,11 +1,11 @@
 //! Names for what the code of a story does, in terms of its source. They interpret: the facts of
 //! the analysis do not rest on them.
 mod exits;
-mod flow;
+pub(crate) mod flow;
 mod grammar;
 mod lines;
 mod typed;
-mod whole;
+pub(crate) mod whole;
 mod words;
 
 pub use exits::{

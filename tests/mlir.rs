@@ -12,6 +12,8 @@ mod make;
 mod play;
 #[path = "common/shadow.rs"]
 mod shadow;
+#[path = "common/zap.rs"]
+mod zap;
 use dezorkify::{Object, Story, disassemble, lift};
 use indicatif::{ParallelProgressIterator, ProgressIterator};
 use rayon::prelude::*;
@@ -957,6 +959,62 @@ fn idioms_hold_in_published_stories() {
         assert_eq!(wants.seen.is_empty(), forms == 0, "{id}");
         assert_eq!(found.grammar.missing.is_empty(), forms > 0, "{id}");
     });
+}
+
+/// Write a game as ZAP with its facts and other code before its first routine, and assemble it.
+/// Returns the story, the assembly, and what ZAPF makes of it.
+fn moved(name: &str, bytes: u32) -> (Vec<u8>, String, zap::Built) {
+    let story = zap::compile(name);
+    let read = Story::new(story.clone()).unwrap();
+    let text = Module::new(&read, &[], true).text;
+    let (_, facts) = run(&text, "globals=true basis=true", false);
+    let fixed = zap::assembly(&story, &[("facts", &facts)], &[]);
+    zap::covers(&story, &fixed, &[]);
+    let option = format!("--move-code={bytes}");
+    let written = zap::assembly(&story, &[("facts", &facts)], &[&option]);
+    let built = zap::build(&story, &written);
+    assert!(zap::compare(&story, &written, &built, &[]) > 0);
+    (story, written, built)
+}
+
+/// The texts that `wait` prints are in a table, and only the facts tell that.
+#[test]
+fn a_game_plays_the_same_after_its_code_moved() {
+    for bytes in [100, 1001] {
+        let (story, written, built) = moved("lamp", bytes);
+        let played = zap::play(&story, zap::LAMP);
+        for text in ["Something drips.", "A mouse squeaks."] {
+            assert!(played.contains(text));
+        }
+        assert_eq!(zap::play(&built.bytes, zap::LAMP), played);
+        assert_eq!(built.places["R5e4"], (0x5e4 + bytes).next_multiple_of(2));
+        assert_eq!(written.matches("\t.WORD S").count(), 3);
+        assert!(!written.contains("packed addresses"));
+    }
+}
+
+/// Texts and routines that go through globals, tables, properties, their defaults and arguments
+/// become labels. The addresses of routines that are only numbers, a text whose bytes are read too,
+/// one that nothing reads, and one that is read by what also reads a number stay and are listed.
+#[test]
+fn only_what_is_used_as_an_address_moves() {
+    let (story, written, built) = moved("moved", 100);
+    assert_eq!(zap::play(&built.bytes, ""), zap::play(&story, ""));
+    let count = |what: &str| written.lines().filter(|line| line.contains(what)).count();
+    // The table of many texts, two notes and that of all others, and three routines.
+    assert_eq!((count(".WORD S"), count(".WORD R")), (18 + 3, 3));
+    assert_eq!(count(".GVAR G3=S"), 1);
+    let listed = written
+        .lines()
+        .skip_while(|line| !line.contains("nothing shows"));
+    let listed: Vec<&str> = listed.take_while(|line| *line != "\t.END").collect();
+    let word = |at: usize| usize::from(story[at]) << 8 | usize::from(story[at + 1]);
+    let globals = word(0x0c);
+    for (global, index) in [(6, 0), (6, 1), (7, 0), (7, 1), (8, 0)] {
+        let at = word(globals + 2 * global) + 2 * index;
+        let line = format!(";   {at:05x} {:05x}", 2 * word(at));
+        assert!(listed.contains(&line.as_str()), "{line} {listed:?}");
+    }
 }
 
 const FOUND: u8 = 1 << 5;

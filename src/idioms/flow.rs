@@ -15,7 +15,7 @@ pub enum Origin {
     /// The result of the instruction at an address.
     Result(u32),
     /// What the word of memory at an address holds, for values that were followed through it.
-    Cell(u16),
+    Cell(u32),
 }
 
 pub type Origins = BTreeSet<Origin>;
@@ -28,9 +28,19 @@ pub struct State {
     stack: Vec<Origins>,
     /// The branches that all runs have taken in the same way, without those that are decided.
     pub taken: BTreeSet<(u32, bool)>,
+    /// Whether a constant of two bytes is the `Origin::Cell` where the code has it.
+    located: bool,
 }
 
 impl State {
+    /// One in which constants of two bytes have an address.
+    pub fn located() -> State {
+        State {
+            located: true,
+            ..State::default()
+        }
+    }
+
     pub fn get(&self, variable: u8) -> Origins {
         let known = self.variables.get(&variable).cloned();
         known.unwrap_or_else(|| Origins::from([Origin::Variable(variable)]))
@@ -49,13 +59,14 @@ impl State {
 
     /// The values of the operands, which it takes from the stack.
     pub fn operands(&mut self, insn: &Insn) -> Vec<Origins> {
-        let value = |operand: &Operand| match *operand {
+        let value = |(at, operand)| match operand {
             Operand::Variable(0) => self.pop(),
             Operand::Variable(n) => self.get(n),
-            Operand::Large(n) => Origins::from([Origin::Constant(n)]),
-            Operand::Small(n) => Origins::from([Origin::Constant(n.into())]),
+            Operand::Large(_) if self.located => Origins::from([Origin::Cell(at)]),
+            Operand::Large(n) => constant(n),
+            Operand::Small(n) => constant(n.into()),
         };
-        insn.operands().iter().map(value).collect()
+        insn.places().map(value).collect()
     }
 
     /// The values of the operands of an instruction, and the state after it.

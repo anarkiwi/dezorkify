@@ -148,25 +148,24 @@ impl Map {
         runs.map(span).collect()
     }
 
-    /// How many words of data before an address have each value. A word can start at any byte, and
-    /// the text of the dictionary, the names and relatives of objects and other tables have none.
+    /// How many words of data before an address have each value.
     pub fn words(&self, memory: Memory, end: u32) -> Vec<u32> {
         let mut counts = vec![0; 1 << 16];
-        let mut count = |from: u32, to: u32| {
-            for at in from..to.saturating_sub(1) {
-                if let Ok(word) = memory.word(at) {
-                    counts[usize::from(word)] += 1;
-                }
-            }
-        };
-        for &(from, to) in &self.values {
-            count(from, to.min(end));
-        }
-        for run in self.spans() {
-            if run.kind == Kind::Data {
-                count(run.address, end.min(run.address + run.length));
+        for at in self.places(end) {
+            if let Ok(word) = memory.word(at) {
+                counts[usize::from(word)] += 1;
             }
         }
         counts
+    }
+
+    /// The addresses of the words of data before an address. A word can start at any byte, and the
+    /// text of the dictionary, the names and relatives of objects and other tables have none.
+    pub fn places(&self, end: u32) -> impl Iterator<Item = u32> {
+        let runs = self.spans().into_iter();
+        let data = runs.filter(|run| run.kind == Kind::Data);
+        let data = data.map(|run| (run.address, run.address + run.length));
+        let all = self.values.iter().copied().chain(data);
+        all.flat_map(move |(from, to)| from..to.min(end).saturating_sub(1))
     }
 }

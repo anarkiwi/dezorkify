@@ -6,11 +6,21 @@ RUN curl -fsSL --retry 3 -o ztools.tar.gz https://ifarchive.org/if-archive/infoc
     && echo "be5417d3f7c202bf3c289c0c9d851244e14e83db5f54ae47cf9f00503ba13578  ztools.tar.gz" | sha256sum -c \
     && tar xzf ztools.tar.gz && make CC="gcc -std=gnu89 -w" txd
 
+FROM debian:trixie-slim AS zilf
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+WORKDIR /zilf
+RUN curl -fsSL --retry 3 -o zilf.tar.gz \
+        https://github.com/taradinoc/zilf/releases/download/1.10/zilf-1.10.0-linux-x64.tar.gz \
+    && echo "7a758d76c164209e7e58101f4fb358a789b78b38f08a9be41db58f8fa8561d79  zilf.tar.gz" | sha256sum -c \
+    && tar xzf zilf.tar.gz --strip-components=1 zilf-1.10.0-linux-x64/bin
+
 FROM rust:slim-trixie AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends frotz inform6-compiler python3-venv && rm -rf /var/lib/apt/lists/*
 RUN rustup component add clippy llvm-tools-preview rustfmt && cargo install --locked cargo-llvm-cov
 COPY --from=txd /ztools/txd /usr/local/bin/
-ENV PATH=/venv/bin:$PATH
+COPY --from=zilf /zilf/bin /opt/zilf/bin
+ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+ENV PATH=/venv/bin:/opt/zilf/bin:$PATH
 WORKDIR /src
 COPY pyproject.toml ./
 COPY tests/stories.toml tests/

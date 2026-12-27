@@ -556,7 +556,7 @@ fn places_of(results: &BTreeSet<Place>) -> BTreeSet<u32> {
 fn words_of(whole: &Whole, kept: &BTreeSet<Origin>) -> Vec<u32> {
     let globals = whole.story.layout().globals;
     let address = |origin: &Origin| match *origin {
-        Origin::Cell(at) => Some(at.into()),
+        Origin::Cell(at) => Some(at),
         Origin::Variable(n @ GLOBAL..) => Some(globals + 2 * u32::from(n - GLOBAL)),
         _ => None,
     };
