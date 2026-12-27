@@ -1,4 +1,4 @@
-"""Break the lift to p-code, its analysis, the facts or the idioms in one place at a time.
+"""Break the lift to p-code, its analysis, the facts, the idioms or ZAP in one place at a time.
 
 It lists the tests that notice.
 
@@ -39,12 +39,15 @@ EXITS = Path("src/idioms/exits.rs")
 LINES = Path("src/idioms/lines.rs")
 GRAMMAR = Path("src/idioms/grammar.rs")
 TYPED = Path("src/idioms/typed.rs")
+ZAP = Path("src/zap.rs")
+SHOWN = Path("src/zap/shown.rs")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
 LISTING_TESTS = "cargo test --release --locked --test audit --test decode".split()
 READER_TESTS = "cargo test --release --locked --test facts".split()
 IDIOM_TESTS = (
     "cargo test --release --locked --test idioms --test grammar --test parser --no-fail-fast"
 ).split()
+ZAP_TESTS = "cargo test --release --locked --test zap -- --include-ignored".split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -1003,6 +1006,25 @@ CHANGES = [
     ),
     ("one key is enough", TYPED, "chain(b'a'..=b'z')", "chain(b'a'..=b'a')"),
     ("a word stands for itself only", TYPED, "self.stands.insert(value.into());", ""),
+    ("bytes between instructions are dropped", ZAP, "w[0].insn.next == w[1].insn.pc", "true"),
+    ("any encoding is the same", ZAP, "is_same &= new.next - at == size &&", "is_same |="),
+    ("a branch goes the other way", ZAP, "if branch.when { '/' }", "if !branch.when { '/' }"),
+    ("a print has no label", ZAP, "routines.contains(&to) || is_text", "routines.contains(&to)"),
+    (
+        "any number is an address",
+        SHOWN,
+        "found.push((at, aim(kind, word)?));",
+        "found.extend(aim(kind, word).map(|to| (at, to)));",
+    ),
+    ("bytes are not read by themselves", SHOWN, "if shared ||", "if"),
+    (
+        "defaults of properties are the next ones",
+        SHOWN,
+        "u32::from(number).checked_sub(1)?",
+        "u32::from(number)",
+    ),
+    ("nothing is stored", SHOWN, "work.extend(stores.flatten().cloned());", ""),
+    ("nothing is put in properties", SHOWN, "work.extend(puts);", "drop(puts);"),
 ]
 
 
@@ -1015,6 +1037,7 @@ def noticed(path: Path) -> str:
             return "the compiler"
     others = {DESCENT: LISTING_TESTS, AUDIT: LISTING_TESTS, READER: READER_TESTS}
     others |= dict.fromkeys([FLOW, WHOLE, WORDS, EXITS, LINES, GRAMMAR, TYPED], IDIOM_TESTS)
+    others |= {ZAP: ZAP_TESTS, SHOWN: PLUGIN_TESTS}
     tests = PLUGIN_TESTS if plugin else others.get(path, TESTS)
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
