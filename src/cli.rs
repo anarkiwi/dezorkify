@@ -1,5 +1,6 @@
 //! The command line.
 mod facts;
+mod idioms;
 mod play;
 
 use crate::{Conflict, Disassembly, Info, Story, audit_with, disassemble_with, lift};
@@ -35,6 +36,8 @@ enum Command {
     Pcode(Code),
     /// Print what the analysis of p-code found at some instructions.
     Facts(facts::Show),
+    /// Interpret the code: print the exits that it has in terms of its source.
+    Idioms(idioms::Name),
     /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
     /// code that is reached from the start.
     Audit {
@@ -133,6 +136,7 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
             lift(&story, &found, &mut out)?;
         }
         Command::Facts(options) => facts::show(options, &open(&options.story)?, &mut out)?,
+        Command::Idioms(options) => idioms::name(options, &open(&options.story)?, &mut out)?,
         Command::Audit { story, json } => {
             let story = open(story)?;
             let found = show_progress(|step| audit_with(&story, step))?;

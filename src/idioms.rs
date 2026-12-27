@@ -1,0 +1,42 @@
+//! Names for what the code of a story does, in terms of its source. They interpret: the facts of
+//! the analysis do not rest on them.
+mod exits;
+mod flow;
+mod whole;
+mod words;
+
+pub use exits::{
+    Act, Attribute, Datum, Deed, Direction, Exit, Exits, Extent, Kind, Reader, Rule, Test,
+};
+
+use crate::{Error, Facts, Story, disassemble};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+/// What a story means by an interpretation of its code.
+#[derive(Clone, Debug, Serialize)]
+pub struct Idioms {
+    /// Always true: nothing here is a proven fact.
+    pub interpretation: bool,
+    pub story: String,
+    /// What the interpretation assumes beside what each item names, by name.
+    pub assumes: Vec<&'static str>,
+    pub exits: Exits,
+}
+
+/// Assumptions (docs/idioms.md).
+const ASSUMES: [&str; 3] = ["DATA", "PLACES", "WORDS"];
+
+/// Name the idioms of a story from its code and the facts about it.
+pub fn interpret(story: &Story, facts: &Facts) -> Result<Idioms, Error> {
+    let roots: BTreeSet<u32> = facts.operations().filter_map(|o| o.routine).collect();
+    let found = disassemble(story, &Vec::from_iter(roots), true);
+    let whole = whole::Whole::new(story, &found, facts);
+    let words = words::Words::new(&whole)?;
+    Ok(Idioms {
+        interpretation: true,
+        story: story.sha256(),
+        assumes: ASSUMES.to_vec(),
+        exits: exits::find(&whole, &words)?,
+    })
+}

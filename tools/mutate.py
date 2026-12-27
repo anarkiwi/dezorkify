@@ -1,4 +1,4 @@
-"""Break the lift to p-code, its analysis or the file of facts in one place at a time.
+"""Break the lift to p-code, its analysis, the facts or the idioms in one place at a time.
 
 It lists the tests that notice.
 
@@ -28,9 +28,14 @@ DESCENT = Path("src/descend.rs")
 AUDIT = Path("src/audit.rs")
 READER = Path("src/facts.rs")
 WRITER = Path("mlir/facts.cpp")
+FLOW = Path("src/idioms/flow.rs")
+WHOLE = Path("src/idioms/whole.rs")
+WORDS = Path("src/idioms/words.rs")
+EXITS = Path("src/idioms/exits.rs")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
 LISTING_TESTS = "cargo test --release --locked --test audit --test decode".split()
 READER_TESTS = "cargo test --release --locked --test facts".split()
+IDIOM_TESTS = "cargo test --release --locked --test idioms".split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -732,6 +737,24 @@ CHANGES = [
         "isNegative() ? in[1].smin()",
         "isNegative() ? in[1].smax()",
     ),
+    ("any size runs all code", FLOW, "side != decided", "false"),
+    ("a join keeps one origin", FLOW, "both.extend(other.get(name));", ""),
+    ("a join keeps all branches", FLOW, "other.taken.contains(branch)", "true"),
+    ("a branch has its other side", FLOW, "Some(when)), (Target", "Some(!when)), (Target"),
+    ("what never runs is code", WHOLE, "|| !never.contains(pc)", "|| true"),
+    ("an argument is the one before", WHOLE, "of(edge, local.into())", "of(edge, 0)"),
+    ("locals have no defaults", WHOLE, "Origin::Constant(*default)", "Origin::Constant(0)"),
+    ("a global has only its first value", WHOLE, "all.push(Edge { routine, values });", ""),
+    ("any table holds words", WORDS, "!from.is_disjoint(&self.tables)", "true"),
+    ("the word is the last argument", WORDS, "a.unwrap_or(word.address as u16)", "a.unwrap_or(0)"),
+    ("any number is a direction", EXITS, "n <= most", "true"),
+    ("words are bytes from the index", EXITS, "checked_mul(2)", "checked_mul(1)"),
+    ("tests hold the other way", EXITS, "insert((test, side))", "insert((test, !side))"),
+    ("nothing is unclear", EXITS, "=> unclear.push(pc)", "=> {}"),
+    ("one of two ways is taken", EXITS, "other.datum != deed.datum", "false"),
+    ("any number is an object", EXITS, "(1..=objects).contains(&usize::from(*n))", "*n < 999"),
+    ("a routine leads to an object", EXITS, "|_| Kind::Routine", "|_| Kind::To"),
+    ("a condition is that of any way", EXITS, ".filter(common)", ""),
 ]
 
 
@@ -743,6 +766,7 @@ def noticed(path: Path) -> str:
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
     others = {DESCENT: LISTING_TESTS, AUDIT: LISTING_TESTS, READER: READER_TESTS}
+    others |= dict.fromkeys([FLOW, WHOLE, WORDS, EXITS], IDIOM_TESTS)
     tests = PLUGIN_TESTS if plugin else others.get(path, TESTS)
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:

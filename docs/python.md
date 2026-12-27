@@ -18,7 +18,7 @@ print(turns.text(0))
 
 ## Facts
 
-`program.facts(path)` reads a [file of facts](facts.md) of the story, and raises `ValueError` if it is of another one, damaged, or of a version that is not read. `about` has what all facts rest on, `pcs()` the addresses of all instructions as `uint32[n]`, and `at(pc)` a list with a `dict` for each operation of an instruction: what `dezorkify facts --json` prints.
+`program.facts(path)` reads a [file of facts](facts.md) of the story, and raises `ValueError` if it is of another one, damaged, or of a version that is not read. `about` has what all facts rest on, `pcs()` the addresses of all instructions as `uint32[n]`, and `at(pc)` a list with a `dict` for each operation of an instruction: what `dezorkify facts --json` prints. `program.idioms(facts)` returns what `dezorkify idioms --json` prints: an [interpretation](idioms.md) of the code.
 
 ## States
 

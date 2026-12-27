@@ -80,6 +80,12 @@ impl Program {
             .map_err(|e| wrong(&path.display().to_string(), e))
     }
 
+    /// An interpretation of the code by its facts.
+    fn idioms<'py>(&self, py: Python<'py>, facts: &Facts) -> PyResult<Bound<'py, PyAny>> {
+        let found = py.detach(|| dezorkify::interpret(self.0.story(), &facts.0));
+        objects(py, &found.map_err(invalid)?)
+    }
+
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         objects(py, &Info::new(self.0.story()).map_err(invalid)?)
     }
