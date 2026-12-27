@@ -39,6 +39,9 @@ class Program:
     def sha256(self) -> str: ...
     @property
     def dictionary(self) -> list[str]: ...
+    def text(self, address: int) -> tuple[str, int]:
+        """The string at an address of the file, and the address after it."""
+
     def info(self) -> dict[str, Any]: ...
     def disasm(self, routines: ArrayLike | None = None, sweep: bool = True) -> dict[str, Any]: ...
     def audit(self) -> dict[str, Any]: ...
@@ -49,6 +52,8 @@ class Program:
         rows: int = 24,
         interpreter: int = 6,
         budget: int = 10_000_000,
+        *,
+        coverage: Coverage | None = None,
     ) -> Turns:
         """The opening of the story up to the first prompt, for each seed."""
 

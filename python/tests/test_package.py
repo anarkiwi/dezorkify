@@ -41,6 +41,19 @@ def test_program_agrees_with_the_command(story):
     assert dz.Program(path.read_bytes()).sha256 == program.sha256
 
 
+@pytest.mark.parametrize("number", range(3, 9))
+def test_text_agrees_with_the_code_that_has_it(story, number):
+    path = story("play", number)
+    program = dz.Program.open(path)
+    code = [i for r in program.disasm()["routines"] for i in r["code"]]
+    # The string of `print` follows its one byte.
+    texts = {i["pc"] + 1: (i["text"], i["next"]) for i in code if i["op"] == "print"}
+    assert texts and {at: program.text(at) for at in texts} == texts
+    end = path.stat().st_size
+    with pytest.raises(ValueError, match="address"):
+        program.text(end)
+
+
 def test_what_is_no_story(tmp_path):
     with pytest.raises(ValueError, match="address"):
         dz.Program(b"no story")

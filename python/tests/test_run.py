@@ -213,6 +213,12 @@ def test_coverage_counts_what_is_new(play):
     assert start.run(LINES).fresh is None
     code = {i["pc"] for r in program.disasm()["routines"] for i in r["code"]}
     assert set(coverage.pcs().tolist()) <= code
+    opening, first = dz.Coverage(), dz.Coverage()
+    turns = program.start(seeds=[1, 2], coverage=opening)
+    program.start(budget=0).states.run(coverage=first)
+    assert opening.pcs().tolist() == first.pcs().tolist() and len(opening) > 0
+    assert turns.fresh.tolist() == [len(opening)] * 2
+    assert program.start(coverage=opening).fresh.tolist() == [0]
     other = dz.Coverage()
     assert len(other) == 0 and len(other | coverage) == len(coverage)
     assert int(coverage.pcs()[0]) in coverage and 0 not in coverage

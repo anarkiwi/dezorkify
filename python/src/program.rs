@@ -65,6 +65,11 @@ impl Program {
         Ok(words.into_iter().map(|word| word.text).collect())
     }
 
+    /// The text at an address of the file, and the address after it.
+    fn text(&self, address: u32) -> PyResult<(String, u32)> {
+        self.0.story().text(address).map_err(invalid)
+    }
+
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         objects(py, &Info::new(self.0.story()).map_err(invalid)?)
     }
@@ -87,7 +92,8 @@ impl Program {
         objects(py, &found)
     }
 
-    #[pyo3(signature = (seeds = None, columns = 80, rows = 24, interpreter = 6, budget = 10_000_000))]
+    #[pyo3(signature = (seeds = None, columns = 80, rows = 24, interpreter = 6, budget = 10_000_000, *, coverage = None))]
+    #[expect(clippy::too_many_arguments, reason = "each has a name")]
     fn start(
         &self,
         py: Python<'_>,
@@ -96,6 +102,7 @@ impl Program {
         rows: u8,
         interpreter: u8,
         budget: u64,
+        coverage: Option<&Coverage>,
     ) -> PyResult<Turns> {
         let seeds: Vec<u32> = seeds.map_or(Ok(vec![1]), |s| row(s, "seeds"))?;
         let config = Config {
@@ -106,12 +113,13 @@ impl Program {
         };
         let first = Machine::new(self.0.clone(), config.clone()).snapshot();
         let count = seeds.len();
+        let known = coverage.map(|c| c.pcs().clone());
         let turns = cancellable(py, 0, |cancel| {
             let plan = Plan {
                 config: &config,
                 budget,
                 goal: None,
-                known: None,
+                known: known.as_ref(),
                 cancel,
             };
             run_turns(&self.0, &plan, count, |n| Job {
@@ -120,13 +128,16 @@ impl Program {
             })
         })?;
         let turns = turns.ok_or_else(|| PyValueError::new_err("the batch was cancelled"))?;
+        if let Some(coverage) = coverage {
+            coverage.pcs().merge(&turns.fresh);
+        }
         let states = States {
             program: self.0.clone(),
             config,
             all: Arc::new(vec![first].into()),
         };
-        let none = vec![-1; count];
-        Turns::new(py, &states, turns.rows, none.clone(), none, true, false)
+        let (none, fresh) = (vec![-1; count], coverage.is_some());
+        Turns::new(py, &states, turns.rows, none.clone(), none, true, fresh)
     }
 
     #[pyo3(signature = (inputs = None, *, seed = 1, players = 100, turns = 60, rounds = 4, budget = 1_000_000, threads = 0))]
