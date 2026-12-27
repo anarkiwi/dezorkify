@@ -2883,3 +2883,48 @@ func.func @referred(%x: i16) -> i16 attributes {z.address = 1024 : i32} {
   return %a : i16
 }
 }
+
+// -----
+
+// The address of a property with a number that is too high is 0, and comes from
+// no data.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES", "BOUNDS", "NAMED"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %past = arith.constant 32 : i16
+  %far = arith.constant 32767 : i16
+  %any = z.random %two
+  %is = arith.cmpi eq, %any, %one : i16
+  cf.cond_br %is, ^get(%five : i16), ^other
+^other:
+  cf.cond_br %is, ^get(%past : i16), ^get(%far : i16)
+^get(%number: i16):
+  // CHECK: z.propaddr{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<1>, #z.numbers<5, 32, 32767>], z.out = [#z.numbers<0, 148>]}
+  // PROVEN: z.propaddr{{.*}}{z.in = [#z.numbers<1>, #z.numbers<5, 32, 32767>]}
+  %at = z.propaddr %one[%number]
+  %byte = z.loadb %at[%any]
+  // CHECK: z.storeb{{.*}}{z.apart = [unit, #z.numbers<65541>, unit]
+  z.storeb %any, %at[%byte]
+  // CHECK: z.propaddr{{.*}}z.out = [#z.numbers<0>]}
+  %none = z.propaddr %one[%past]
+  %word = z.loadw %none[%any]
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.range<-32768 to 32767 by 1>, unit], z.assumes = ["BOUNDS", "NAMED"]
+  z.storew %any, %none[%word]
+  return %zero : i16
+}
+}

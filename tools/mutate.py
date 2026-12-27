@@ -322,6 +322,12 @@ CHANGES = [
         "      (void)all;",
     ),
     (
+        "each number is that of a property with data",
+        OBJECTS,
+        "number > 0 && number <= defaults;",
+        "true;",
+    ),
+    (
         "attributes need no objects",
         ANALYSIS,
         "if (!*objects ||\n            (isa",
