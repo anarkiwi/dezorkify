@@ -109,6 +109,9 @@ impl Function {
 /// if they are not known.
 type Origin = Option<Vec<u32>>;
 
+/// Where parts of memory start, and their sizes.
+type Areas = Vec<(u32, u32)>;
+
 fn origins(from: &Known) -> Origin {
     let Known::Numbers(all) = from else {
         return None;
@@ -353,10 +356,9 @@ impl Module {
                 }
                 _ => (vec![0], 1),
             };
-            let bounds = fact.assumes.iter().any(|a| a == "BOUNDS");
-            let of_data = bounds && self.within(base, 0, from).is_some();
+            let of_data = self.within(fact, place, 0, &fact.from).is_some();
             if of_data && !matches!(base, Known::Numbers(_)) {
-                let areas = self.within(base, 0, from).unwrap();
+                let areas = self.all_within(fact, from);
                 let bytes = areas.into_iter().flat_map(|(at, size)| at..at + size);
                 all.extend(bytes.map(|at| (at, origins(from))));
                 continue;
@@ -364,7 +366,7 @@ impl Module {
             for value in base.values() {
                 let origin = self.origin(base, value, from);
                 if of_data {
-                    let areas = self.within(base, value, from).unwrap();
+                    let areas = self.within(fact, place, value, &fact.from).unwrap();
                     let bytes = areas.into_iter().flat_map(|(at, size)| at..at + size);
                     let whole = indices.len() == 1 << 16;
                     let read = |at: &u32| {
@@ -408,15 +410,37 @@ impl Module {
         all.flatten().copied().find(|data| data.0 == at)
     }
 
-    /// The data that an access stays in, if the base comes from that of properties alone: all of these,
-    /// or that which starts at the base.
-    fn within(&self, base: &Known, value: u16, from: &Known) -> Option<Vec<(u32, u32)>> {
-        let from = origins(from).filter(|all| all.iter().all(|&n| n >= DATA))?;
-        if let (Known::Numbers(_), Some(own)) = (base, self.starting(value.into(), &from)) {
-            return Some(vec![own]);
+    /// The table that an access through a base stays in: the one that the base is in, or else all that
+    /// the base comes from. None if nothing is assumed of that. `all` has where the operands come from.
+    fn within(&self, fact: &Fact, place: usize, value: u16, all: &[Known]) -> Option<Areas> {
+        let value = u32::from(value);
+        if let Some(table) = fact.ends.iter().find(|t| (t.start..t.end).contains(&value)) {
+            return Some(vec![(table.start, table.end - table.start)]);
         }
+        let from = all.get(place).unwrap_or(&Known::Any);
+        let data = origins(from).filter(|all| all.iter().all(|&n| n >= DATA));
+        if fact.ends.is_empty() && (data.is_none() || !fact.assumes.iter().any(|a| a == "BOUNDS")) {
+            return None;
+        }
+        let known = matches!(fact.operands.get(place), Some(Known::Numbers(_)));
+        match self.starting(value, &data.unwrap_or_default()) {
+            Some(own) if known && fact.ends.is_empty() => Some(vec![own]),
+            _ => Some(self.all_within(fact, from)),
+        }
+    }
+
+    /// All tables that an access can stay in: those with an end, or the data of properties.
+    fn all_within(&self, fact: &Fact, from: &Known) -> Areas {
+        if !fact.ends.is_empty() {
+            return fact
+                .ends
+                .iter()
+                .map(|t| (t.start, t.end - t.start))
+                .collect();
+        }
+        let from = origins(from).unwrap_or_default();
         let all = from.iter().filter_map(|n| self.data.get(&(n - DATA)));
-        Some(all.flatten().copied().collect())
+        all.flatten().copied().collect()
     }
 
     /// Whether two addresses that bases come from are of one table.
@@ -1139,37 +1163,60 @@ impl<'a> Shadow<'a> {
         };
         let rooms = [room(0, 1), room(1, 4)];
         // Which data an access through an operand is assumed to stay in.
-        let bounds = op.fact.assumes.iter().any(|a| a == "BOUNDS");
         let within = |place: usize, all: &[Known]| {
-            if !bounds {
-                return None;
-            }
-            let base = op.fact.operands.get(place).unwrap_or(&Known::Any);
-            self.module
-                .within(base, *values.get(place)?, all.get(place)?)
+            let value = *values.get(place)?;
+            self.module.within(&op.fact, place, value, all)
         };
         let is_in = |areas: &[(u32, u32)], at: u32, size: u32| {
             let holds = |&(start, length): &(u32, u32)| start <= at && at + size <= start + length;
             areas.iter().any(holds)
         };
+        let is_store = op.name.starts_with("z.store");
+        let (table, index) = (
+            usize::from(is_store || op.name == "z.scan"),
+            1 + usize::from(is_store),
+        );
+        // What an operation reads or writes from a base on: how far apart, how much, and how often.
+        let (step, width, count) = match op.name.as_str() {
+            "z.loadw" | "z.storew" => (2, 2, None),
+            "z.loadb" | "z.storeb" => (1, 1, None),
+            "z.scan" => (values[3] & 127, 1 + (values[3] >> 7 & 1), Some(values[2])),
+            "z.copy" if values[1] == 0 => (0, 0, None),
+            "z.copy" => (0, (values[2] as i16).unsigned_abs(), None),
+            _ => (0, 1, None),
+        };
         for (place, value) in values.iter().enumerate() {
-            // How far its first cell is, and how many bytes it reads.
-            let (far, size) = match op.name.as_str() {
-                "z.loadw" => (values[1].wrapping_mul(2), 2),
-                "z.loadb" => (values[1], 1),
-                "z.copy" if values[1] == 0 => (0, 0),
-                "z.copy" => (0, (values[2] as i16).unsigned_abs()),
-                _ => (0, 1),
+            if width == 0 || !op.fact.ends.is_empty() && place != table {
+                continue;
+            }
+            let Some(areas) = within(place, &op.fact.from) else {
+                continue;
             };
-            let at = value.wrapping_add(far);
-            let left = within(place, &op.fact.from).filter(|_| size > 0);
-            if left.is_some_and(|areas| !is_in(&areas, at.into(), size.into())) {
+            let far = |n: u16| value.wrapping_add(n.wrapping_mul(step));
+            let stays = match count {
+                None if step == 0 => is_in(&areas, u32::from(*value), width.into()),
+                None => is_in(&areas, far(values[index]).into(), width.into()),
+                Some(count) => {
+                    let memory = &self.state.memory;
+                    let is_field = |at: u16| match width {
+                        2 => word(memory, at.into()) == values[0],
+                        _ => u16::from(memory[usize::from(at)]) == values[0],
+                    };
+                    let last = (0..count).find(|&n| is_field(far(n)));
+                    let mut read = (0..count).take_while(|&n| last.is_none_or(|last| n <= last));
+                    read.all(|n| is_in(&areas, far(n).into(), width.into()))
+                }
+            };
+            if !stays {
                 self.lost = Some(Lost::Broken(op.pc));
                 return;
             }
         }
+        // Where a write is in some data, the facts have it exactly.
+        let of_data =
+            |from: &Known| origins(from).is_some_and(|all| all.iter().all(|&n| n >= DATA));
         let confined: Vec<_> = (0..op.fact.apart.len())
-            .map(|place| within(place, &op.fact.apart))
+            .map(|place| within(place, &op.fact.apart).filter(|_| of_data(&op.fact.apart[place])))
             .collect();
         self.perform(machine, op);
 
@@ -1217,6 +1264,10 @@ impl<'a> Shadow<'a> {
             |at: u32| -> Vec<Origin> { places(at).into_iter().filter_map(&apart).collect() };
         // Whether a write is one that is assumed to stay in some data, and whether it does.
         let stays = |at: u32, size: u32| {
+            // One that is in its tables is in the facts, unless its address has no range.
+            if is_store && !op.fact.ends.is_empty() && apart(table).is_none() {
+                return Some(true);
+            }
             let mut all = places(at).into_iter().filter_map(|n| confined[n].as_ref());
             let areas = all.next().filter(|_| !sys("output_stream"))?;
             Some(is_in(areas, at, size))

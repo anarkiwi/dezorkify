@@ -82,17 +82,21 @@ fn dialect_has_effects_and_ranges() {
     check("mlir/tests/folds.mlir", "CHECK", &["--canonicalize"]);
 }
 
-/// Exact facts of small examples, with all assumptions and with only one.
+/// Exact facts of small examples, with different assumptions.
 #[test]
 fn analysis_finds_what_can_be() {
-    for (prefix, options) in [("CHECK", ""), ("PROVEN", "{assume=FOUND}")] {
-        let passes = format!("--pass-pipeline=builtin.module(z-analyze{options})");
+    let others = "assume=TABLES,BOUNDS,NAMED,INTERRUPT,REFERRED,FOUND";
+    for (file, prefix, options) in [
+        ("analysis", "CHECK", others),
+        ("analysis", "PROVEN", "assume=FOUND"),
+        ("ends", "CHECK", ""),
+        ("ends", "WITHOUT", others),
+        ("basis", "CHECK", "basis=true"),
+    ] {
+        let passes = format!("--pass-pipeline=builtin.module(z-analyze{{{options}}})");
         let options = ["--split-input-file", &passes];
-        check("mlir/tests/analysis.mlir", prefix, &options);
+        check(&format!("mlir/tests/{file}.mlir"), prefix, &options);
     }
-    let passes = "--pass-pipeline=builtin.module(z-analyze{basis=true})";
-    let options = ["--split-input-file", passes];
-    check("mlir/tests/basis.mlir", "CHECK", &options);
 }
 
 /// Each operation with the resources that it reads and those that it writes, by their first letters.
@@ -656,6 +660,58 @@ fn an_access_that_leaves_the_data_of_a_property_is_named() {
         let write = [&at[..], &[0xe1, 0x97, 0, index, 7, 0xb0]];
         assert_eq!(opened("a store", &story, &write), open);
     }
+}
+
+/// An access is assumed to stay in the table that its base is in. If it leaves that, nothing is assumed
+/// of the end any more, also for other accesses to the table.
+#[test]
+fn an_access_that_leaves_its_table_is_named() {
+    let mut story = room_for_code();
+    let (table, next) = (make::TABLES as u16, make::TABLES as u16 + 4);
+    story[table.into()..][..6].copy_from_slice(&[40, 1, 41, 2, 42, 3]);
+    let ([h, l], [nh, nl]) = (table.to_be_bytes(), next.to_be_bytes());
+    // What is left of the address is an index that the analysis does not know.
+    let index = |n: u16| {
+        let [h, l] = (table - n).to_be_bytes();
+        [&find(&story, table)[..], &[0xd5, 0x8f, 0, h, l, 0]].concat()
+    };
+    // loadw next 0 -> g06; rtrue
+    let rest = [0xcf, 0x1f, nh, nl, 0, 22, 0xb0];
+    // loadw table sp -> g05
+    let load = [0xcf, 0x2f, h, l, 0, 21];
+    // storew table sp 7
+    let store = [0xe1, 0x27, h, l, 0, 7];
+    // scan_table 9 table sp -> sp, which goes on over the branch
+    let scan = [0xf7, 0x4b, 9, h, l, 0, 0, 0xc2];
+    for (name, access) in [
+        ("a load", &load[..]),
+        ("a store", &store),
+        ("a search", &scan),
+    ] {
+        for (n, count, open) in [(1, 2, vec![]), (2, 3, vec![15])] {
+            let n = if name == "a search" { count } else { n };
+            let code = [&index(n), access, &rest];
+            assert_eq!(opened(name, &story, &code), open, "{name}");
+        }
+    }
+
+    let start = make::SINGLE + 1;
+    let code = [&index(0), &load[..], &index(0), &store, &rest].concat();
+    story[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(story).unwrap();
+    let text = Module::new(&story, &[], true).text;
+    let ends = |open: &[u32]| {
+        let facts = analyze(&story, &text, &without(&open.iter().copied().collect()));
+        let all = facts.all.into_values();
+        let all = all.filter(|fact| fact.operands.contains(&Known::Numbers(vec![table.into()])));
+        all.flat_map(|fact| fact.ends)
+            .map(|end| (end.why, end.end))
+            .collect::<Vec<_>>()
+    };
+    let end = ("next".to_owned(), u32::from(next));
+    assert_eq!(ends(&[]), [end.clone(), end]);
+    let all = ("format".to_owned(), make::STATIC as u32);
+    assert_eq!(ends(&[start as u32 + 15]), [all]);
 }
 
 /// What is read from a table is written through something that is assumed to be apart from it: an

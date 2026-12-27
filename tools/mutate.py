@@ -8,6 +8,9 @@ is as before when it ends. A change that no test notices, or that no longer fits
 exit status 1.
 """
 
+# Most of it is the list of changes.
+# pylint: disable=too-many-lines
+
 import os
 import re
 import signal
@@ -20,6 +23,7 @@ SHOW = Path("src/pcode/show.rs")
 ANALYSIS = Path("mlir/analyze.cpp")
 SETS = Path("mlir/any.cpp")
 OBJECTS = Path("mlir/objects.cpp")
+ENDS = Path("mlir/ends.cpp")
 BASIS = Path("mlir/basis.cpp")
 LOOPS = Path("mlir/loops.cpp")
 EQUAL = Path("mlir/equal.cpp")
@@ -179,7 +183,7 @@ CHANGES = [
         "true);",
     ),
     ("what a write can leave is lost", ANALYSIS, "isFirst(op, replaced))", "false)"),
-    ("writes that are found get no place", ANALYSIS, "{false, true}", "{true}"),
+    ("writes that are found get no place", ANALYSIS, "strays != before &&", "false &&"),
     (
         "a dispatch writes nothing that the text says",
         ANALYSIS,
@@ -467,7 +471,7 @@ CHANGES = [
         ";",
     ),
     ("an operand has no bounds", ANALYSIS, "            bound(by);\n", "            (void)by;\n"),
-    ("some data has no end", ANALYSIS, "data.address + data.size - width;", "UINT16_MAX;"),
+    ("some data has no end", ANALYSIS, "high = end - width;", "high = UINT16_MAX;"),
     (
         "an index has no stride",
         ANALYSIS,
@@ -477,8 +481,8 @@ CHANGES = [
     (
         "an access is from the start of any data",
         ANALYSIS,
-        "each(sets.of(number), at, step, data);",
-        "each(sets.of(number), at, step, nullptr);",
+        "data = objects->startingAt(address - z::DataOf, at);",
+        "(void)at;",
     ),
     (
         "an address in some data is of another table",
@@ -495,8 +499,123 @@ CHANGES = [
     (
         "nothing is assumed of an access to some data",
         ANALYSIS,
-        "if (!inside && !assume(op, Bounds))",
-        "if (false)",
+        "assume(op, from->low >= z::DataOf ? Bounds : Next);",
+        "(from->low >= z::DataOf || assume(op, Next));",
+    ),
+    ("the ends of tables are not used", ANALYSIS, "ends ? &*ends : nullptr", "nullptr"),
+    ("a load of a range does not wait", ANALYSIS, "span.step && hasCells(span)", "false"),
+    ("an edge can still come to be live", ANALYSIS, "turns <= 2", "turns <= 0"),
+    ("an end holds for the header", ANALYSIS, " || z::canBeHeader(base)", ""),
+    ("a scan has no size", ENDS, "m_Constant()) &&", "m_Constant()) && false &&"),
+    ("null leaves its table", ENDS, "if (number >= 0 && number < 64)\n      return true;", ""),
+    ("an end can open a dispatch", ANALYSIS, "opens(*whole, *analyzer)", "false"),
+    (
+        "an end holds for a base from elsewhere",
+        ANALYSIS,
+        "return all ? tables : ArrayRef<z::End>();",
+        "return tables;",
+    ),
+    (
+        "a store goes past the end of its table",
+        ANALYSIS,
+        "from && (from->low >= z::DataOf || span(base, index, width).has_value());",
+        "from && from->low >= z::DataOf;",
+    ),
+    (
+        "an end needs no NEXT",
+        ANALYSIS,
+        "assume(op, from->low >= z::DataOf ? Bounds : Next);",
+        "(from->low < z::DataOf || assume(op, Bounds));",
+    ),
+    (
+        "without NEXT tables have ends",
+        ANALYSIS,
+        "if (!options.assumed.contains(Next))\n      ends.emplace();",
+        "",
+    ),
+    (
+        "a length can change",
+        ANALYSIS,
+        "if (address < dynamicEnd || address + width > staticEnd)",
+        "if (address + width > staticEnd)",
+    ),
+    ("the globals bound no table", ANALYSIS, "bounds.insert({globals, lastGlobal});", ""),
+    (
+        "the operation that is open has ends",
+        ENDS,
+        "if (access.open || ",
+        "if (",
+    ),
+    ("a table that is left keeps its end", ENDS, "table->open = true;", "(void)table;"),
+    (
+        "a pointer that is stepped starts tables",
+        ENDS,
+        "(isStart ? user.own : user.stepped)",
+        "(isStart || true ? user.own : user.stepped)",
+    ),
+    (
+        "a view starts a table",
+        ENDS,
+        "if (!last || start >= last->end.least)",
+        "if (true)",
+    ),
+    ("an open index has one number", ENDS, "return low + stride;", "return low;"),
+    (
+        "a record has no size",
+        ENDS,
+        "stride = std::max<int>(stride, std::abs(by.getSExtValue()));",
+        "(void)by;",
+    ),
+    (
+        "no table ends at the next",
+        ENDS,
+        "limit(next->first, EndKind::Next)",
+        "limit(0, EndKind::Next)",
+    ),
+    ("no table has a length", ENDS, "tables[start].limit(end, EndKind::Length);", ";"),
+    (
+        "any first word is a length",
+        ENDS,
+        "if (!most)\n    return 0;\n  return start",
+        "if (!most)\n    most = limit.of(index, user.op->getBlock()), most = 7;\n  return start",
+    ),
+    (
+        "a length is the last index in a test for less",
+        ENDS,
+        "most->first -= how == Is::slt;",
+        ";",
+    ),
+    (
+        "a count has fields of one byte",
+        ENDS,
+        "*most * int(form.getZExtValue() & 127)",
+        "*most",
+    ),
+    ("a loop up has a bound", ENDS, "return added > 0 ? Most()", "return false ? Most()"),
+    (
+        "what stays in its table by its range has an end",
+        ENDS,
+        "(!numbers.empty() && llvm::all_of(numbers, stays)) ||",
+        "",
+    ),
+    ("no index is shared", ENDS, "table->limit(end, EndKind::Family);", "(void)table;"),
+    (
+        "a family has members that are read further",
+        ENDS,
+        "return one.second >= one.first->end.least;",
+        "return true;",
+    ),
+    (
+        "records are in a family",
+        ENDS,
+        "index.root && !index.root.getDefiningOp<arith::MulIOp>()",
+        "index.root",
+    ),
+    (
+        "what reads past the end of memory has an end",
+        ENDS,
+        "bool wraps() const { return end.least > 1 << 16; }",
+        "bool wraps() const { return false; }",
     ),
     (
         "a load of no data gives anything",
@@ -513,13 +632,13 @@ CHANGES = [
     (
         "a property has the address of its data",
         OBJECTS,
-        "sets.of(all, sets.of(DataOf + number, nullptr))",
-        "sets.of(all)",
+        "exists ? sets.of(DataOf + number, nullptr) : nullptr",
+        "nullptr",
     ),
     (
         "no write to some data says where it stays",
         ANALYSIS,
-        "if (!inside->proven)\n      note(written, op, which, from);",
+        "if (!inside->proven && from->low >= z::DataOf)\n      note(written, op, which, from);",
         "",
     ),
     (
@@ -713,6 +832,13 @@ CHANGES = [
         ANALYSIS,
         "Options others = options;",
         "Options others = options;\n      others.open.clear();",
+    ),
+    ("a table can end before it starts", READER, "table.start < table.end", "true"),
+    (
+        "the file has another end",
+        WRITER,
+        'to.attribute("end", end.getEnd());',
+        'to.attribute("end", end.getMost());',
     ),
     ("the facts of any story are read", READER, "file.story.sha256 != story.sha256()", "false"),
     ("any major version is read", READER, "version[0] != VERSION[0]", "false"),

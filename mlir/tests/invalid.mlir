@@ -157,6 +157,14 @@ func.func @f(%a: i16) {
 // -----
 
 func.func @f(%a: i16) {
+  // expected-error @below {{needs ends in 'z.ends'}}
+  %0 = z.div %a, %a {z.ends = [#z.numbers<1>]}
+  return
+}
+
+// -----
+
+func.func @f(%a: i16) {
   // expected-error @below {{needs facts in 'z.apart'}}
   %0 = z.div %a, %a {z.apart = [1]}
   return

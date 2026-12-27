@@ -12,7 +12,7 @@ namespace json = llvm::json;
 
 namespace {
 
-constexpr int Major = 1, Minor = 0;
+constexpr int Major = 1, Minor = 1;
 
 /// Texts of JSON without equal ones, which have numbers in order.
 class Shared {
@@ -145,8 +145,8 @@ void Writer::names(json::OStream &to, StringRef key, Attribute all) {
 FailureOr<unsigned> Writer::fact(Operation &op, bool never,
                                  std::optional<int> why) {
   constexpr StringRef Written[] = {
-      "z.in",   "z.out",   "z.never", "z.globals", "z.assumes",
-      "z.from", "z.apart", "z.needs", "z.given",   "z.needs_globals",
+      "z.in",    "z.out",   "z.never", "z.globals",       "z.assumes", "z.from",
+      "z.apart", "z.needs", "z.given", "z.needs_globals", "z.ends",
   };
   for (NamedAttribute attribute : op.getAttrs())
     if (attribute.getName().strref().starts_with("z.") &&
@@ -197,6 +197,17 @@ FailureOr<unsigned> Writer::fact(Operation &op, bool never,
             for (unsigned number : all)
               to.value(number);
           });
+      if (auto ends = op.getAttrOfType<ArrayAttr>("z.ends"))
+        to.attributeArray("ends", [&] {
+          for (auto end : ends.getAsRange<z::EndAttr>())
+            to.object([&] {
+              to.attribute("why", z::stringifyEndKind(end.getWhy()));
+              to.attribute("start", end.getStart());
+              to.attribute("end", end.getEnd());
+              to.attribute("least", end.getLeast());
+              to.attribute("most", end.getMost());
+            });
+        });
       if (targets)
         to.attributeArray("targets", [&] {
           for (int address : *targets)

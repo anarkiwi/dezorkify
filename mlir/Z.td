@@ -37,6 +37,22 @@ def Range : AttrDef<ZDialect, "Range"> {
   let parameters = (ins "int32_t":$low, "int32_t":$high, "int32_t":$stride);
   let assemblyFormat = "`<` $low `to` $high `by` $stride `>`";
 }
+def EndKind
+    : I32EnumAttr<"EndKind", "why a table ends",
+                  [I32EnumAttrCase<"Length", 0, "length">,
+                   I32EnumAttrCase<"Format", 1, "format">,
+                   I32EnumAttrCase<"Next", 2, "next">,
+                   I32EnumAttrCase<"Family", 3, "family">]> {
+  let cppNamespace = "::z";
+}
+def End : AttrDef<ZDialect, "End"> {
+  let summary = "Where a table is, and the least and the most of its end";
+  let mnemonic = "end";
+  let parameters = (ins EnumParameter<EndKind>:$why, "int32_t":$start,
+                        "int32_t":$end, "int32_t":$least, "int32_t":$most);
+  let assemblyFormat =
+      "`<` $why $start `to` $end `,` $least `to` $most `>`";
+}
 
 //===----------------------------------------------------------------------===//
 // Effects
