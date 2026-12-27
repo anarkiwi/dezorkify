@@ -39,6 +39,8 @@ pub struct Outcome<O> {
     pub output: Output,
     /// The instructions that ran.
     pub steps: u64,
+    /// The results of `random` with a positive range.
+    pub draws: u64,
     pub observer: O,
 }
 
@@ -98,14 +100,15 @@ pub fn run_batch_with<O: Observer + Send>(
     let machine = || Machine::new(program.clone(), config.clone());
     let run = |machine: &mut Machine, place: usize| {
         prepare(machine, &jobs[place])?;
-        let before = machine.steps();
+        let before = (machine.steps(), machine.draws());
         let mut observer = observer(place);
         let stop = machine.run(&mut observer, budget);
         Ok(Outcome {
             stop,
             snapshot: machine.snapshot(),
             output: machine.take_output(),
-            steps: machine.steps() - before,
+            steps: machine.steps() - before.0,
+            draws: machine.draws() - before.1,
             observer,
         })
     };

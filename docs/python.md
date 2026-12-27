@@ -31,6 +31,7 @@ print(turns.text(0))
 | `words(addresses)`, `bytes(addresses)` | `uint16[n, k]`, `uint8[n, k]` of memory |
 | `globals()` | `uint16[n, 240]` |
 | `memory(i)` | `uint8[size]`, a copy |
+| `objects(i)` | the objects as they are in that state, in the form of `info()`. One whose tables have been overwritten is left out |
 | `frames(i)` | a list of frames |
 | `poke(addresses, values)` | `States` with bytes changed. `values` is `uint8[k]` or `uint8[n, k]` |
 | `score()` | `int16[n]`, or `None` where the Standard defines none |
@@ -84,7 +85,7 @@ real = [fault for fault in found.faults if not fault["way"]["changes"]]
 | `states` | `States` after the turn |
 | `parent`, `line` | `int64` |
 | `stop` | `uint8`, a `Stop`: `LINE KEY QUIT BUDGET GOAL FAULT REFUSED` |
-| `pc`, `steps` | `uint32`, `uint64` |
+| `pc`, `steps`, `draws` | `uint32`, `uint64`, `uint64` |
 | `room`, `typed` | `uint8` |
 | `timer` | `uint16`, tenths, or 0 |
 | `fresh` | `uint32`, instructions that `coverage` did not have before the batch, or `None` |

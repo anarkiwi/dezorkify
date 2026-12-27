@@ -54,15 +54,10 @@ impl Story {
 
     /// The text at an address and the address after it.
     pub fn text(&self, address: u32) -> Result<(String, u32), Error> {
-        self.text_in(self.memory(), address)
-    }
-
-    /// The text at an address of a memory with an earlier end.
-    pub(crate) fn text_in(&self, bound: Memory, address: u32) -> Result<(String, u32), Error> {
         let mut out = String::new();
         let end = self
             .texts()
-            .expand(bound, address, u32::MAX, true, &mut out)?;
+            .expand(self.memory(), address, u32::MAX, true, &mut out)?;
         Ok((out, end))
     }
 
@@ -125,7 +120,7 @@ impl Text<'_> {
 
     /// Append the text at an address, and return the address after it. It ends with the word that
     /// says so, or at `end`.
-    fn expand(
+    pub(crate) fn expand(
         &self,
         bound: Memory,
         mut at: u32,

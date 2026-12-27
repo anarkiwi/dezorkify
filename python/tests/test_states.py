@@ -195,6 +195,20 @@ def test_states_of_another_program_or_screen(play):
         a.same(a + a)
 
 
+def test_objects_are_those_of_the_state(play):
+    program = play(5)
+    start = program.start().states
+    info = program.info()
+    assert start.objects(0) == info["objects"]
+    ball = next(found for found in info["objects"] if found["name"] == "ball")
+    # The byte of the first attributes follows 63 defaults and the entries before.
+    entry = info["map"]["objects"] + 126 + 14 * (ball["id"] - 1)
+    changed = start.poke([entry], [0x81]).objects(0)
+    assert changed[ball["id"] - 1] == ball | {"attributes": [0, 7]}
+    with pytest.raises(IndexError):
+        start.objects(1)
+
+
 def test_frames_show_where_a_run_stopped(play):
     start = play(5).start().states
     half = int(start.run(["f"]).steps[0]) // 2

@@ -1,6 +1,13 @@
 //! The object table (S 12).
-use crate::{FaultKind, Machine, Observer, Story, layout::Error, machine::Step};
+use crate::{
+    FaultKind, InputError, Machine, Observer, Program, Snapshot, Story,
+    layout::{Error, Memory},
+    machine::Step,
+    program::WINDOW,
+    text::Text,
+};
 use serde::Serialize;
+use std::borrow::Cow;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Object {
@@ -32,99 +39,248 @@ pub(crate) struct ObjectTable {
 impl Story {
     /// Where the objects are.
     pub(crate) fn object_table(&self, objects: &[Object]) -> Result<ObjectTable, Error> {
-        let start = self.layout.objects;
-        let (defaults, size) = match self.layout.version {
-            3 => (62, 9),
-            _ => (126, 14),
-        };
-        let entry = |n: usize| start + defaults + n as u32 * size;
-        let table = |(n, object): (usize, &Object)| {
-            let from = u32::from(self.memory().word(entry(n + 1) - 2)?);
-            let last = object.properties.last();
-            let end = match last {
+        let table = Table::new(self, self.memory());
+        let bytes = |object: &Object| {
+            let end = match object.properties.last() {
                 Some(p) => p.address + p.data.len() as u32,
-                None => from + 1 + 2 * u32::from(self.memory().byte(from)?),
+                None => table.first(object.id)?,
             };
-            Ok((from, end + 1))
+            Ok((table.properties(object.id)?, end + 1))
         };
         Ok(ObjectTable {
-            entries: (start, entry(objects.len())),
-            properties: objects
-                .iter()
-                .enumerate()
-                .map(table)
-                .collect::<Result<_, _>>()?,
+            entries: (self.layout.objects, table.entry(objects.len() as u16 + 1)),
+            properties: objects.iter().map(bytes).collect::<Result<_, _>>()?,
         })
     }
 
     /// The objects. Entries end where the lowest property table begins, or static memory.
     pub fn objects(&self) -> Result<Vec<Object>, Error> {
-        let memory = self.memory();
-        // The words of defaults, the bytes of attributes and the bytes of an object number.
-        let (defaults, flags, link) = match self.layout.version {
-            3 => (31, 4, 1),
-            _ => (63, 6, 2),
-        };
-        let size = flags + 3 * link + 2;
-        let mut at = self.layout.objects + 2 * defaults;
-        let mut end = self.layout.static_base;
-        let mut objects = Vec::new();
-        while at + size <= end {
-            let table = u32::from(memory.word(at + size - 2)?);
-            end = end.min(table);
-            if at + size > end {
-                break;
-            }
-            let relative = |n| match link {
-                1 => memory.byte(at + flags + n).map(u16::from),
-                _ => memory.word(at + flags + 2 * n),
-            };
-            let bits = memory.slice(at, flags)?;
-            let set = |&n: &u8| bits[usize::from(n / 8)] & 0x80 >> (n % 8) != 0;
-            let (name, properties) = self.properties(table)?;
-            objects.push(Object {
-                id: objects.len() as u16 + 1,
-                name,
-                parent: relative(0)?,
-                sibling: relative(1)?,
-                child: relative(2)?,
-                attributes: (0..8 * flags as u8).filter(set).collect(),
-                properties,
-            });
-            at += size;
-        }
-        Ok(objects)
+        let table = Table::new(self, self.memory());
+        (1..=table.count()?).map(|id| table.object(id)).collect()
+    }
+}
+
+/// The object table in a memory.
+#[derive(Clone, Copy)]
+struct Table<'a> {
+    text: Text<'a>,
+    /// The bytes of attributes and of an object number.
+    flags: u32,
+    link: u32,
+}
+
+impl<'a> Table<'a> {
+    fn new(story: &'a Story, memory: Memory<'a>) -> Self {
+        let layout = &story.layout;
+        let (flags, link) = if layout.version == 3 { (4, 1) } else { (6, 2) };
+        let text = Text { memory, layout };
+        Table { text, flags, link }
     }
 
-    /// The short name and the properties in the table at an address (S 12.4). Numbers descend, so
-    /// a list ends at the first that does not, as it does at 0.
-    fn properties(&self, table: u32) -> Result<(String, Vec<Property>), Error> {
-        let memory = self.memory();
-        let mut at = table + 1 + 2 * u32::from(memory.byte(table)?);
-        let name = match at - table {
-            1 => String::new(),
-            _ => self.text_in(memory.until(at), table + 1)?.0,
-        };
-        let mut properties: Vec<Property> = Vec::new();
-        loop {
-            let first = memory.byte(at)?;
-            let id = first & if self.layout.version == 3 { 31 } else { 63 };
-            if id == 0 || properties.last().is_some_and(|p| p.id <= id) {
-                return Ok((name, properties));
-            }
-            let (size, head) = match (self.layout.version, first >> 6) {
-                (3, _) => ((first >> 5) + 1, 1),
-                (_, bits @ (0 | 1)) => (bits + 1, 1),
-                _ => match memory.byte(at + 1)? & 63 {
-                    0 => (64, 2),
-                    size => (size, 2),
-                },
-            };
-            let address = at + head;
-            let data = memory.slice(address, size.into())?.to_vec();
-            properties.push(Property { id, address, data });
-            at = address + u32::from(size);
+    /// The bytes of an entry.
+    fn size(self) -> u32 {
+        self.flags + 3 * self.link + 2
+    }
+
+    /// The address of the entry of an object from 1.
+    fn entry(self, id: u16) -> u32 {
+        let defaults = if self.link == 1 { 62 } else { 126 };
+        self.text.layout.objects + defaults + (u32::from(id) - 1) * self.size()
+    }
+
+    fn count(self) -> Result<u16, Error> {
+        let mut end = self.text.layout.static_base;
+        let mut count = 0;
+        while self.entry(count + 1) + self.size() <= end {
+            end = end.min(self.properties(count + 1)?);
+            count += u16::from(self.entry(count + 1) + self.size() <= end);
         }
+        Ok(count)
+    }
+
+    fn relative(self, id: u16, which: Relative) -> Result<u16, Error> {
+        let at = self.entry(id) + self.flags + self.link * which as u32;
+        match self.link {
+            1 => self.text.memory.byte(at).map(u16::from),
+            _ => self.text.memory.word(at),
+        }
+    }
+
+    fn attributes(self, id: u16) -> Result<&'a [u8], Error> {
+        self.text.memory.slice(self.entry(id), self.flags)
+    }
+
+    /// The address of the table with the short name and the properties.
+    fn properties(self, id: u16) -> Result<u32, Error> {
+        let at = self.entry(id) + self.size() - 2;
+        self.text.memory.word(at).map(u32::from)
+    }
+
+    /// The address of the first property (S 12.4).
+    fn first(self, id: u16) -> Result<u32, Error> {
+        let table = self.properties(id)?;
+        Ok(table + 1 + 2 * u32::from(self.text.memory.byte(table)?))
+    }
+
+    fn name(self, id: u16) -> Result<String, Error> {
+        let (from, end) = (self.properties(id)? + 1, self.first(id)?);
+        let mut name = String::new();
+        if from != end {
+            let bound = self.text.memory.until(end);
+            self.text.expand(bound, from, u32::MAX, true, &mut name)?;
+        }
+        Ok(name)
+    }
+
+    /// The number of the property at an address and its data. The number 0 ends a list.
+    fn property(self, at: u32) -> Result<(u8, u32, &'a [u8]), Error> {
+        let memory = self.text.memory;
+        let first = memory.byte(at)?;
+        let (id, size, head) = match (self.link, first >> 6) {
+            (1, _) => (first & 31, (first >> 5) + 1, 1),
+            (_, bits @ (0 | 1)) => (first & 63, bits + 1, 1),
+            _ if first & 63 == 0 => (0, 0, 1),
+            _ => match memory.byte(at + 1)? & 63 {
+                0 => (first & 63, 64, 2),
+                size => (first & 63, size, 2),
+            },
+        };
+        let size = if id == 0 { 0 } else { size };
+        Ok((id, at + head, memory.slice(at + head, size.into())?))
+    }
+
+    /// Numbers descend, so a list ends at the first that does not, as it does at 0.
+    fn object(self, id: u16) -> Result<Object, Error> {
+        let bits = self.attributes(id)?;
+        let set = |&n: &u8| bits[usize::from(n / 8)] & 0x80 >> (n % 8) != 0;
+        let mut properties: Vec<Property> = Vec::new();
+        let mut at = self.first(id)?;
+        loop {
+            let (number, address, data) = self.property(at)?;
+            if number == 0 || properties.last().is_some_and(|p| p.id <= number) {
+                break;
+            }
+            at = address + data.len() as u32;
+            properties.push(Property {
+                id: number,
+                address,
+                data: data.to_vec(),
+            });
+        }
+        Ok(Object {
+            id,
+            name: self.name(id)?,
+            parent: self.relative(id, Relative::Parent)?,
+            sibling: self.relative(id, Relative::Sibling)?,
+            child: self.relative(id, Relative::Child)?,
+            attributes: (0..8 * self.flags as u8).filter(set).collect(),
+            properties,
+        })
+    }
+}
+
+/// The objects of a state of play. What is no object has no relatives, attributes, properties or
+/// name, and neither has one whose tables have been overwritten.
+pub struct Objects<'a> {
+    story: &'a Story,
+    /// Dynamic and static memory, as far as 16-bit addresses reach.
+    memory: Cow<'a, [u8]>,
+    count: u16,
+}
+
+impl<'a> Objects<'a> {
+    fn new(story: &'a Story, memory: Cow<'a, [u8]>) -> Self {
+        let count = Table::new(story, story.memory()).count().unwrap_or(0);
+        Objects {
+            story,
+            memory,
+            count,
+        }
+    }
+
+    /// The number of objects that the story file has. They are numbered from 1.
+    pub fn count(&self) -> u16 {
+        self.count
+    }
+
+    /// The table, if it has such an object.
+    fn table(&self, id: u16) -> Option<Table<'_>> {
+        let memory = self.story.memory().with(&self.memory);
+        let exists = (1..=self.count).contains(&id);
+        exists.then(|| Table::new(self.story, memory))
+    }
+
+    fn relative(&self, id: u16, which: Relative) -> u16 {
+        let table = self.table(id);
+        table.and_then(|t| t.relative(id, which).ok()).unwrap_or(0)
+    }
+
+    pub fn parent(&self, id: u16) -> u16 {
+        self.relative(id, Relative::Parent)
+    }
+
+    pub fn sibling(&self, id: u16) -> u16 {
+        self.relative(id, Relative::Sibling)
+    }
+
+    pub fn child(&self, id: u16) -> u16 {
+        self.relative(id, Relative::Child)
+    }
+
+    pub fn attribute(&self, id: u16, number: u16) -> bool {
+        let byte = self.attributes(id).get(usize::from(number / 8));
+        byte.is_some_and(|byte| byte & 0x80 >> (number % 8) != 0)
+    }
+
+    /// The bytes of the attributes, with attribute 0 in the highest bit of the first.
+    pub fn attributes(&self, id: u16) -> &[u8] {
+        let table = self.table(id);
+        table.and_then(|t| t.attributes(id).ok()).unwrap_or(&[])
+    }
+
+    /// The data of a property that the object itself has, as `get_prop_addr` finds it.
+    pub fn property(&self, id: u16, number: u8) -> Option<&[u8]> {
+        let table = self.table(id)?;
+        let mut at = table.first(id).ok()?;
+        loop {
+            let (found, address, data) = table.property(at).ok()?;
+            if found <= number {
+                return (found == number && found != 0).then_some(data);
+            }
+            at = address + data.len() as u32;
+        }
+    }
+
+    /// The short name.
+    pub fn name(&self, id: u16) -> String {
+        let table = self.table(id);
+        table.and_then(|t| t.name(id).ok()).unwrap_or_default()
+    }
+
+    /// All of an object.
+    pub fn get(&self, id: u16) -> Option<Object> {
+        self.table(id)?.object(id).ok()
+    }
+}
+
+impl Machine {
+    /// The objects as they are now.
+    pub fn objects(&self) -> Objects<'_> {
+        Objects::new(self.program.story(), self.memory().into())
+    }
+}
+
+impl Snapshot {
+    /// The objects of this state. Refuses the program of another story.
+    pub fn objects<'a>(&self, program: &'a Program) -> Result<Objects<'a>, InputError> {
+        if self.0.story != program.hash {
+            return Err(InputError::Story);
+        }
+        let story = program.story();
+        let mut memory = self.memory();
+        let end = WINDOW.min(story.layout.length as usize);
+        memory.extend_from_slice(&story.bytes()[memory.len()..end]);
+        Ok(Objects::new(story, memory.into()))
     }
 }
 

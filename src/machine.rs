@@ -289,7 +289,7 @@ pub(crate) struct State {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Counts {
     /// The results of `random` with a positive range.
-    pub draws: u32,
+    pub draws: u64,
     pub restarts: u32,
     /// The attempts of `restore_undo`, also those that found no level.
     pub undone: u32,
@@ -628,6 +628,11 @@ impl Machine {
     /// The number of instructions that ran since `new`.
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// The number of results of `random` with a positive range since `new`.
+    pub fn draws(&self) -> u64 {
+        self.counts.draws
     }
 
     /// Dynamic and static memory, as far as 16-bit addresses reach.

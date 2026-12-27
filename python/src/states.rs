@@ -1,7 +1,7 @@
 //! Sequences of states.
 use crate::{
     arrays::{Numbers, column, numbers, place, row, table, wrong},
-    program::{Coverage, Goal, Mask},
+    program::{Coverage, Goal, Mask, objects},
     turns::{Repeated, Turns, code},
     work::{Many, cancellable, work},
 };
@@ -293,6 +293,13 @@ impl States {
 
     fn memory<'py>(&self, py: Python<'py>, index: i64) -> PyResult<Column<'py, u8>> {
         Ok(PyArray1::from_vec(py, self.at(index)?.memory()))
+    }
+
+    fn objects<'py>(&self, py: Python<'py>, index: i64) -> PyResult<Bound<'py, PyAny>> {
+        let found = self.at(index)?.objects(&self.program);
+        let found = found.map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let all: Vec<_> = (1..=found.count()).filter_map(|id| found.get(id)).collect();
+        objects(py, &all)
     }
 
     fn frames(&self, index: i64) -> PyResult<Vec<Frame>> {

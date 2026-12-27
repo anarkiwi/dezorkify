@@ -168,7 +168,7 @@ impl Machine {
         let mut value = 0;
         match range {
             1.. => {
-                self.counts.draws = self.counts.draws.wrapping_add(1);
+                self.counts.draws += 1;
                 value = random.draw(range as u16)
             }
             0 => random.reset(),

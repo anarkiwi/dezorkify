@@ -64,6 +64,8 @@ pub struct Row {
     /// The address of the next instruction, or of the pending input instruction.
     pub pc: u32,
     pub steps: u64,
+    /// The results of `random` with a positive range.
+    pub draws: u64,
     /// The number of instructions that are not in `Plan::known`.
     pub fresh: u32,
 }
@@ -283,10 +285,11 @@ fn run_with<'a, E: Eye + Send>(
                 output: Output::default(),
                 pc: job.from.pc(),
                 steps: 0,
+                draws: 0,
                 fresh: 0,
             };
         }
-        let before = machine.steps();
+        let before = (machine.steps(), machine.draws());
         eye.begin(machine, job.input.is_none());
         let mut left = plan.budget;
         let mut stop = loop {
@@ -305,7 +308,8 @@ fn run_with<'a, E: Eye + Send>(
             snapshot: machine.snapshot(),
             output: machine.take_output(),
             pc: machine.pc(),
-            steps: machine.steps() - before,
+            steps: machine.steps() - before.0,
+            draws: machine.draws() - before.1,
             fresh: eye.end(known, &fresh),
         }
     };

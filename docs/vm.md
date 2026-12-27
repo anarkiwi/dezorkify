@@ -39,6 +39,8 @@ impl Machine {              // Send
     pub fn poke(&mut self, address: u32, bytes: &[u8]) -> Result<(), InputError>;   // dynamic memory, all or nothing
     pub fn pc(&self) -> u32;                 // of the next instruction, or of the pending input instruction
     pub fn steps(&self) -> u64;              // instructions run since `new`; `restore` leaves it alone
+    pub fn draws(&self) -> u64;              // results of `random` with a positive range since `new`, in the same way
+    pub fn objects(&self) -> Objects<'_>;    // as they are now
     pub fn memory(&self) -> &[u8];           // dynamic and static memory, at most 64 KB
     pub fn global(&self, variable: u8) -> u16;   // 16 to 255
     pub fn frames(&self) -> Vec<Frame>;      // outermost first
@@ -61,6 +63,16 @@ impl Snapshot {             // Clone, Send, Sync, Eq, Hash
     pub fn same_without(&self, other: &Snapshot, mask: &Mask) -> bool;
     pub fn changes(&self, other: &Snapshot) -> Vec<Range<u32>>;   // of dynamic memory: in order, apart from each other
     pub fn shared_pages(&self, other: &Snapshot) -> usize;   // pages that are the same allocation
+    pub fn objects<'a>(&self, program: &'a Program) -> Result<Objects<'a>, InputError>;
+}
+impl Objects<'_> {          // reads memory and never faults: 0, false, None or nothing for what is no object
+    pub fn count(&self) -> u16;              // of the story file. The first is 1
+    pub fn parent(&self, id: u16) -> u16;    // and `sibling` and `child`
+    pub fn attribute(&self, id: u16, number: u16) -> bool;
+    pub fn attributes(&self, id: u16) -> &[u8];      // 4 bytes in version 3 and 6 later, attribute 0 in the highest bit
+    pub fn property(&self, id: u16, number: u8) -> Option<&[u8]>;   // of the object itself, without the default
+    pub fn name(&self, id: u16) -> String;
+    pub fn get(&self, id: u16) -> Option<Object>;
 }
 impl Mask {                 // Clone, Send, Sync. What a comparison leaves out
     pub fn new(ranges: &[Range<u32>], random: bool) -> Mask;   // addresses, and whether the generator and the chosen draws
@@ -75,7 +87,8 @@ impl Mask {                 // Clone, Send, Sync. What a comparison leaves out
     pub from: &'a Snapshot, pub input: Option<Input>, pub seed: Option<u32>, pub draws: &'a [u16],
     pub pokes: &'a [(u32, &'a [u8])],
 }                           // applied in the order pokes, seed, draws, input. `Job::new(from)` has none of them
-pub struct Outcome<O> { pub stop: Stop, pub snapshot: Snapshot, pub output: Output, pub steps: u64, pub observer: O }
+pub struct Outcome<O> { pub stop: Stop, pub snapshot: Snapshot, pub output: Output, pub steps: u64, pub draws: u64,
+                         pub observer: O }
 pub fn run_batch<O: Observer + Default + Send>(program: &Arc<Program>, config: &Config, jobs: &[Job], budget: u64)
     -> Vec<Result<Outcome<O>, InputError>>;  // in the order of the jobs
 pub fn run_batch_with<O: Observer + Send>(program: &Arc<Program>, config: &Config, jobs: &[Job], budget: u64,
@@ -91,7 +104,7 @@ pub enum Goal { Word { address: u32, value: u16 }, Changed(Vec<Range<u32>>), At(
 pub struct Plan<'a> { pub config: &'a Config, pub budget: u64, pub goal: Option<&'a Goal>,
                       pub known: Option<&'a Pcs>, pub cancel: &'a AtomicBool }
 pub struct Row { pub stop: Result<Stop, InputError>, pub snapshot: Snapshot, pub output: Output,
-                 pub pc: u32, pub steps: u64, pub fresh: u32 }
+                 pub pc: u32, pub steps: u64, pub draws: u64, pub fresh: u32 }
 pub struct Turns { pub rows: Vec<Row>, pub fresh: Pcs }
 pub fn run_turns<'a>(program: &Arc<Program>, plan: &Plan, count: usize, job: impl Fn(usize) -> Job<'a> + Sync)
     -> Option<Turns>;   // None if it was cancelled

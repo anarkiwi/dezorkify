@@ -70,6 +70,8 @@ pub struct Turns {
     #[pyo3(get)]
     steps: Column<u64>,
     #[pyo3(get)]
+    draws: Column<u64>,
+    #[pyo3(get)]
     room: Column<u8>,
     #[pyo3(get)]
     typed: Column<u8>,
@@ -112,6 +114,7 @@ impl Turns {
                 each(&rows, |row| number(&row.stop)),
                 each(&rows, |row| row.pc),
                 each(&rows, |row| row.steps),
+                each(&rows, |row| row.draws),
                 each(&rows, |row| waits(row).1),
                 each(&rows, |row| waits(row).2),
                 each(&rows, tenths),
@@ -122,7 +125,8 @@ impl Turns {
                 rows.into_par_iter().map(parts).unzip();
             (columns, states, rest)
         })?;
-        let ((stop, pc, steps, room, typed, timer, fresh), states, (stops, outputs)) = columns;
+        let ((stop, pc, steps, draws, room, typed, timer, fresh), states, (stops, outputs)) =
+            columns;
         Ok(Turns {
             states: Py::new(py, from.with(states))?,
             parent: column(py, parent),
@@ -130,6 +134,7 @@ impl Turns {
             stop: column(py, stop),
             pc: column(py, pc),
             steps: column(py, steps),
+            draws: column(py, draws),
             room: column(py, room),
             typed: column(py, typed),
             timer: column(py, timer),

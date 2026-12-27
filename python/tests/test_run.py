@@ -10,7 +10,7 @@ import dezorkify as dz
 from dezorkify import Stop
 
 LINES = ["c", "r", "m", "ball foo", "f", "n", "s", "t", "z", "d", "q", "w"]
-COLUMNS = ["parent", "line", "stop", "pc", "steps", "room", "typed", "timer", "text_hash"]
+COLUMNS = ["parent", "line", "stop", "pc", "steps", "draws", "room", "typed", "timer", "text_hash"]
 
 
 def same(a, b):
@@ -105,6 +105,7 @@ def test_seeds_and_draws_belong_to_jobs(play):
     single = [play(5).start([seed]).states.run(["r"]).text(0) for seed in range(50)]
     assert seeded.texts() == single
     assert len(set(single)) > 40
+    assert start.run(["r", "n", "c"]).draws.tolist() == [1, 6, 0]
     drawn = start.run(["r"], jobs, jobs, draws=np.arange(50)[:, None] + 1)
     assert [int(text.split()[2]) for text in drawn.texts()] == list(range(1, 51))
 
