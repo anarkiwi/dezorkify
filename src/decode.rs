@@ -88,6 +88,9 @@ pub struct Insn {
     pub text: Option<u32>,
     #[serde(skip)]
     flags: u16,
+    /// The bytes before the operands.
+    #[serde(skip)]
+    head: u8,
 }
 
 fn name<S: Serializer>(op: &Op, s: S) -> Result<S::Ok, S::Error> {
@@ -101,6 +104,17 @@ impl Insn {
 
     pub(crate) fn has(&self, flags: u16) -> bool {
         self.flags & flags != 0
+    }
+
+    /// The operands with their addresses.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (u32, Operand)> {
+        let size = |o: &Operand| 1 + u32::from(matches!(o, Operand::Large(_)));
+        let first = self.pc + u32::from(self.head);
+        self.operands.iter().scan(first, move |next, &operand| {
+            let at = *next;
+            *next += size(&operand);
+            Some((at, operand))
+        })
     }
 
     /// The target of a jump by a constant.
@@ -206,6 +220,8 @@ pub(crate) fn decode_with(
     };
     let form = opcode::form(layout.version, slot).ok_or(ErrorKind::Opcode.at(pc))?;
     let has = |f| form.flags & f != 0;
+    let given = types.map_or(1 + u8::from(has(flag::D)), |_| 0);
+    let head = 1 + u8::from(first == 0xbe) + given;
     let types = match types {
         Some(types) => types,
         None => u16::from_be_bytes([byte()?, if has(flag::D) { byte()? } else { 0xff }]),
@@ -264,6 +280,7 @@ pub(crate) fn decode_with(
         branch,
         text,
         flags: form.flags,
+        head,
     };
     insn.jump().map(address).transpose()?;
     Ok(insn)

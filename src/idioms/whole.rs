@@ -69,10 +69,25 @@ pub struct Whole<'a> {
     pushes: Vec<Push>,
     /// The addresses of all tables that are read or written.
     starts: BTreeSet<u16>,
+    /// Whether words of the file stand by their addresses, as in `State::located`.
+    located: bool,
 }
 
 impl<'a> Whole<'a> {
     pub fn new(story: &'a Story, found: &'a Disassembly, facts: &'a Facts) -> Whole<'a> {
+        let mut whole = Whole::connected(story, found, facts, false);
+        whole.tables();
+        whole
+    }
+
+    /// All routines without words of memory. If they are located, each word of the file that a value
+    /// comes from is an `Origin::Cell`.
+    pub fn connected(
+        story: &'a Story,
+        found: &'a Disassembly,
+        facts: &'a Facts,
+        located: bool,
+    ) -> Whole<'a> {
         // Not every instruction has an operation of its own.
         let (mut reached, mut never) = (BTreeSet::new(), BTreeSet::new());
         let mut targets = BTreeMap::new();
@@ -87,6 +102,11 @@ impl<'a> Whole<'a> {
                 targets.insert(operation.pc, known);
             }
         }
+        let state = if located {
+            State::located
+        } else {
+            State::default
+        };
         let known: BTreeSet<Option<u32>> = facts.operations().map(|o| o.routine).collect();
         let body = |routine: &'a crate::Routine| {
             let code: Code = routine
@@ -100,7 +120,7 @@ impl<'a> Whole<'a> {
                 address: routine.address.unwrap_or(routine.entry),
                 defaults: &routine.locals,
                 entry: routine.entry,
-                flow: follow(&code, routine.entry, State::default(), None),
+                flow: follow(&code, routine.entry, state(), None),
                 code,
             })
         };
@@ -122,9 +142,9 @@ impl<'a> Whole<'a> {
             puts: Vec::new(),
             pushes: Vec::new(),
             starts: BTreeSet::new(),
+            located,
         };
         whole.connect();
-        whole.tables();
         whole
     }
 
@@ -367,7 +387,7 @@ impl<'a> Whole<'a> {
                 let words = index
                     .iter()
                     .map(move |&n| at.wrapping_add(n.wrapping_mul(2)));
-                words.map(move |at| (routine, Origin::Cell(at)))
+                words.map(move |at| (routine, Origin::Cell(at.into())))
             };
             bases.iter().flat_map(cell).collect::<Vec<_>>()
         };
@@ -389,10 +409,11 @@ impl<'a> Whole<'a> {
             }
             Origin::Cell(at) => {
                 let mut from = Vec::new();
-                let table = self.starts.range(..=at).next_back();
+                let word = u16::try_from(at).ok()?;
+                let table = self.starts.range(..=word).next_back();
                 for put in &self.puts {
                     let index = put.at.iter().find_map(|base| {
-                        let index = at.checked_sub(*base).filter(|n| n % 2 == 0)? / 2;
+                        let index = word.checked_sub(*base).filter(|n| n % 2 == 0)? / 2;
                         let hits = match &put.index {
                             Some(known) => known.contains(&index),
                             None => follow == Cells::All && Some(base) == table,
@@ -405,7 +426,7 @@ impl<'a> Whole<'a> {
                         None => from.extend(put.values.iter().map(|&o| (put.routine, o))),
                     }
                 }
-                let first = self.memory().word(at.into()).ok();
+                let first = self.memory().word(at).ok();
                 from.extend(first.map(|n| (routine, Origin::Constant(n))));
                 Some(from)
             }
@@ -416,6 +437,14 @@ impl<'a> Whole<'a> {
     fn is(&self, routine: usize, pc: u32, op: Op) -> bool {
         let insn = self.bodies[routine].code.get(&pc);
         insn.is_some_and(|insn| insn.op == op)
+    }
+
+    /// The word that the file has at an address.
+    fn word(&self, at: u32, value: u16) -> Origin {
+        match self.located {
+            true => Origin::Cell(at),
+            false => Origin::Constant(value),
+        }
     }
 
     fn behind(&self, place: Place) -> Vec<Place> {
@@ -433,12 +462,14 @@ impl<'a> Whole<'a> {
                 let stores = self.stores.get(&global).into_iter().flatten();
                 let at = self.story.layout().globals + 2 * u32::from(global - GLOBAL);
                 let first = self.memory().word(at).ok();
-                let first = first.map(|n| (routine, Origin::Constant(n)));
+                let first = first.map(|n| (routine, self.word(at, n)));
                 stores.flat_map(|edge| of(edge, 0)).chain(first).collect()
             }
             Origin::Variable(local) => {
-                let default = self.bodies[routine].defaults.get(usize::from(local) - 1);
-                let default = default.map(|&n| (routine, Origin::Constant(n)));
+                let body = &self.bodies[routine];
+                let default = body.defaults.get(usize::from(local) - 1);
+                let at = body.address + 2 * u32::from(local) - 1;
+                let default = default.map(|&n| (routine, self.word(at, n)));
                 let calls = self.callers.get(&routine).into_iter().flatten();
                 let given = calls.flat_map(|edge| match of(edge, local.into()) {
                     values if values.is_empty() => Vec::from_iter(default),
