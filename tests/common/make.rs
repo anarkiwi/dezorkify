@@ -14,8 +14,8 @@ const COUNT: u16 = 24;
 
 #[derive(Clone, Copy)]
 pub struct Form {
-    kind: &'static str,
-    number: u8,
+    pub kind: &'static str,
+    pub number: u8,
     pub name: &'static str,
     pub store: bool,
     pub branch: bool,

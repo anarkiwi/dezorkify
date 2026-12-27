@@ -48,3 +48,13 @@ def test_facts_of_another_story_are_refused(play, example, tmp_path):
         play(5).facts(example(version=[2, 0]))
     with pytest.raises(FileNotFoundError):
         play(5).facts(tmp_path / "none")
+
+
+def test_idioms_agree_with_the_command(play, story, example):
+    path = example()
+    found = play(5).idioms(play(5).facts(path))
+    command = ["dezorkify", "idioms", story("play", 5), path, "--json"]
+    run = subprocess.run(command, capture_output=True, check=True)
+    assert json.loads(run.stdout) == found
+    assert found["interpretation"] is True and found["story"] == play(5).sha256
+    assert found["exits"]["extent"] == "nothing" and found["exits"]["missing"]

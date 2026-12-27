@@ -46,6 +46,9 @@ class Program:
     def facts(self, path: str | PathLike[str]) -> Facts:
         """What `z-analyze` found of the story, from the file that its option `facts` names."""
 
+    def idioms(self, facts: Facts) -> dict[str, Any]:
+        """What the code means in terms of its source: an interpretation, no facts."""
+
     def info(self) -> dict[str, Any]: ...
     def disasm(self, routines: ArrayLike | None = None, sweep: bool = True) -> dict[str, Any]: ...
     def audit(self) -> dict[str, Any]: ...

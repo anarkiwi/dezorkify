@@ -2,6 +2,8 @@
 //!
 //! `mlir/build.sh` makes the plugin, whose path is in `Z_PLUGIN`. `mlir-opt` and `FileCheck` of the same
 //! LLVM have to be on the path.
+#[path = "common/exits.rs"]
+mod exits;
 #[path = "common/make.rs"]
 mod make;
 #[path = "common/play.rs"]
@@ -830,6 +832,32 @@ fn facts_hold_in_published_stories() {
         let (held, open) = hold(id, &story, true, 1_500_000, &words);
         println!("{id}: {held} facts held, nothing assumed of {open:?}");
         assert!(held > 5_000, "{id}: {held}");
+    });
+}
+
+/// Exits that are derived with the facts of the analysis, against play.
+#[test]
+#[ignore = "needs fixturecache fetch tests/stories.toml"]
+fn exits_hold_in_published_stories() {
+    // The story, the lines before play, and the least number of exits that play shows.
+    let all: [(&str, &[&str], usize); 5] = [
+        ("zork2", &[], 150),
+        ("trinity", &[], 600),
+        ("sherlock", &["knock on door"], 200),
+        ("beyondzork", &[], 0),
+        ("journey", &[], 0),
+    ];
+    all.into_par_iter().for_each(|(id, lines, least)| {
+        let story = Story::new(std::fs::read(play::cached(id)).unwrap()).unwrap();
+        let text = Module::new(&story, &[], true).text;
+        let (_, file) = run(&text, "globals=true basis=true", false);
+        let facts = dezorkify::Facts::read(&file, &story).unwrap();
+        let exits = dezorkify::interpret(&story, &facts).unwrap().exits;
+        let played = exits::play(story.bytes(), &exits, lines, &exits::words(&exits));
+        println!("{id}: {}", exits::row(&exits, &played));
+        assert_eq!(played.wrong, [""; 0], "{id}");
+        assert!(played.exits.len() >= least, "{id}");
+        assert_eq!(exits::silent(&exits), least == 0, "{id}");
     });
 }
 

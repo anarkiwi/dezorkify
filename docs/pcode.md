@@ -222,4 +222,5 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 2. Done: the analysis in the plugin with the lattices of reached, value and state, with widening, and folding.
 3. Done: the values of properties and of other tables, the targets of dispatches, and the basis of each fact. Not done: what the [method](#analysis) lists as not covered, and routines that are taken apart by the constants that they are called with.
 4. Done: the [file of facts](facts.md) and its reader, for programs without MLIR.
-5. Effects and summaries, for the questions that other programs ask.
+5. Begun: an interpretation above the facts, which names [idioms](idioms.md) of the source. The exits are done.
+6. Effects and summaries, for the questions that other programs ask.

@@ -14,6 +14,7 @@ mod events;
 mod explore;
 mod facts;
 mod handlers;
+pub mod idioms;
 mod input;
 mod layout;
 mod machine;
@@ -43,6 +44,7 @@ pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disasse
 pub use dictionary::Word;
 pub use explore::{Broken, Change, Exploration, Explored, Reached, Side, Way, explore};
 pub use facts::{About, Facts, FactsError, Identity, Known, Needs, Operation, Others, Told, Value};
+pub use idioms::{Idioms, interpret};
 pub use layout::{Error, ErrorKind, Layout};
 pub use machine::{
     Config, Fault, FaultKind, Frame, Input, InputError, Machine, Output, Stop, Timer,
