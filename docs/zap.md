@@ -4,7 +4,7 @@
 
 ```
 dezorkify zap story.z3 > story.zap
-zapf -s "840904" -N story.zap story2.z3
+zapf -s "261227" -N story.zap story2.z3
 ```
 
 The first line of the output is a comment with the options that `zapf` needs: the serial number, and the version of the creator or `-N` if there is none.
