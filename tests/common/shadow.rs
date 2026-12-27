@@ -6,6 +6,7 @@
 mod facts;
 use super::play::seeded;
 use dezorkify::{Branch, Input, Insn, Machine, Observer, Program, Stop, Story, disassemble, lift};
+use facts::DATA;
 pub use facts::{Fact, Facts, Known};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -28,6 +29,7 @@ struct Operation {
 
 #[derive(Default)]
 struct Function {
+    name: String,
     address: u32,
     /// Why it keeps the stack, and for `name` its locals too.
     explicit: Option<String>,
@@ -103,19 +105,16 @@ impl Function {
     }
 }
 
-/// The addresses that a base was computed from. None if they are not known.
-type Origin = Option<Vec<u16>>;
+/// The addresses that a base was computed from, as `Known::Numbers` has them but without a sign. None
+/// if they are not known.
+type Origin = Option<Vec<u32>>;
 
-/// One of the numbers that a base can be. If it is an address that the base comes from, it is that
-/// of its own table.
-fn origin(base: &Known, value: u16, from: &Known) -> Origin {
-    match (base, from) {
-        (Known::Numbers(_), Known::Numbers(all)) if all.contains(&(value as i16)) => {
-            Some(vec![value])
-        }
-        (_, Known::Numbers(all)) => Some(all.iter().map(|&n| n as u16).collect()),
-        _ => None,
-    }
+fn origins(from: &Known) -> Origin {
+    let Known::Numbers(all) = from else {
+        return None;
+    };
+    let unsigned = |&n: &i32| if n < 0 { n + (1 << 16) } else { n } as u32;
+    Some(all.iter().map(unsigned).collect())
 }
 
 pub struct Module {
@@ -135,6 +134,8 @@ pub struct Module {
     /// The bytes that facts say something of because they are in a table, with the addresses that
     /// each of the bases comes from which they are read through.
     tables: HashMap<u32, Vec<Origin>>,
+    /// The data of the properties with each number: where it starts and its size.
+    data: HashMap<u32, Vec<(u32, u32)>>,
     /// The last object, if there are facts.
     last: Option<u16>,
 }
@@ -172,12 +173,14 @@ impl Module {
             referred: HashSet::new(),
             tables: HashMap::new(),
             last: None,
+            data: HashMap::new(),
             objects: HashMap::new(),
         };
         for line in lines {
             if let Some(line) = line.strip_prefix("func.func @") {
                 let (name, rest) = line.split_once('(').unwrap();
                 let mut function = Function {
+                    name: name.into(),
                     explicit: field(line, "explicit").map(|cause| cause.replace('"', "")),
                     ..Function::default()
                 };
@@ -223,6 +226,18 @@ impl Module {
     pub fn attach(&mut self, story: &Story, mut facts: Facts) {
         let layout = story.layout();
         let bytes = story.bytes();
+        for object in story.objects().iter().flatten() {
+            // The search for a property ends at a lesser number.
+            let mut before = u32::MAX;
+            for property in &object.properties {
+                let (number, size) = (u32::from(property.id), property.data.len() as u32);
+                if number < before {
+                    let all = self.data.entry(number).or_default();
+                    all.push((property.address, size));
+                    before = number;
+                }
+            }
+        }
         // The words before all routines are data.
         let first = self.addresses.keys().min().unwrap_or(&u32::MAX);
         let end = layout.length.min(1 << 16).min(*first) as usize;
@@ -307,8 +322,30 @@ impl Module {
                 "z.loadb" => (fact.operands[1].values(), 1),
                 _ => (vec![0], 1),
             };
+            let bounds = fact.assumes.iter().any(|a| a == "BOUNDS");
+            let of_data = bounds && self.within(base, 0, from).is_some();
+            if of_data && !matches!(base, Known::Numbers(_)) {
+                let areas = self.within(base, 0, from).unwrap();
+                let bytes = areas.into_iter().flat_map(|(at, size)| at..at + size);
+                all.extend(bytes.map(|at| (at, origins(from))));
+                continue;
+            }
             for value in base.values() {
-                let origin = origin(base, value, from);
+                let origin = self.origin(base, value, from);
+                if of_data {
+                    let areas = self.within(base, value, from).unwrap();
+                    let bytes = areas.into_iter().flat_map(|(at, size)| at..at + size);
+                    let whole = indices.len() == 1 << 16;
+                    let read = |at: &u32| {
+                        whole
+                            || indices.iter().any(|index| {
+                                let from = value.wrapping_add(index.wrapping_mul(width));
+                                (*at as u16).wrapping_sub(from) < width
+                            })
+                    };
+                    all.extend(bytes.filter(read).map(|at| (at, origin.clone())));
+                    continue;
+                }
                 for &index in &indices {
                     let at = value.wrapping_add(index.wrapping_mul(width));
                     let bytes = (0..width).map(|n| u32::from(at.wrapping_add(n)));
@@ -320,6 +357,44 @@ impl Module {
         all.sort();
         all.dedup();
         all
+    }
+
+    /// Where one of the numbers that a base can be comes from. If it is an address that the base comes
+    /// from, or that of some data, it is that of its own table.
+    fn origin(&self, base: &Known, value: u16, from: &Known) -> Origin {
+        let all = origins(from)?;
+        let value = u32::from(value);
+        let few = matches!(base, Known::Numbers(numbers) if numbers.len() <= 16);
+        let own = all.contains(&value) || self.starting(value, &all).is_some();
+        Some(if few && own { vec![value] } else { all })
+    }
+
+    /// The data that starts at an address, if a base comes from it.
+    fn starting(&self, at: u32, from: &[u32]) -> Option<(u32, u32)> {
+        let all = from
+            .iter()
+            .filter_map(|n| self.data.get(&n.checked_sub(DATA)?));
+        all.flatten().copied().find(|data| data.0 == at)
+    }
+
+    /// The data that an access stays in, if the base comes from that of properties alone: all of these,
+    /// or that which starts at the base.
+    fn within(&self, base: &Known, value: u16, from: &Known) -> Option<Vec<(u32, u32)>> {
+        let from = origins(from).filter(|all| all.iter().all(|&n| n >= DATA))?;
+        if let (Known::Numbers(_), Some(own)) = (base, self.starting(value.into(), &from)) {
+            return Some(vec![own]);
+        }
+        let all = from.iter().filter_map(|n| self.data.get(&(n - DATA)));
+        Some(all.flatten().copied().collect())
+    }
+
+    /// Whether two addresses that bases come from are of one table.
+    fn same(&self, a: u32, b: u32) -> bool {
+        let inside = |at: u32, data: u32| {
+            let all = data.checked_sub(DATA).and_then(|n| self.data.get(&n));
+            all.is_some_and(|all| all.iter().any(|d| (d.0..d.0 + d.1).contains(&at)))
+        };
+        a == b || inside(a, b) || inside(b, a)
     }
 
     /// The number of the property whose data starts at an address, for all objects and defaults.
@@ -347,7 +422,7 @@ impl Module {
         let shares = |other: &Origin| match (other, origin) {
             (None, _) => true,
             (_, None) => false,
-            (Some(a), Some(b)) => a.iter().any(|n| b.contains(n)),
+            (Some(a), Some(b)) => a.iter().any(|&n| b.iter().any(|&m| self.same(n, m))),
         };
         let read = self.tables.get(&at);
         read.is_some_and(|all| origin.is_none() || !all.iter().any(shares))
@@ -1032,6 +1107,36 @@ impl<'a> Shadow<'a> {
             Some(1 + part * usize::from(*room?))
         };
         let rooms = [room(0, 1), room(1, 4)];
+        // Which data an access through an operand is assumed to stay in.
+        let bounds = op.fact.assumes.iter().any(|a| a == "BOUNDS");
+        let within = |place: usize, all: &[Known]| {
+            if !bounds {
+                return None;
+            }
+            let base = op.fact.operands.get(place).unwrap_or(&Known::Any);
+            self.module
+                .within(base, *values.get(place)?, all.get(place)?)
+        };
+        let is_in = |areas: &[(u32, u32)], at: u32, size: u32| {
+            let holds = |&(start, length): &(u32, u32)| start <= at && at + size <= start + length;
+            areas.iter().any(holds)
+        };
+        for (place, value) in values.iter().enumerate() {
+            let (index, width) = match op.name.as_str() {
+                "z.loadw" => (values[1], 2),
+                "z.loadb" => (values[1], 1),
+                _ => (0, 1),
+            };
+            let at = value.wrapping_add(index.wrapping_mul(width));
+            let left = within(place, &op.fact.from);
+            if left.is_some_and(|areas| !is_in(&areas, at.into(), width.into())) {
+                self.lost = Some(Lost::Broken(op.pc));
+                return;
+            }
+        }
+        let confined: Vec<_> = (0..op.fact.apart.len())
+            .map(|place| within(place, &op.fact.apart))
+            .collect();
         self.perform(machine, op);
 
         let assumes = |what: &str| op.fact.assumes.iter().any(|a| a == what);
@@ -1041,7 +1146,7 @@ impl<'a> Shadow<'a> {
             Known::Any => None,
             from => {
                 let base = op.fact.operands.get(place).unwrap_or(&Known::Any);
-                Some(origin(base, values[place], from))
+                Some(self.module.origin(base, values[place], from))
             }
         };
         let mut stream = self.state.streams.last().cloned();
@@ -1061,7 +1166,7 @@ impl<'a> Shadow<'a> {
             self.state.caller = op.pc;
         }
         // The operands that a write can be through, with what each comes from.
-        let through = |at: u32| -> Vec<Origin> {
+        let places = |at: u32| -> Vec<usize> {
             let into = |place: usize| {
                 let far = (at as u16).wrapping_sub(values[place]);
                 match op.name.as_str() {
@@ -1070,14 +1175,30 @@ impl<'a> Shadow<'a> {
                     _ => true,
                 }
             };
-            let origins = (0..op.fact.apart.len()).filter_map(|n| Some((n, apart(n)?)));
-            origins
-                .filter(|&(n, _)| into(n))
-                .map(|(_, from)| from)
+            (0..op.fact.apart.len())
+                .filter(|&n| apart(n).is_some() && into(n))
                 .collect()
+        };
+        let through =
+            |at: u32| -> Vec<Origin> { places(at).into_iter().filter_map(&apart).collect() };
+        // Whether a write is one that is assumed to stay in some data, and whether it does.
+        let stays = |at: u32, size: u32| {
+            let mut all = places(at).into_iter().filter_map(|n| confined[n].as_ref());
+            let areas = all.next().filter(|_| !sys("output_stream"))?;
+            Some(is_in(areas, at, size))
         };
         let end = self.seen.min(self.state.events.len());
         for event in self.state.events.get(first..end).unwrap_or_default() {
+            if let Event::Write(at, size, _) = *event
+                && stream.is_none()
+                && let Some(stays) = stays(at, size.into())
+            {
+                if stays {
+                    continue;
+                }
+                self.lost = Some(Lost::Broken(op.pc));
+                return;
+            }
             let broken = match *event {
                 Event::Write(at, size, _) => {
                     // `z.setprop` writes to a property that it names.
@@ -1091,11 +1212,12 @@ impl<'a> Shadow<'a> {
                         .collect();
                     // A base that comes from a place can write there.
                     let own = |place: &u32| {
-                        through(at)
-                            .iter()
-                            .flatten()
-                            .flatten()
-                            .any(|&from| self.module.place(from.into()) == Some(*place))
+                        through(at).iter().flatten().flatten().any(|&from| {
+                            match from.checked_sub(DATA) {
+                                Some(_) => self.module.same(from, *place),
+                                None => self.module.place(from) == Some(*place),
+                            }
+                        })
                     };
                     match op.name.as_str() {
                         _ if hit.is_empty() => None,
@@ -1363,7 +1485,16 @@ impl<'a> Shadow<'a> {
             "z.dispatch" if x[0] == 0 => result = Some(0),
             "z.dispatch" => {
                 let address = story.layout().routine(x[0]);
-                let Some(&function) = self.module.addresses.get(&address) else {
+                let function = self.module.addresses.get(&address);
+                if let Some(targets) = &op.fact.targets {
+                    let found = op.fact.assumes.iter().any(|a| a == "FOUND");
+                    let held = function.map_or(found, |&function| {
+                        targets.contains(&self.module.functions[function].name)
+                    });
+                    assert!(held, "{}: {address} is no target", op.pc);
+                    self.held += 1;
+                }
+                let Some(&function) = function else {
                     self.lost = Some(Lost::Routine(address));
                     return;
                 };

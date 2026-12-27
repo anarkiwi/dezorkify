@@ -246,11 +246,17 @@ fn the_time_does_not_depend_on_how_far_a_story_counts() {
         ("z.loadw %table[%some]", "z.storew %b, %table[%some]"),
         ("z.loadw %data[%one]", "z.setprop %one[%five], %b"),
     ] {
-        counts(get, set);
+        counts(get, set, false);
     }
 }
 
-fn counts(get: &str, set: &str) {
+/// Values in memory whose addresses are not known have tests that say nothing of the counter.
+#[test]
+fn the_time_does_not_depend_on_the_tests_of_other_values() {
+    counts("z.loadw %place[%one]", "z.storew %b, %place[%one]", true);
+}
+
+fn counts(get: &str, set: &str, tests: bool) {
     let blocks = 1000;
     // Object 1 has 0 as property 5, a word.
     let mut bytes = [0; 140];
@@ -265,12 +271,22 @@ fn counts(get: &str, set: &str) {
         %last = arith.constant 30000 : i16
         %table = arith.constant 1000 : i16
         %data = arith.constant 135 : i16
+        %place = arith.addi %table, %one : i16
         %some = z.random %five
         cf.br ^b0
         ",
     );
     for n in 0..blocks {
-        text += &format!("^b{n}:\n%n{n} = {get}\ncf.br ^b{}\n", n + 1);
+        text += &format!("^b{n}:\n%n{n} = {get}\n");
+        if tests {
+            text += &format!(
+                "%k{n} = arith.constant {} : i16
+                %v{n} = z.loadw %n{n}[%five]
+                %t{n} = arith.cmpi eq, %v{n}, %k{n} : i16\n",
+                20 * n
+            );
+        }
+        text += &format!("cf.br ^b{}\n", n + 1);
     }
     text += &format!(
         "^b{blocks}:
@@ -450,6 +466,29 @@ fn a_property_that_is_written_by_an_address_is_named() {
         &[0xe2, 0x97, 0, 0, 77, load, 0x1f, high, low, 0, 21, 0xb0],
     ];
     assert_eq!(opened("a property by its address", &story, &code), [9]);
+}
+
+/// An access through the address of a property is assumed to stay in its data.
+#[test]
+fn an_access_that_leaves_the_data_of_a_property_is_named() {
+    let story = room_for_code();
+    let objects = Story::new(story.clone()).unwrap().objects().unwrap();
+    let mut all = objects
+        .iter()
+        .zip(1..)
+        .flat_map(|(o, n)| o.properties.iter().map(move |p| (n, p)));
+    let (object, property) = all.find(|(_, p)| p.data.len() >= 4).unwrap();
+    let last = (property.data.len() / 2) as u8 - 1;
+    for (index, open) in [(last, vec![]), (last + 1, vec![4])] {
+        // get_prop_addr object property -> sp
+        let at = [0x12, object, property.id, 0];
+        // loadw sp index -> g05; rtrue
+        let read = [&at[..], &[0xcf, 0x9f, 0, index, 21, 0xb0]];
+        assert_eq!(opened("a load", &story, &read), open);
+        // storew sp index 7; rtrue
+        let write = [&at[..], &[0xe1, 0x97, 0, index, 7, 0xb0]];
+        assert_eq!(opened("a store", &story, &write), open);
+    }
 }
 
 /// What is read from a table is written through something that is assumed to be apart from it: an

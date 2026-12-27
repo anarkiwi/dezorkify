@@ -224,7 +224,7 @@ func.func @start() -> i16 {
   %head = arith.constant 12 : i16
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<12>, #z.numbers<12>]}
   %0 = z.loadw %head[%head]
-  // CHECK: z.dispatch{{.*}}{z.assumes = ["REFERRED"], z.in = [unit, #z.numbers<5>], z.out = [#z.numbers<0, 5>]}
+  // CHECK: z.dispatch{{.*}} [] {z.assumes = ["REFERRED"], z.in = [unit, #z.numbers<5>], z.out = [#z.numbers<0, 5>]}
   // PROVEN: z.dispatch{{.*}}{z.assumes = ["FOUND"], z.in = [unit, #z.numbers<5>], z.out = [#z.numbers<0, 5>]}
   %1 = z.dispatch %0(%five) []
   // CHECK: z.get 16{{.*}}{z.out = [#z.numbers<5>]}
@@ -236,7 +236,7 @@ func.func @start() -> i16 {
   %5 = arith.cmpi eq, %4, %five : i16
   cf.cond_br %5, ^call(%named : i16), ^call(%zero : i16)
 ^call(%6: i16):
-  // CHECK: z.dispatch{{.*}}{z.in = [#z.numbers<0, 1000>], z.out = [#z.numbers<0, 5>]}
+  // CHECK: z.dispatch{{.*}} [@named] complete {z.in = [#z.numbers<0, 1000>], z.out = [#z.numbers<0, 5>]}
   %7 = z.dispatch %6() []
   // CHECK: return{{.*}}{z.in = [#z.numbers<0, 5>]}
   return %7 : i16
@@ -274,7 +274,7 @@ module attributes {z.version = 3 : i32, z.entry = @start,
 // PROVEN-LABEL: func.func @start
 func.func @start() -> i16 {
   %absent = arith.constant 1001 : i16
-  // CHECK: z.dispatch{{.*}}{z.assumes = ["FOUND"], z.in = [#z.numbers<1001>]}
+  // CHECK: z.dispatch{{.*}} [] complete {z.assumes = ["FOUND"], z.in = [#z.numbers<1001>]}
   %0 = z.dispatch %absent() []
   // CHECK: return{{.*}}{z.never}
   return %0 : i16
@@ -1711,5 +1711,374 @@ func.func @start() -> i16 {
   // PROVEN: z.get 17{{[^{]*$}}
   %1 = z.get 17
   return %1 : i16
+}
+}
+
+// -----
+
+// Dispatches to more routines than a set has numbers of other kinds. Those to the
+// same routines have the same facts, and one of numbers that are no routines is
+// open.
+// CHECK: module attributes {z.assumes = ["LEGAL", "REFERRED"],
+// PROVEN: module attributes {z.assumes = ["LEGAL", "FOUND"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 64 : i32, z.static_end = 134 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 232, 3, 233,
+        3, 234, 3, 235, 3, 236, 3, 237, 3, 238, 3, 239, 3, 240, 3, 241, 3,
+        242, 3, 243, 3, 244, 3, 245, 3, 246, 3, 247, 3, 248, 0, 0, 11, 184,
+        11, 191, 11, 212, 11, 247, 12, 40, 12, 103, 12, 180, 13, 15, 13, 120,
+        13, 239, 14, 116, 15, 7, 15, 168, 16, 87, 17, 20, 17, 223, 18, 184]> : tensor<134xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %all = arith.constant 18 : i16
+  %some = arith.constant 17 : i16
+  %table = arith.constant 62 : i16
+  %others = arith.constant 98 : i16
+  %n = z.random %all
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016>]}
+  %0 = z.loadw %table[%n]
+  // CHECK: z.dispatch{{.*}} [@r0, @r1, @r2, @r3, @r4, @r5, @r6, @r7, @r8, @r9, @r10, @r11, @r12, @r13, @r14, @r15, @r16] complete {z.in = [#z.numbers<0, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016>, #z.numbers<1>], z.out = [#z.numbers<0, 1, 2, 9>]}
+  %1 = z.dispatch %0(%one) []
+  %m = z.random %all
+  %2 = z.loadw %table[%m]
+  // CHECK: z.dispatch{{.*}} complete {{{.*}}z.out = [#z.numbers<0, 1, 2, 9>]}
+  %3 = z.dispatch %2(%two) []
+  %k = z.random %two
+  %4 = z.loadw %table[%k]
+  // CHECK: z.dispatch{{.*}} [@r0, @r1] complete {{{.*}}z.out = [#z.numbers<1, 2>]}
+  %5 = z.dispatch %4(%two) []
+  %6 = arith.cmpi eq, %1, %3 : i16
+  cf.cond_br %6, ^open, ^end
+^open:
+  %j = z.random %some
+  %7 = z.loadw %others[%j]
+  // CHECK: z.dispatch{{.*}} [] {z.assumes = ["REFERRED"]
+  %8 = z.dispatch %7(%two) []
+  return %8 : i16
+^end:
+  return %5 : i16
+}
+func.func @r0(%a: i16) -> i16 attributes {z.address = 2000 : i32} {
+  return %a : i16
+}
+func.func @r1(%a: i16) -> i16 attributes {z.address = 2002 : i32} {
+  return %a : i16
+}
+func.func @r2(%a: i16) -> i16 attributes {z.address = 2004 : i32} {
+  return %a : i16
+}
+func.func @r3(%a: i16) -> i16 attributes {z.address = 2006 : i32} {
+  return %a : i16
+}
+func.func @r4(%a: i16) -> i16 attributes {z.address = 2008 : i32} {
+  return %a : i16
+}
+func.func @r5(%a: i16) -> i16 attributes {z.address = 2010 : i32} {
+  return %a : i16
+}
+func.func @r6(%a: i16) -> i16 attributes {z.address = 2012 : i32} {
+  return %a : i16
+}
+func.func @r7(%a: i16) -> i16 attributes {z.address = 2014 : i32} {
+  return %a : i16
+}
+func.func @r8(%a: i16) -> i16 attributes {z.address = 2016 : i32} {
+  return %a : i16
+}
+func.func @r9(%a: i16) -> i16 attributes {z.address = 2018 : i32} {
+  return %a : i16
+}
+func.func @r10(%a: i16) -> i16 attributes {z.address = 2020 : i32} {
+  return %a : i16
+}
+func.func @r11(%a: i16) -> i16 attributes {z.address = 2022 : i32} {
+  return %a : i16
+}
+func.func @r12(%a: i16) -> i16 attributes {z.address = 2024 : i32} {
+  return %a : i16
+}
+func.func @r13(%a: i16) -> i16 attributes {z.address = 2026 : i32} {
+  return %a : i16
+}
+func.func @r14(%a: i16) -> i16 attributes {z.address = 2028 : i32} {
+  return %a : i16
+}
+func.func @r15(%a: i16) -> i16 attributes {z.address = 2030 : i32} {
+  return %a : i16
+}
+func.func @r16(%a: i16) -> i16 attributes {z.address = 2032 : i32} {
+  %nine = arith.constant 9 : i16
+  return %nine : i16
+}
+}
+
+// -----
+
+// A byte in a table grows with a sum of it, no further than a byte goes.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %table = arith.constant 64 : i16
+  cf.br ^step
+^step:
+  %0 = z.loadb %table[%zero]
+  // CHECK: arith.addi{{.*}}z.out = [#z.range<1 to 256 by 1>]}
+  // PROVEN: arith.addi{{.*}}z.out = [#z.range<1 to 256 by 1>]}
+  %1 = arith.addi %0, %one : i16
+  z.storeb %1, %table[%zero]
+  %2 = arith.cmpi eq, %1, %zero : i16
+  cf.cond_br %2, ^end, ^step
+^end:
+  return %1 : i16
+}
+}
+
+// -----
+
+// The data of a property of two objects, which has two words and one. An access
+// stays in it.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 101, 1, 2, 3, 4, 0, 0, 37, 0, 9, 0, 0, 40, 0,
+        50]> : tensor<160xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %head = arith.constant 12 : i16
+  %any = z.random %two
+  %at = z.propaddr %any[%five]
+  // CHECK: z.loadw{{.*}}{z.assumes = ["TABLES", "BOUNDS"], z.from = [#z.numbers<65541>, unit], {{.*}}z.out = [#z.numbers<772>]}
+  // PROVEN: z.loadw{{.*}}, #z.numbers<1>]}
+  %0 = z.loadw %at[%one]
+  %index = z.loadw %head[%head]
+  // CHECK: z.loadw{{.*}}z.in = [#z.numbers<146, 153>, unit], z.out = [#z.numbers<9, 258, 772>]}
+  %1 = z.loadw %at[%index]
+  // The data of the other object is at an odd distance, where no word is.
+  %first = z.propaddr %one[%five]
+  %inner = arith.addi %first, %two : i16
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<258, 772>]}
+  %5 = z.loadw %inner[%index]
+  %2 = arith.cmpi eq, %index, %one : i16
+  cf.cond_br %2, ^short, ^end
+^short:
+  %3 = z.propaddr %two[%five]
+  // CHECK: z.loadw{{.*}}z.from = [#z.numbers<65541>, unit], z.in = [#z.numbers<153>, #z.numbers<1>]}
+  %4 = z.loadw %3[%one]
+  // CHECK: return{{.*}}{z.never}
+  return %4 : i16
+^end:
+  return %1 : i16
+}
+}
+
+// -----
+
+// A write there goes to all of the data and to nothing else.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 101, 1, 2, 3, 4, 0, 0, 37, 0, 9, 0, 0, 40, 0,
+        50]> : tensor<160xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %value = arith.constant 1000 : i16
+  %table = arith.constant 156 : i16
+  %head = arith.constant 12 : i16
+  z.set 16, %seven
+  %any = z.random %two
+  %at = z.propaddr %any[%five]
+  %index = z.loadw %head[%head]
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<65541>, unit], z.assumes = ["TABLES", "BOUNDS"]
+  z.storew %value, %at[%index]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<772, 1000>]}
+  %0 = z.loadw %at[%one]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<258, 1000>]}
+  %1 = z.prop %one[%five]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<40>]}
+  %2 = z.loadw %table[%zero]
+  // CHECK: z.get{{.*}}z.out = [#z.numbers<7>]}
+  %3 = z.get 16
+  return %3 : i16
+}
+}
+
+// -----
+
+// Without a start that is known a write goes to each place of the data, and a
+// value that is computed from two tables is in either.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 101, 1, 2, 3, 4, 0, 0, 37, 0, 9, 0, 0, 40, 0,
+        50]> : tensor<160xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %value = arith.constant 1000 : i16
+  %table = arith.constant 156 : i16
+  %next = arith.constant 158 : i16
+  %head = arith.constant 12 : i16
+  %at = z.propaddr %one[%five]
+  %index = z.loadw %head[%head]
+  // A product is no address.
+  %offset = arith.muli %index, %two : i16
+  %moved = arith.addi %at, %offset : i16
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<65541>, unit], z.assumes = ["TABLES", "BOUNDS"]
+  z.storew %value, %moved[%zero]
+  // CHECK: z.loadw{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<146>, #z.numbers<1>]}
+  %0 = z.loadw %at[%one]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<40>]}
+  %1 = z.loadw %table[%zero]
+  %test = arith.cmpi eq, %index, %one : i16
+  cf.cond_br %test, ^to(%next : i16), ^to(%at : i16)
+^to(%base: i16):
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<158, 65541>, unit], z.assumes = ["BOUNDS"]
+  z.storew %value, %base[%index]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<40>]}
+  %2 = z.loadw %table[%zero]
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<158>, #z.numbers<0>]}
+  %3 = z.loadw %next[%zero]
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<2>, #z.numbers<5>]}
+  %4 = z.prop %two[%five]
+  return %1 : i16
+}
+}
+
+// -----
+
+// A base that comes from the data of a property and from another table, without a
+// start that is known. An address in the data is of the same table.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES", "BOUNDS"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 101, 1, 2, 3, 4, 0, 0, 37, 0, 9, 0, 0, 40, 0,
+        50]> : tensor<160xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %value = arith.constant 1000 : i16
+  %inside = arith.constant 148 : i16
+  %table = arith.constant 156 : i16
+  %next = arith.constant 158 : i16
+  %head = arith.constant 12 : i16
+  z.set 16, %seven
+  %at = z.propaddr %one[%five]
+  %index = z.loadw %head[%head]
+  %offset = arith.muli %index, %two : i16
+  %moved = arith.addi %at, %offset : i16
+  %test = arith.cmpi eq, %index, %one : i16
+  cf.cond_br %test, ^to(%next : i16), ^to(%moved : i16)
+^to(%base: i16):
+  // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<158, 65541>, unit], z.assumes = ["BOUNDS"]
+  z.storew %value, %base[%zero]
+  // CHECK: z.loadb{{.*}}z.out = [#z.range<0 to 255 by 1>]}
+  %0 = z.loadb %inside[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<40>]}
+  %1 = z.loadw %table[%zero]
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<2>, #z.numbers<5>]}
+  %2 = z.prop %two[%five]
+  // CHECK: z.get{{.*}}z.out = [#z.numbers<7>]}
+  %3 = z.get 16
+  return %3 : i16
+}
+}
+
+// -----
+
+// The data of more objects than a set has other numbers. Each access is from the
+// start of the data of one of them.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 32, 0, 0, 0,
+        0, 0, 0, 0, 1, 39, 0, 0, 0, 0, 0, 0, 0, 1, 46, 0, 0, 0, 0, 0, 0, 0, 1,
+        53, 0, 0, 0, 0, 0, 0, 0, 1, 60, 0, 0, 0, 0, 0, 0, 0, 1, 67, 0, 0, 0,
+        0, 0, 0, 0, 1, 74, 0, 0, 0, 0, 0, 0, 0, 1, 81, 0, 0, 0, 0, 0, 0, 0, 1,
+        88, 0, 0, 0, 0, 0, 0, 0, 1, 95, 0, 0, 0, 0, 0, 0, 0, 1, 102, 0, 0, 0,
+        0, 0, 0, 0, 1, 109, 0, 0, 0, 0, 0, 0, 0, 1, 116, 0, 0, 0, 0, 0, 0, 0,
+        1, 123, 0, 0, 0, 0, 0, 0, 0, 1, 130, 0, 0, 0, 0, 0, 0, 0, 1, 137, 0,
+        0, 0, 0, 0, 0, 0, 1, 144, 0, 0, 0, 0, 0, 0, 0, 1, 151, 0, 101, 0, 0,
+        0, 7, 0, 0, 101, 0, 1, 0, 8, 0, 0, 101, 0, 2, 0, 7, 0, 0, 101, 0, 3,
+        0, 8, 0, 0, 101, 0, 4, 0, 7, 0, 0, 101, 0, 5, 0, 8, 0, 0, 101, 0, 6,
+        0, 7, 0, 0, 101, 0, 7, 0, 8, 0, 0, 101, 0, 8, 0, 7, 0, 0, 101, 0, 9,
+        0, 8, 0, 0, 101, 0, 10, 0, 7, 0, 0, 101, 0, 11, 0, 8, 0, 0, 101, 0,
+        12, 0, 7, 0, 0, 101, 0, 13, 0, 8, 0, 0, 101, 0, 14, 0, 7, 0, 0, 101,
+        0, 15, 0, 8, 0, 0, 101, 0, 16, 0, 7, 0, 0, 101, 0, 17, 0, 8, 0]> : tensor<414xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %all = arith.constant 18 : i16
+  %any = z.random %all
+  %at = z.propaddr %any[%five]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<7, 8>]}
+  %0 = z.loadw %at[%one]
+  return %0 : i16
 }
 }

@@ -25,6 +25,15 @@ Objects::Objects(ArrayRef<char> bytes, int version)
       return;
     }
   }
+  for (std::vector<Data> &all : parts) {
+    llvm::sort(all, [](const Data &a, const Data &b) {
+      return a.address < b.address;
+    });
+    all.erase(
+        llvm::unique(all, [](const Data &a,
+                             const Data &b) { return a.address == b.address; }),
+        all.end());
+  }
   for (const Cell &cell : cells)
     places[{cell.object, cell.number}] = &cell;
 }
@@ -36,6 +45,7 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
   bool old = version == 3;
   int base = wordAt(0x0a), size = old ? 9 : 14, end = bytes.size();
   defaults = old ? 31 : 63;
+  parts.resize(defaults + 1);
   int first = base + 2 * defaults;
   if (base < Header || first >= end)
     return false;
@@ -74,6 +84,7 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
         return false;
       if (number < before) {
         cells.push_back({at, std::min(length, 2), count, number});
+        parts[number].push_back({at, length});
         before = number;
       }
       at += length;
@@ -117,7 +128,21 @@ Any Objects::address(Sets &sets, Any objects, int number) {
   each(objects, number, [&](const Cell *cell) {
     all.push_back(cell ? int16_t(cell->address) : 0);
   });
-  return made = sets.of(all);
+  return made = sets.of(all, sets.of(DataOf + number, nullptr));
+}
+
+const Objects::Data *Objects::startingAt(int number, int address) const {
+  auto *found = llvm::partition_point(
+      data(number), [&](const Data &data) { return data.address < address; });
+  return found != data(number).end() && found->address == address ? found
+                                                                  : nullptr;
+}
+
+bool Objects::isIn(int number, int address) const {
+  auto *after = llvm::partition_point(
+      data(number), [&](const Data &data) { return data.address <= address; });
+  return after != data(number).begin() &&
+         address < std::prev(after)->address + std::prev(after)->size;
 }
 
 Any Objects::written(Sets &sets, Any objects, int number, Any value) {

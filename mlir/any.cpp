@@ -11,13 +11,13 @@ void Numbers::profile(FoldingSetNodeID &id, const Numbers &n) {
   id.AddInteger(n.high);
   id.AddInteger(n.stride);
   id.AddPointer(n.from);
-  for (int number : n.few)
+  for (int number : n.all())
     id.AddInteger(number);
 }
 
 bool Numbers::contains(int number) const {
-  if (!few.empty())
-    return llvm::binary_search(few, number);
+  if (!all().empty())
+    return llvm::binary_search(all(), number);
   return low <= number && number <= high && (number - low) % stride == 0;
 }
 
@@ -28,6 +28,7 @@ Any Sets::unique(Numbers numbers) {
   if (Any found = sets.FindNodeOrInsertPos(id, place))
     return found;
   numbers.few = numbers.few.copy(memory);
+  numbers.many = numbers.many.copy(memory);
   auto *made = new (memory) Numbers(numbers);
   sets.InsertNode(made, place);
   return made;
@@ -79,6 +80,10 @@ Any Sets::of(ArrayRef<int> numbers, Any from) {
     made.stride = std::gcd(made.stride, number - made.low);
   if (sorted.size() <= Few)
     made.few = sorted;
+  else if (llvm::count_if(sorted, [&](int number) {
+             return !addresses.contains(number);
+           }) <= int(Few))
+    made.many = sorted;
   made.from = from;
   return unique(made);
 }
@@ -111,9 +116,9 @@ Any Sets::join(Any a, Any b) {
   if (Any made = joins.lookup({a, b}))
     return made;
   Any from = joinFrom(a->from, b->from);
-  if (!a->few.empty() && !b->few.empty()) {
-    SmallVector<int> both(a->few);
-    both.append(b->few.begin(), b->few.end());
+  if (!a->all().empty() && !b->all().empty()) {
+    SmallVector<int> both(a->all());
+    both.append(b->all().begin(), b->all().end());
     return joins[{a, b}] = of(both, from);
   }
   int stride = std::gcd(std::gcd(a->stride, b->stride), a->low - b->low);
@@ -124,9 +129,9 @@ Any Sets::join(Any a, Any b) {
 Any Sets::clamp(Any a, int low, int high) {
   if (!a || (low <= a->low && a->high <= high))
     return a;
-  if (!a->few.empty())
+  if (!a->all().empty())
     return of(to_vector(llvm::make_filter_range(
-                  a->few, [&](int n) { return low <= n && n <= high; })),
+                  a->all(), [&](int n) { return low <= n && n <= high; })),
               a->from);
   if (low > a->low)
     low += (a->stride - (low - a->low) % a->stride) % a->stride;
@@ -139,11 +144,11 @@ Any Sets::meet(Any a, Any b) {
   if (a == b || !a || !b)
     return a == b ? a : nullptr;
   Any from = a->from == anywhere ? b->from : a->from;
-  if (a->few.empty() && !b->few.empty())
+  if (a->all().empty() && !b->all().empty())
     std::swap(a, b);
-  if (!a->few.empty())
+  if (!a->all().empty())
     return of(to_vector(llvm::make_filter_range(
-                  a->few, [&](int n) { return b->contains(n); })),
+                  a->all(), [&](int n) { return b->contains(n); })),
               from);
   if (a->stride < b->stride)
     std::swap(a, b);
@@ -153,9 +158,9 @@ Any Sets::meet(Any a, Any b) {
 Any Sets::without(Any a, int number) {
   if (!a || !a->contains(number))
     return a;
-  if (!a->few.empty())
+  if (!a->all().empty())
     return of(to_vector(llvm::make_filter_range(
-                  a->few, [&](int n) { return n != number; })),
+                  a->all(), [&](int n) { return n != number; })),
               a->from);
   if (number == a->low)
     return clamp(a, a->low + 1, a->high);

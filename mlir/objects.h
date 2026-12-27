@@ -22,6 +22,10 @@ public:
   struct Cell {
     int address, size, object, number;
   };
+  /// The data of a property.
+  struct Data {
+    int address, size;
+  };
 
   Objects(llvm::ArrayRef<char> bytes, int version);
 
@@ -32,10 +36,18 @@ public:
 
   /// What the file gives for a property of these objects.
   Any value(Sets &sets, Any objects, int number);
-  /// The address of its data, or 0 for an object that has none.
+  /// The address of its data, or 0 for an object that has none. It comes from
+  /// the data of the property.
   Any address(Sets &sets, Any objects, int number);
   /// What a property can be after a value was written to that of one of them.
   Any written(Sets &sets, Any objects, int number, Any value);
+
+  /// The data of all properties with a number, by address.
+  llvm::ArrayRef<Data> data(int number) const { return parts[number]; }
+  /// The data that starts at an address, or null.
+  const Data *startingAt(int number, int address) const;
+  /// Whether an address is in the data of a property with the number.
+  bool isIn(int number, int address) const;
 
   /// The cells that have a byte from one address to another.
   llvm::ArrayRef<Cell> within(int low, int high) const;
@@ -59,6 +71,8 @@ private:
   llvm::ArrayRef<char> bytes;
   /// By address.
   std::vector<Cell> cells;
+  /// By number.
+  std::vector<std::vector<Data>> parts;
   llvm::DenseMap<std::pair<int, int>, const Cell *> places;
   llvm::BitVector shape, entry;
   llvm::DenseMap<std::pair<Any, int>, Any> values, addresses;
