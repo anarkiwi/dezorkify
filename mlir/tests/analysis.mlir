@@ -1067,7 +1067,7 @@ func.func @start() -> i16 {
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1, 2, 3, 500>]}
   %2 = z.loadw %table[%index]
   // The high byte of a word that is written, and the low one.
-  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<64>, #z.numbers<2>], z.out = [#z.range<0 to 255 by 1>]}
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 1>]}
   %3 = z.loadb %table[%two]
   // CHECK: z.loadb{{.*}}z.out = [#z.numbers<2, 244>]}
   %4 = z.loadb %table[%three]
@@ -1684,6 +1684,79 @@ func.func @start() -> i16 {
   // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<72>, #z.numbers<0>], z.out = [#z.range<0 to 255 by 1>]}
   %1 = z.loadb %to[%zero]
   return %0 : i16
+}
+}
+
+// -----
+
+// A copy writes what its source can hold, and a clear writes 0. Both keep words
+// whole if they have a whole number of them. A copy forwards can part them.
+// CHECK: module attributes
+// PROVEN: module attributes
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.dynamic_end = 136 : i32, z.static_end = 136 : i32,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0,
+        0, 0, 9, 0, 9, 0, 0, 0, 0, 7, 7, 7, 7, 0, 0, 0, 0, 0, 5, 0, 5, 0, 0, 0,
+        0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 6, 0, 0, 0, 0, 0,
+        0, 0, 11, 0, 12, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]> : tensor<136xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %three = arith.constant 3 : i16
+  %four = arith.constant 4 : i16
+  %back = arith.constant -4 : i16
+  %from = arith.constant 64 : i16
+  %copied = arith.constant 72 : i16
+  %odd = arith.constant 80 : i16
+  %cleared = arith.constant 88 : i16
+  %over = arith.constant 96 : i16
+  %next = arith.constant 97 : i16
+  %in = arith.constant 98 : i16
+  %first = arith.constant 120 : i16
+  %second = arith.constant 122 : i16
+  %third = arith.constant 124 : i16
+  z.copy %from, %copied, %four
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<9, 258, 772>]}
+  %0 = z.loadw %copied[%one]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 1, 3>]}
+  %1 = z.loadb %copied[%zero]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<2, 4, 9>]}
+  %2 = z.loadb %copied[%one]
+  z.copy %odd, %zero, %three
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 7>]}
+  %3 = z.loadb %odd[%two]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<7>]}
+  %4 = z.loadb %odd[%three]
+  // CHECK: z.loadw %{{[^ ]*}} {z.in = [#z.numbers<80>, #z.numbers<1>]}
+  %5 = z.loadw %odd[%one]
+  z.copy %cleared, %zero, %back
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 5>]}
+  %6 = z.loadw %cleared[%one]
+  z.copy %over, %next, %back
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<1, 2, 3, 4>]}
+  %7 = z.loadb %in[%zero]
+  // CHECK: z.loadw %{{[^ ]*}} {z.in = [#z.numbers<98>, #z.numbers<0>]}
+  %8 = z.loadw %in[%zero]
+  z.copy %from, %first, %two
+  // CHECK: z.get 16 {{{.*}}z.out = [#z.numbers<258>]}
+  %9 = z.get 16
+  %any = z.random %two
+  %some = arith.subi %any, %one : i16
+  %size = arith.muli %some, %two : i16
+  z.copy %from, %second, %size
+  // CHECK: z.get 17 {{{.*}}z.out = [#z.numbers<12, 258>]}
+  %10 = z.get 17
+  %to = arith.muli %some, %cleared : i16
+  z.copy %third, %to, %two
+  // CHECK: z.get 18 {{{.*}}z.out = [#z.numbers<0, 13>]}
+  %11 = z.get 18
+  return %zero : i16
 }
 }
 

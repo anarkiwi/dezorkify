@@ -346,6 +346,11 @@ impl Module {
             let (indices, width) = match fact.name.as_str() {
                 "z.loadw" => (fact.operands[1].values(), 2),
                 "z.loadb" => (fact.operands[1].values(), 1),
+                "z.copy" => {
+                    let sizes = fact.operands[2].values().into_iter();
+                    let most = sizes.map(|n| (n as i16).unsigned_abs()).max();
+                    ((0..most.unwrap()).collect(), 1)
+                }
                 _ => (vec![0], 1),
             };
             let bounds = fact.assumes.iter().any(|a| a == "BOUNDS");
@@ -1148,14 +1153,17 @@ impl<'a> Shadow<'a> {
             areas.iter().any(holds)
         };
         for (place, value) in values.iter().enumerate() {
-            let (index, width) = match op.name.as_str() {
-                "z.loadw" => (values[1], 2),
+            // How far its first cell is, and how many bytes it reads.
+            let (far, size) = match op.name.as_str() {
+                "z.loadw" => (values[1].wrapping_mul(2), 2),
                 "z.loadb" => (values[1], 1),
+                "z.copy" if values[1] == 0 => (0, 0),
+                "z.copy" => (0, (values[2] as i16).unsigned_abs()),
                 _ => (0, 1),
             };
-            let at = value.wrapping_add(index.wrapping_mul(width));
-            let left = within(place, &op.fact.from);
-            if left.is_some_and(|areas| !is_in(&areas, at.into(), width.into())) {
+            let at = value.wrapping_add(far);
+            let left = within(place, &op.fact.from).filter(|_| size > 0);
+            if left.is_some_and(|areas| !is_in(&areas, at.into(), size.into())) {
                 self.lost = Some(Lost::Broken(op.pc));
                 return;
             }

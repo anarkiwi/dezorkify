@@ -287,8 +287,45 @@ CHANGES = [
     (
         "a copy has the size that it can say",
         ANALYSIS,
-        "bool open = sets.with(in[2]",
-        "bool open = false && sets.with(in[2]",
+        "bool open = sets.with(sizes",
+        "bool open = false && sets.with(sizes",
+    ),
+    ("a clear writes anything", ANALYSIS, "clears ? sets.of(0)", "clears ? sets.all"),
+    (
+        "a copy says nothing of its source",
+        ANALYSIS,
+        "load(op, 0, in[0], cells, width);",
+        "sets.all;",
+    ),
+    (
+        "a copy forwards keeps words whole",
+        ANALYSIS,
+        "isEven && (clears || sizes->low >= 0)",
+        "isEven",
+    ),
+    (
+        "a size is a number of words",
+        ANALYSIS,
+        "sizes->low % 2 == 0 && sizes->stride % 2 == 0;",
+        "true;",
+    ),
+    (
+        "a copy always writes",
+        ANALYSIS,
+        "sure && sizes->low == sizes->high",
+        "sure",
+    ),
+    (
+        "a copy that can be a clear is none",
+        ANALYSIS,
+        "write(0, in[0], !to);",
+        "write(0, in[0], true);",
+    ),
+    (
+        "the high byte is the low one",
+        ANALYSIS,
+        "isHigh ? sets.high(value)",
+        "isHigh ? sets.low(value, 1)",
     ),
     ("a range of numbers is all variables", ANALYSIS, "in[0]->contains(n);", "true;"),
     (
