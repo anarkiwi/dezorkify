@@ -235,27 +235,42 @@ fn published_stories_pass() {
     }
 }
 
-/// A counter goes to a constant that is far away, before many blocks that depend on it.
+/// A counter in a global or a property goes to a constant that is far away, before many blocks that
+/// depend on it.
 #[test]
 fn the_time_does_not_depend_on_how_far_a_story_counts() {
+    for (get, set) in [
+        ("z.get 20", "z.set 20"),
+        ("z.prop %one[%five]", "z.setprop %one[%five]"),
+    ] {
+        counts(get, set);
+    }
+}
+
+fn counts(get: &str, set: &str) {
     let blocks = 1000;
-    let mut text = String::from(
-        "module attributes {z.entry = @f, z.version = 3 : i32,
-        z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
-        func.func @f() -> i16 {
+    // Object 1 has 0 as property 5, a word.
+    let mut bytes = [0; 140];
+    (bytes[0], bytes[11], bytes[12]) = (3, 64, 1);
+    (bytes[134], bytes[136]) = (135, 37);
+    let mut text = format!(
+        "module attributes {{z.entry = @f, z.version = 3 : i32,
+        z.bytes = dense<{bytes:?}> : tensor<140xi8>}} {{
+        func.func @f() -> i16 {{
         %one = arith.constant 1 : i16
+        %five = arith.constant 5 : i16
         %last = arith.constant 30000 : i16
         cf.br ^b0
         ^b0:
-        %a = z.get 20
+        %a = {get}
         %b = arith.addi %a, %one : i16
-        z.set 20, %b
+        {set}, %b
         %c = arith.cmpi eq, %b, %last : i16
         cf.br ^b1
         ",
     );
     for n in 1..=blocks {
-        text += &format!("^b{n}:\n%n{n} = z.get 20\ncf.br ^b{}\n", n + 1);
+        text += &format!("^b{n}:\n%n{n} = {get}\ncf.br ^b{}\n", n + 1);
     }
     text += &format!(
         "^b{}:\ncf.cond_br %c, ^end, ^b0\n^end:\nreturn %b : i16\n}}\n}}\n",
@@ -356,6 +371,41 @@ fn an_assumption_that_is_broken_is_named() {
     let story = Story::new(bytes).unwrap();
     let (_, open) = hold("a store", &story, true, 100, &LINES);
     assert_eq!(open, [start as u32 + 9].into());
+}
+
+/// A store through an address from a table writes to a property that is read by its number.
+#[test]
+fn a_property_that_is_written_by_an_address_is_named() {
+    let form = make::forms(5)[0];
+    let (mut bytes, _) = make::single(5, form, 2, make::Way::Locals, 0, true);
+    let objects = Story::new(bytes.clone()).unwrap().objects().unwrap();
+    let property = &objects[0].properties[0];
+    bytes[make::TABLES..make::TABLES + 2].copy_from_slice(&(property.address as u16).to_be_bytes());
+    let table = (make::TABLES as u16).to_be_bytes();
+    // loadw table 0 -> sp; storeb sp 0 77; get_prop 1 property -> g05; rtrue
+    let code = [
+        0xcf,
+        0x1f,
+        table[0],
+        table[1],
+        0,
+        0,
+        0xe2,
+        0x97,
+        0,
+        0,
+        77,
+        0x11,
+        1,
+        property.id,
+        21,
+        0xb0,
+    ];
+    let start = make::SINGLE + 1;
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    let story = Story::new(bytes).unwrap();
+    let (_, open) = hold("a property", &story, true, 100, &LINES);
+    assert_eq!(open, [start as u32 + 6].into());
 }
 
 /// The stories of the manifest, and those whose paths are in `Z_STORIES`.

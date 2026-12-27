@@ -16,6 +16,7 @@ LIFT = Path("src/pcode.rs")
 SHOW = Path("src/pcode/show.rs")
 ANALYSIS = Path("mlir/analyze.cpp")
 SETS = Path("mlir/any.cpp")
+OBJECTS = Path("mlir/objects.cpp")
 DIALECT = Path("mlir/z.cpp")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -137,6 +138,28 @@ CHANGES = [
     ("no test limits a cycle", ANALYSIS, "llvm::for_each(tests->numbers, bound);", ""),
     ("no value limits a cycle", ANALYSIS, "bound(any->low), bound(any->high);", "(void)any;"),
     ("a step down is one up", ANALYSIS, "down = in[1 - n]->low < 0;", "down = true;"),
+    (
+        "the layout of objects stays",
+        ANALYSIS,
+        "if (objects->isShape(span.low, span.last()))",
+        "if (false)",
+    ),
+    ("no fact needs the layout", ANALYSIS, "set(&Program::shaped);", ""),
+    (
+        "what is written to a property is lost",
+        ANALYSIS,
+        "read<Known>(getLatticeAnchor<Property>(number))->any",
+        "nullptr",
+    ),
+    ("a part of a property is all of it", ANALYSIS, "other ? sets.all : value", "value"),
+    (
+        "a property is in no cycle",
+        ANALYSIS,
+        "node(set.getValue())->far.push_back(place);\n        });\n      } else if (isa<z::Storeb",
+        "(void)place;\n        });\n      } else if (isa<z::Storeb",
+    ),
+    ("a property has no default", OBJECTS, "cell = places.lookup({0, number});", "return;"),
+    ("a byte has two", OBJECTS, "sets.low(value, cell->size)", "value"),
     ("a join keeps the first bound", SETS, "std::max(a->high, b->high)", "a->high"),
     (
         "a quotient has the wrong corner",

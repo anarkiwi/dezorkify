@@ -114,6 +114,8 @@ pub struct Module {
     /// to with `REFERRED`.
     globals: HashSet<u32>,
     referred: HashSet<u32>,
+    /// The bytes of the object tables that facts are about: what `z.prop` reads, and the layout.
+    objects: HashSet<u32>,
 }
 
 impl Module {
@@ -147,6 +149,7 @@ impl Module {
             text: String::new(),
             globals: HashSet::new(),
             referred: HashSet::new(),
+            objects: HashSet::new(),
         };
         for line in lines {
             if let Some(line) = line.strip_prefix("func.func @") {
@@ -202,10 +205,20 @@ impl Module {
         let end = layout.length.min(1 << 16).min(*first) as usize;
         let mut named: HashSet<u16> = (0..end - 1).map(|at| word(bytes, at)).collect();
         let mut variables = HashSet::new();
+        let (mut properties, mut shaped) = (HashSet::new(), false);
         for (name, &number) in &self.names {
             let mut all = facts.routines.remove(name).unwrap();
             let constant = |fact: &Fact| fact.name == "arith.constant" || fact.name == "ub.poison";
             for fact in all.iter().filter(|fact| !fact.never) {
+                let of_property = ["z.prop", "z.propaddr"].contains(&fact.name.as_str());
+                if of_property && !fact.assumes.is_empty() {
+                    shaped = true;
+                    if let ("z.prop", Some(Known::Numbers(numbers))) =
+                        (fact.name.as_str(), fact.operands.get(1))
+                    {
+                        properties.extend(numbers.iter().map(|&n| n as u32));
+                    }
+                }
                 match (fact.name.as_str(), &fact.number, fact.operands.first()) {
                     ("arith.constant", &Some(number), _) => _ = named.insert(number as u16),
                     ("z.get", &Some(number), _) => _ = variables.insert(number as u16),
@@ -235,7 +248,38 @@ impl Module {
         self.globals = variables
             .map(|n| layout.globals + 2 * (u32::from(n) - 16))
             .collect();
+        if shaped {
+            self.objects = self.watched(story, &properties);
+        }
         self.referred = named.into_iter().map(|n| layout.routine(n)).collect();
+    }
+
+    /// The first word of all properties with these numbers, their defaults, and the bytes that say how
+    /// the tables are laid out (S 12).
+    fn watched(&self, story: &Story, numbers: &HashSet<u32>) -> HashSet<u32> {
+        let (defaults, size) = if self.version == 3 { (31, 9) } else { (63, 14) };
+        let base = story.layout().objects;
+        let mut all: HashSet<u32> = numbers
+            .iter()
+            .flat_map(|n| [base + 2 * n - 2, base + 2 * n - 1])
+            .collect();
+        for object in story.objects().unwrap() {
+            let name = base + 2 * defaults + u32::from(object.id) * size - 2;
+            let table = u32::from(word(story.bytes(), name as usize));
+            let mut at = table + 1 + 2 * u32::from(story.bytes()[table as usize]);
+            all.extend([name, name + 1, table]);
+            for property in &object.properties {
+                // One or two bytes have the number and the size.
+                all.extend(at..property.address);
+                let length = property.data.len() as u32;
+                if numbers.contains(&property.id.into()) {
+                    all.extend(property.address..property.address + length.min(2));
+                }
+                at = property.address + length;
+            }
+            all.insert(at);
+        }
+        all
     }
 
     /// How many routines there are, and how many keep variables, by the cause.
@@ -897,8 +941,12 @@ impl<'a> Shadow<'a> {
                         let globals = &self.module.globals;
                         globals.contains(&at) || at > 0 && globals.contains(&(at - 1))
                     });
+                    // `z.setprop` writes to a property that it names.
+                    let mut bytes = at..at + u32::from(size);
+                    let object =
+                        op.name != "z.setprop" && bytes.any(|at| self.module.objects.contains(&at));
                     match op.name.as_str() {
-                        _ if !global => None,
+                        _ if !global && !object => None,
                         _ if interrupt && self.state.caller != 0 => Some(self.state.caller),
                         "z.print" if self.state.stream != 0 => Some(self.state.stream),
                         _ => ["TABLES", "BOUNDS", "NAMED"]

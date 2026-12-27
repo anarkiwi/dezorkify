@@ -1,0 +1,135 @@
+//===- objects.cpp - The object tables of a story file --------------------===//
+
+#include "objects.h"
+#include "llvm/ADT/STLExtras.h"
+
+using namespace llvm;
+using namespace z;
+
+Objects::Objects(ArrayRef<char> bytes, int version)
+    : bytes(bytes), shape(1 << 16) {
+  if (!read(bytes, version)) {
+    cells.clear();
+    return;
+  }
+  llvm::sort(cells, [](const Cell &a, const Cell &b) {
+    return a.address < b.address;
+  });
+  // Objects can share a table, but no other two properties the same bytes.
+  for (size_t n = 1; n < cells.size(); ++n) {
+    const Cell &a = cells[n - 1], &b = cells[n];
+    bool same = a.address == b.address && a.size == b.size &&
+                a.number == b.number && a.object && b.object;
+    if (!same && a.address + a.size > b.address) {
+      cells.clear();
+      return;
+    }
+  }
+  for (const Cell &cell : cells)
+    places[{cell.object, cell.number}] = &cell;
+}
+
+bool Objects::read(ArrayRef<char> bytes, int version) {
+  auto byteAt = [&](int at) { return int(uint8_t(bytes[at])); };
+  auto wordAt = [&](int at) { return byteAt(at) << 8 | byteAt(at + 1); };
+  constexpr int Header = 64;
+  bool old = version == 3;
+  int base = wordAt(0x0a), size = old ? 9 : 14, end = bytes.size();
+  defaults = old ? 31 : 63;
+  int first = base + 2 * defaults;
+  if (base < Header || first >= end)
+    return false;
+  for (int number = 1; number <= defaults; ++number)
+    cells.push_back({base + 2 * (number - 1), 2, 0, number});
+  // The entries end where the first table of properties starts.
+  int least = end;
+  for (int entry = first; entry + size <= least; entry += size) {
+    int name = entry + size - 2, at = wordAt(name);
+    if (at < first || at >= end)
+      return false;
+    least = std::min(least, at);
+    shape.set(name, name + 2);
+    shape.set(at);
+    at += 1 + 2 * byteAt(at);
+    ++count;
+    // Numbers descend, and 0 ends the table.
+    for (int before = defaults + 1;;) {
+      if (at + 2 >= end)
+        return false;
+      int byte = byteAt(at), number = byte & defaults;
+      shape.set(at++);
+      if (old ? byte == 0 : number == 0)
+        break;
+      if (number == 0 || number >= before)
+        return false;
+      before = number;
+      int length = old ? (byte >> 5) + 1 : (byte >> 6) + 1;
+      if (!old && byte & 0x80) {
+        length = byteAt(at) & 63;
+        length = length ? length : 64;
+        shape.set(at++);
+      }
+      if (at + length >= end)
+        return false;
+      cells.push_back({at, std::min(length, 2), count, number});
+      at += length;
+    }
+  }
+  return count > 0 && first + count * size <= least;
+}
+
+void Objects::each(Any objects, int number,
+                   function_ref<void(const Cell *)> act) {
+  for (int object = 1; object <= count; ++object)
+    if (objects->contains(int16_t(object)))
+      act(places.lookup({object, number}));
+}
+
+Any Objects::value(Sets &sets, Any objects, int number) {
+  Any &made = values[{objects, number}];
+  if (made)
+    return made;
+  SmallVector<int> all;
+  if (objects->contains(0))
+    all.push_back(0);
+  each(objects, number, [&](const Cell *cell) {
+    if (!cell)
+      cell = places.lookup({0, number});
+    int first = uint8_t(bytes[cell->address]);
+    all.push_back(cell->size == 1 ? first
+                                  : int16_t(first << 8 |
+                                            uint8_t(bytes[cell->address + 1])));
+  });
+  return made = sets.of(all);
+}
+
+Any Objects::address(Sets &sets, Any objects, int number) {
+  Any &made = addresses[{objects, number}];
+  if (made)
+    return made;
+  SmallVector<int> all;
+  if (objects->contains(0))
+    all.push_back(0);
+  each(objects, number, [&](const Cell *cell) {
+    all.push_back(cell ? int16_t(cell->address) : 0);
+  });
+  return made = sets.of(all);
+}
+
+Any Objects::written(Sets &sets, Any objects, int number, Any value) {
+  Any made = nullptr;
+  each(objects, number, [&](const Cell *cell) {
+    if (cell)
+      made = sets.join(made, sets.low(value, cell->size));
+  });
+  return made;
+}
+
+ArrayRef<Objects::Cell> Objects::within(int low, int high) const {
+  auto *first = llvm::partition_point(ArrayRef(cells), [&](const Cell &cell) {
+    return cell.address + cell.size <= low;
+  });
+  auto *last = llvm::partition_point(
+      ArrayRef(cells), [&](const Cell &cell) { return cell.address <= high; });
+  return ArrayRef<Cell>(first, std::max(first, last));
+}

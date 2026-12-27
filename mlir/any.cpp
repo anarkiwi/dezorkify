@@ -123,6 +123,14 @@ Any Sets::without(Any a, int number) {
   return number == a->high ? clamp(a, a->low, a->high - 1) : a;
 }
 
+Any Sets::low(Any a, int bytes) {
+  if (bytes == 2 || !a || (a->low >= 0 && a->high <= UINT8_MAX))
+    return a;
+  return a->few.empty() ? range(0, UINT8_MAX, 1)
+                        : of(to_vector(map_range(
+                              a->few, [](int n) { return n & UINT8_MAX; })));
+}
+
 Any Sets::widen(Any before, Any after, ArrayRef<int> limits, bool down,
                 bool up) {
   Any both = join(before, after);

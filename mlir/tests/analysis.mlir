@@ -758,3 +758,190 @@ func.func @start() -> i16 {
   return %5 : i16
 }
 }
+
+// -----
+
+// Object 1 has 3 as property 7 and 256 as property 5. Object 2 has 9 as
+// property 5. The default of property 7 is 2.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+// PROVEN: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %value = arith.constant 1000 : i16
+  %any = z.random %two
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<1, 2>, #z.numbers<7>], z.out = [#z.numbers<2, 3>]}
+  // PROVEN: z.prop{{.*}}{z.in = [#z.numbers<1, 2>, #z.numbers<7>]}
+  %0 = z.prop %any[%seven]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<3>]}
+  %1 = z.prop %one[%seven]
+  %other = arith.subi %any, %one : i16
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<0, 3>]}
+  %2 = z.prop %other[%seven]
+  // CHECK: z.propaddr{{.*}}z.out = [#z.numbers<0, 146>]}
+  // PROVEN: z.propaddr{{.*}}{z.in = [#z.numbers<1, 2>, #z.numbers<7>]}
+  %3 = z.propaddr %any[%seven]
+  // CHECK: z.propaddr{{.*}}z.out = [#z.numbers<148, 153>]}
+  %4 = z.propaddr %any[%five]
+  // What is written later in the text is there too.
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<9, 256, 1000>]}
+  %5 = z.prop %any[%five]
+  z.setprop %two[%five], %value
+  return %5 : i16
+}
+}
+
+// -----
+
+// Writes to the bytes of properties. One that is a byte has the low byte.
+// CHECK: module attributes {z.assumes = ["LEGAL", "TABLES"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %value = arith.constant 1000 : i16
+  %any = z.random %two
+  %at = z.propaddr %any[%five]
+  z.storew %value, %at[%zero]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<9, 256, 1000>]}
+  %0 = z.prop %any[%five]
+  z.setprop %one[%seven], %value
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<3, 232>]}
+  %1 = z.prop %one[%seven]
+  return %0 : i16
+}
+}
+
+// -----
+
+// A byte of a word is written, and a byte after the property.
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %seven = arith.constant 7 : i16
+  %low = arith.constant 149 : i16
+  z.storeb %five, %low[%zero]
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<1>, #z.numbers<5>]}
+  %0 = z.prop %one[%five]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<3>]}
+  %1 = z.prop %one[%seven]
+  return %0 : i16
+}
+}
+
+// -----
+
+// The size byte of a property is written, so nothing is known of any.
+// CHECK: module attributes {z.assumes = ["LEGAL"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %seven = arith.constant 7 : i16
+  %size = arith.constant 144 : i16
+  z.storeb %seven, %size[%one]
+  // CHECK: z.prop{{.*}}{z.in = [#z.numbers<1>, #z.numbers<7>]}
+  %0 = z.prop %one[%seven]
+  // CHECK: z.propaddr{{.*}}{z.in = [#z.numbers<1>, #z.numbers<7>]}
+  %1 = z.propaddr %one[%seven]
+  return %0 : i16
+}
+}
+
+// -----
+
+// A write that can go too far, where only the address of a property is used.
+// CHECK: module attributes {z.assumes = ["LEGAL", "BOUNDS", "TABLES"],
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %seven = arith.constant 7 : i16
+  %base = arith.constant 128 : i16
+  %many = arith.constant 20 : i16
+  %index = z.random %many
+  // CHECK: z.storeb{{.*}}z.assumes = ["BOUNDS"]
+  z.storeb %one, %base[%index]
+  // CHECK: z.propaddr{{.*}}z.out = [#z.numbers<146>]}
+  %0 = z.propaddr %one[%seven]
+  return %0 : i16
+}
+}
+
+// -----
+
+// A property that is stepped has no end. The time does not depend on that.
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  cf.br ^step
+^step:
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<1>, #z.numbers<5>]}
+  %0 = z.prop %one[%five]
+  %1 = arith.addi %0, %one : i16
+  z.setprop %one[%five], %1
+  cf.br ^step
+}
+}
