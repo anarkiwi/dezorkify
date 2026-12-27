@@ -1,11 +1,12 @@
 //! What the parser takes from the data of a word of the dictionary.
 use super::{
     flow::{GLOBAL, Origin, Origins},
+    typed::Typed,
     whole::{Place, Whole, parses},
 };
 use crate::{Config, Error, Machine, Op, Program, Stop, Story, Word};
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::OnceLock};
 
 /// How code gets a number from a word.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,6 +24,9 @@ pub enum Getter {
 pub struct Words {
     pub all: Vec<Word>,
     tables: BTreeSet<Origin>,
+    typed: OnceLock<Option<Typed>>,
+    /// Set if something that was found rests on these runs.
+    pub rests: OnceLock<()>,
 }
 
 /// More than a routine needs that takes a number out of a word.
@@ -41,7 +45,23 @@ impl Words {
         }
         tables.remove(&Origin::Constant(0));
         let all = whole.story.dictionary()?;
-        Ok(Words { all, tables })
+        Ok(Words {
+            all,
+            tables,
+            typed: OnceLock::new(),
+            rests: OnceLock::new(),
+        })
+    }
+
+    /// What runs with each word show, if the story reads a line.
+    pub fn typed(&self, whole: &Whole) -> Option<&Typed> {
+        let typed = self.typed.get_or_init(|| Typed::new(whole, &self.all));
+        typed.as_ref()
+    }
+
+    /// The same, if something has asked for it before.
+    pub fn known(&self) -> Option<&Typed> {
+        self.typed.get()?.as_ref()
     }
 
     /// Whether a value is a word that was read from a table of input.

@@ -157,10 +157,14 @@ fn grammar(found: &Grammar, out: &mut impl Write) -> std::io::Result<()> {
     }
     for choice in &found.choices {
         let assumes = Vec::from_iter(choice.assumes.iter().map(String::as_str)).join(", ");
-        let (at, routine, table) = (choice.at, choice.routine, choice.table);
+        let (at, routine) = (choice.at, choice.routine);
+        let from = match choice.table {
+            Some(table) => format!("the table {table:05x}"),
+            None => "the data of words".into(),
+        };
         writeln!(
             out,
-            "\nlines by the table {table:05x} at {at:05x} in {routine:05x} ; assumes [{assumes}]"
+            "\nlines by {from} at {at:05x} in {routine:05x} ; assumes [{assumes}]"
         )?;
     }
     for table in &found.tables {

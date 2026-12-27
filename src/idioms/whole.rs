@@ -29,8 +29,17 @@ pub enum Cells {
     None,
     /// Those that are read and written at known addresses.
     Known,
+    /// Also what `push_stack` puts on a stack of the story.
+    Stacks,
     /// Also each word of a table that is written with an unknown index.
     All,
+}
+
+/// A `push_stack` to tables with known addresses.
+struct Push {
+    routine: usize,
+    values: Origins,
+    at: Vec<u16>,
 }
 
 /// A `storew` to tables with known addresses.
@@ -57,6 +66,7 @@ pub struct Whole<'a> {
     /// The bases and the indices of each `loadw` for which they are known.
     loads: BTreeMap<u32, (Vec<u16>, Vec<u16>)>,
     puts: Vec<Put>,
+    pushes: Vec<Push>,
     /// The addresses of all tables that are read or written.
     starts: BTreeSet<u16>,
 }
@@ -110,6 +120,7 @@ impl<'a> Whole<'a> {
             stores: BTreeMap::new(),
             loads: BTreeMap::new(),
             puts: Vec::new(),
+            pushes: Vec::new(),
             starts: BTreeSet::new(),
         };
         whole.connect();
@@ -173,6 +184,28 @@ impl<'a> Whole<'a> {
             }
         }
         (self.loads, self.puts, self.starts) = (loads, puts, starts);
+        self.pushes = self
+            .each(Op::PushStack)
+            .filter_map(|(routine, pc)| {
+                let at = self.numbers(routine, pc, 1)?;
+                let values = self.operands(routine, pc).swap_remove(0);
+                Some(Push {
+                    routine,
+                    values,
+                    at,
+                })
+            })
+            .collect();
+    }
+
+    /// The instructions of a kind that runs come to, with their routines.
+    pub fn each(&self, op: Op) -> impl Iterator<Item = (usize, u32)> {
+        let all = self.bodies.iter().enumerate();
+        all.flat_map(move |(routine, body)| {
+            let reached = body.flow.before.keys();
+            let of = reached.filter(move |pc| body.code[pc].op == op);
+            of.map(move |&pc| (routine, pc))
+        })
     }
 
     /// All that an operand can be, if the facts know it or if it comes from nothing but constants.
@@ -339,6 +372,17 @@ impl<'a> Whole<'a> {
             bases.iter().flat_map(cell).collect::<Vec<_>>()
         };
         match origin {
+            Origin::Result(pc) if follow == Cells::Stacks && self.is(routine, pc, Op::Pull) => {
+                let from = self.numbers(routine, pc, 0)?;
+                let same = |push: &&Push| push.at.iter().any(|at| from.contains(at));
+                let pushes = self.pushes.iter().filter(same);
+                let values = |push: &Push| {
+                    let routine = push.routine;
+                    let values = push.values.iter().map(move |&o| (routine, o));
+                    values.collect::<Vec<_>>()
+                };
+                Some(pushes.flat_map(values).collect())
+            }
             Origin::Result(pc) => {
                 let (bases, index) = self.loads.get(&pc)?;
                 Some(cells(routine, bases, index))
@@ -367,6 +411,11 @@ impl<'a> Whole<'a> {
             }
             _ => None,
         }
+    }
+
+    fn is(&self, routine: usize, pc: u32, op: Op) -> bool {
+        let insn = self.bodies[routine].code.get(&pc);
+        insn.is_some_and(|insn| insn.op == op)
     }
 
     fn behind(&self, place: Place) -> Vec<Place> {

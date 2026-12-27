@@ -15,9 +15,10 @@ pub struct Played {
     /// The words that stand for objects.
     pub nouns: Vec<String>,
     pub turns: usize,
-    /// The first number that the parser took is that of the line.
+    /// The number that the parser took is that of the line.
     pub agree: usize,
-    /// It took none, as something else ended the command.
+    /// It took none, or only another one before it knew the whole command, as something else ended
+    /// it.
     pub held: BTreeMap<String, usize>,
     /// The parser had other prepositions than the command was made with, and took a line with these.
     pub other: BTreeSet<String>,
@@ -36,6 +37,9 @@ struct Asked<'a> {
     grammar: &'a Grammar,
     /// The addresses of the numbers that were read.
     taken: Vec<u32>,
+    /// Whether the parser also takes lines before it knows the whole command. Then the last one
+    /// before an action runs is that of the command.
+    ahead: bool,
     /// The numbers of prepositions that the parser had then, for each place.
     had: Vec<(usize, u16)>,
     /// The place of the table, the number, and the first routine that a call of the table gets
@@ -47,7 +51,8 @@ impl Observer for Asked<'_> {
     const STEPS: bool = true;
     fn step(&mut self, machine: &Machine, pc: u32) -> bool {
         let choices = &self.grammar.choices;
-        if choices.iter().any(|choice| choice.actions.contains(&pc)) {
+        let known = self.ahead && !self.acts.is_empty();
+        if !known && choices.iter().any(|choice| choice.actions.contains(&pc)) {
             let [base, offset] = operands(machine, self.story, pc);
             self.taken.push(base.wrapping_add(offset).into());
             let word = |at: u32| {
@@ -177,6 +182,7 @@ pub fn play(story: &[u8], grammar: &Grammar, lines: &[&str]) -> Played {
         story: &read,
         grammar,
         taken: Vec::new(),
+        ahead: grammar.choices.iter().any(|choice| choice.table.is_none()),
         had: Vec::new(),
         acts: Vec::new(),
     };
@@ -197,22 +203,25 @@ pub fn play(story: &[u8], grammar: &Grammar, lines: &[&str]) -> Played {
                 };
                 let text = say(&mut machine, &start, &command, &mut asked);
                 played.turns += 1;
-                let Some(&first) = asked.taken.first() else {
+                let last = asked.taken.last().filter(|_| asked.ahead);
+                let open = asked.ahead && asked.acts.is_empty();
+                let at = last.or(asked.taken.first()).copied();
+                let Some(at) = at.filter(|&at| at == line.at || !open) else {
                     let text: String = text.chars().take(24).collect();
                     *played.held.entry(text).or_default() += 1;
                     continue;
                 };
                 let mut lines = verb.lines.iter();
-                let had = lines.find(|line| line.at == first).map(form);
+                let had = lines.find(|line| line.at == at).map(form);
                 if had.is_some_and(|had| had.1 == asked.had && had.1 != form(line).1) {
                     played.other.insert(command);
                     continue;
                 }
-                if first != line.at {
+                if at != line.at {
                     let text: String = text.chars().take(200).collect();
                     played
                         .wrong
-                        .push(format!("{command}: {line:?} took {first:x}: {text}"));
+                        .push(format!("{command}: {line:?} took {at:x}: {text}"));
                     continue;
                 }
                 played.agree += 1;

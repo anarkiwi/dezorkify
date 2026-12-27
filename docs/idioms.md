@@ -21,6 +21,7 @@ Nothing is known of a layout before. All comes from the code that reads the data
 1. **Origins.** For each instruction that a run can come to, what each variable and place of the stack can hold: a constant, the result of an instruction, or what the variable held when the routine started. Branches of which all runs took the same side are kept too.
 2. **Readers.** A `get_prop_addr` with a variable number is followed once for each size that a property of the story has. `get_prop_len` then gives that size, so that only the code for it is left. What that code does with a value that it loads from the data is a *deed*: it *enters* it, if an `insert_obj` puts an object there, itself or in a routine that gets the value as an argument, or it *prints* it as a packed address. The tests of the data on every way to a deed belong to it. Code of which no size enters anything is no reader of exits.
 3. **Directions.** The number of the property is followed back through copies, arguments, results and globals to where it comes from a word of the input: a routine that is called with the word and constants, or a byte of the word. The input is what the table of `read` or `tokenise` holds. That routine, run by the machine itself for each word of the dictionary, gives the number of each word. If any number is none of a property, it is not about directions.
+   If no word is found that way, the number comes from [runs with each word](#runs-with-each-word): it is a byte of the data of the word if the reader gets just that byte for every word with which a run comes to both.
 4. **Exits.** Each property with the number of a direction is read by the deeds for its size.
 
 ## Exits
@@ -66,6 +67,18 @@ The command prints `*` for an object:
   * in/into * (1 has attribute 5) -> 3 01160 01170 ; 00c44
 ```
 
+## Runs with each word
+
+Some later stories have a parser that is a machine with a stack: tables say for each state and kind of word what it does next. What it takes from a word goes through that stack and through records in memory, and which words can be verbs is in the tables. If nothing is found by following values alone, the machine runs the story for each word of the dictionary, with that word as all that the player types at the first line. If the story waits for keys before that, the nearest line that any keys lead to is taken. Seen are
+
+* the instructions that load something from the data of the word, or of one that its data lead to, as for a synonym,
+* the instructions that load the address of the word, and
+* the numbers of properties that `get_prop_addr` gets.
+
+Data that are an address stand for the number of a verb, and `number` is that address. A `loadw` in the same routine that takes another address from there is a candidate, as the data themselves are, if following addresses back from the index of a table of routines comes to it. From there the steps of the grammar are the same, over all ways, and `choices` has no `table`. `objects` is the last place whose preposition the line is compared for, even if that is nothing. `missing` counts the bytes between lines that no code reads that was followed: what else a line has, such as attributes, is read from a record later, and is not known here.
+
+A run shows that a word comes to an instruction. A word that does not is only not listed: a verb that the parser does not take when it stands alone would be missing.
+
 ## Assumptions
 
 | Name | Says |
@@ -75,11 +88,12 @@ The command prints `*` for an object:
 | `LINES` | The address that code adds the offset of an action to is the start of a line, and what is read before the next one belongs to it |
 | `ORDER` | The parser keeps the numbers of prepositions in the order that they have in a command |
 | `PLACES` | Each object that has a property with the number of a direction can be the place of the player |
+| `TYPED` | The first line that the story reads is a command, and what the parser takes from a word that stands alone it takes from it in any command. Only if something was found by runs with each word |
 | `WORDS` | A routine gives the same number for a word in play as at the start of the story |
 
 ## Limits
 
-Some later stories have a parser that is a machine with a stack: tables say for each state and kind of word what it does next. The dictionary has a pointer to the lines of a verb there, not a number, and the parser takes it from a record that an earlier step made in memory. The numbers of directions go the same way. So the rules of exits are found, but no words, no exits, and no grammar.
+Where the data of words lead to the lines, the attributes in a line are not known, so that the grammar is `partial`.
 
 Attribute 0 is ambiguous: a line can have it for no attribute, and it is left out only where the facts know that no test gets it.
 
@@ -90,6 +104,7 @@ Attribute 0 is ambiguous: a line can have it for no attribute, and it is left ou
 | `tests/idioms.rs`: small worlds in which the meaning of each size is known, and changes of their code | Rules that are wrong, or that hold for code that does something else |
 | `tests/common/exits.rs`: play with each direction in each place that these lead to, and in each other place with the player put there. The first place that the reader puts the player in, the text, and the number that the word gave are compared with the exit | Exits that are not what happens |
 | `tests/grammar.rs`: parsers with two forms of lines and known tables, and changes of their code | The same for grammar |
+| `tests/parser.rs`: a parser with a stack, records and synonyms, and changes of its code | The same for runs with each word |
 | `tests/common/grammar.rs`: play with a command for each word of a verb and each form of its lines. The line that the parser takes the action from and the routine that is called are compared with those that were derived | Lines that are not what happens |
 | `tests/mlir.rs`: that play for published stories, with the facts of the plugin. `IDIOMS=DIRECTORY` does the same in `tests/idioms.rs` for other stories with their files | Rules that do not hold in published stories |
 | `tools/mutate.py`: mutations of the interpretation | Tests that prove nothing |

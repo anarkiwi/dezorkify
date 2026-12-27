@@ -98,6 +98,7 @@ impl World<'_> {
             "2OP" => out.extend([0xc0 | form.number, kinds]),
             "1OP" => out.push(0x80 | operands[0].0 << 4 | form.number),
             "0OP" => out.push(0xb0 | form.number),
+            "EXT" => out.extend([0xbe, form.number, kinds]),
             _ => out.extend([0xe0 | form.number, kinds]),
         }
         out.extend(operands.into_iter().flat_map(|(_, bytes)| bytes));
@@ -177,7 +178,14 @@ impl World<'_> {
         story[0] = self.version;
         for (at, value) in [
             (0x04, CODE),
-            (0x06, CODE + 1),
+            (
+                0x06,
+                if self.version == 6 {
+                    CODE / 4
+                } else {
+                    CODE + 1
+                },
+            ),
             (0x08, STATIC),
             (0x0a, OBJECTS),
             (0x0c, GLOBALS),

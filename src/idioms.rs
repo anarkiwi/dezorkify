@@ -4,6 +4,7 @@ mod exits;
 mod flow;
 mod grammar;
 mod lines;
+mod typed;
 mod whole;
 mod words;
 
@@ -38,11 +39,16 @@ pub fn interpret(story: &Story, facts: &Facts) -> Result<Idioms, Error> {
     let found = disassemble(story, &Vec::from_iter(roots), true);
     let whole = whole::Whole::new(story, &found, facts);
     let words = words::Words::new(&whole)?;
+    let exits = exits::find(&whole, &words)?;
+    let grammar = grammar::find(&whole, &words);
+    let mut assumes = ASSUMES.to_vec();
+    assumes.extend(words.rests.get().map(|()| "TYPED"));
+    assumes.sort_unstable();
     Ok(Idioms {
         interpretation: true,
         story: story.sha256(),
-        assumes: ASSUMES.to_vec(),
-        exits: exits::find(&whole, &words)?,
-        grammar: grammar::find(&whole, &words),
+        assumes,
+        exits,
+        grammar,
     })
 }
