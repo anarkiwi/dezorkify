@@ -533,7 +533,12 @@ private:
 
   DenseMap<std::pair<Block *, Value>, SmallVector<Test, 1>> tests;
   DenseMap<Operation *, SmallVector<Any, 2>> widened;
-  DenseMap<std::tuple<void *, int, Any, Any>, Any> computed;
+  /// An operation by its name, its predicate and the type of its operands.
+  using Kind = std::tuple<void *, int, Type>;
+  DenseMap<std::tuple<Kind, int, Any, Any>, Any> computed;
+  /// An operation of each kind, whose operands are arguments of the block.
+  DenseMap<Kind, Operation *> models;
+  Block scratch;
   DenseMap<std::tuple<int, int, int, int>, Any> loaded;
 
   bool writing = false;
@@ -856,24 +861,37 @@ Any Analyzer::compute(Operation *op, ArrayRef<Any> operands) {
   int how = 0;
   if (auto compare = dyn_cast<arith::CmpIOp>(op))
     how = int(compare.getPredicate());
-  Any &made = computed[{op->getName().getAsOpaquePointer(), how, in[0], in[1]}];
+  Type type = op->getOperand(0).getType();
+  auto kind = std::make_tuple(op->getName().getAsOpaquePointer(), how, type);
+  bool same = op->getOperand(0) == op->getOperand(1);
+  Any &made = computed[{kind, int(same), in[0], in[1]}];
   if (made)
     return made;
+  // Folding looks at where operands come from too. Those of the model come from
+  // nowhere, so what it gives holds for all operations of the kind.
+  Operation *&model = models[kind];
+  if (!model) {
+    model = op->clone();
+    for (OpOperand &operand : model->getOpOperands())
+      operand.set(scratch.addArgument(type, op->getLoc()));
+    scratch.push_back(model);
+  }
   // Numbers one by one if there are few.
   SmallVector<int> numbers;
-  Type type = op->getOperand(0).getType();
   bool whole = !in[0]->few.empty() && !in[1]->few.empty();
   for (int a : whole ? in[0]->few : ArrayRef<int>())
     for (int b : in[1]->few) {
+      if (same && a != b)
+        continue;
       SmallVector<OpFoldResult, 1> folded;
       Attribute constants[] = {IntegerAttr::get(type, a),
                                IntegerAttr::get(type, b)};
       IntegerAttr number;
-      if (whole && succeeded(op->fold(constants, folded)) &&
+      if (whole && succeeded(model->fold(constants, folded)) &&
           folded.size() == 1) {
-        if (auto same = dyn_cast<Value>(folded[0])) {
+        if (auto operand = dyn_cast<Value>(folded[0])) {
           for (int n : {0, 1})
-            if (same == op->getOperand(n))
+            if (operand == model->getOperand(n))
               number = cast<IntegerAttr>(constants[n]);
         } else {
           number = dyn_cast<IntegerAttr>(cast<Attribute>(folded[0]));

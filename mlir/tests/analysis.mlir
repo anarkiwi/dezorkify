@@ -727,3 +727,34 @@ func.func @loop(%from: i16) -> i16 {
   return %0 : i16
 }
 }
+
+// -----
+
+// A value is equal to itself, but not to another one that can be the same numbers.
+// CHECK: module attributes
+// PROVEN: module attributes
+module attributes {z.version = 5 : i32, z.entry = @start} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %two = arith.constant 2 : i16
+  %0 = z.random %two
+  %1 = z.random %two
+  // CHECK: arith.cmpi eq{{.*}}z.out = [#z.numbers<1>]}
+  %2 = arith.cmpi eq, %0, %0 : i16
+  // CHECK: arith.cmpi eq{{.*}}z.out = [#z.numbers<0, 1>]}
+  %3 = arith.cmpi eq, %0, %1 : i16
+  // CHECK: arith.subi{{.*}}z.out = [#z.numbers<-1, 0, 1>]}
+  %4 = arith.subi %0, %1 : i16
+  // CHECK: arith.subi{{.*}}z.out = [#z.numbers<0>]}
+  %5 = arith.subi %0, %0 : i16
+  cf.cond_br %3, ^same, ^other
+^same:
+  return %4 : i16
+^other:
+  // CHECK: ^bb2
+  // CHECK-NOT: z.never
+  // CHECK: return
+  return %5 : i16
+}
+}

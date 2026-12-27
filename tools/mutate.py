@@ -118,6 +118,12 @@ CHANGES = [
         "return now.mayWrite(*global, value, sets);",
         "return now.write(*global, value);",
     ),
+    (
+        "one operation answers for all",
+        ANALYSIS,
+        "operand.set(scratch.addArgument(type, op->getLoc()));",
+        "(void)operand;",
+    ),
     ("no store goes too far", ANALYSIS, "if (!staysApart(op, base))", "if (false)"),
     ("an assumption has no name", ANALYSIS, "reasons.push_back(name);", "(void)name;"),
     ("what is printed goes nowhere", ANALYSIS, "    if (toMemory)", "    if (false)"),
