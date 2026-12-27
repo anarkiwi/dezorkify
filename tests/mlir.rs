@@ -321,6 +321,54 @@ fn counts(get: &str, set: &str, tests: bool) {
         }}
         ",
     );
+    is_quick(&text);
+}
+
+/// Each routine has a counter that goes up to another, which grows each time that it does.
+#[test]
+fn the_time_does_not_depend_on_counters_that_bound_each_other() {
+    let bytes = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    let mut text = format!(
+        "module attributes {{z.entry = @f0, z.version = 3 : i32,
+        z.bytes = dense<{bytes:?}> : tensor<14xi8>}} {{\n",
+    );
+    let routines = 60;
+    for n in 0..routines {
+        let (one, other) = (16 + 2 * n, 17 + 2 * n);
+        let next = match n + 1 < routines {
+            true => format!("%next = func.call @f{}() : () -> i16", n + 1),
+            false => String::new(),
+        };
+        text += &format!(
+            "func.func @f{n}() -> i16 {{
+            %one = arith.constant 1 : i16
+            %five = arith.constant 5 : i16
+            {next}
+            cf.br ^step
+            ^step:
+            %a = z.get {one}
+            %b = arith.addi %a, %one : i16
+            z.set {one}, %b
+            %last = z.get {other}
+            %c = arith.cmpi sgt, %b, %last : i16
+            cf.cond_br %c, ^more, ^step
+            ^more:
+            %d = arith.addi %last, %one : i16
+            z.set {other}, %d
+            z.set {one}, %one
+            %some = z.random %five
+            %e = arith.cmpi eq, %some, %one : i16
+            cf.cond_br %e, ^step, ^end
+            ^end:
+            return %b : i16
+            }}\n",
+        );
+    }
+    is_quick(&(text + "}\n"));
+}
+
+/// Analyze some p-code in less time than counting takes.
+fn is_quick(text: &str) {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let path = dir.path().join("far.mlir");
     std::fs::write(&path, text).unwrap();

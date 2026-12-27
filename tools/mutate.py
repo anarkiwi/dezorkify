@@ -135,8 +135,8 @@ CHANGES = [
     (
         "no return is waited for",
         ANALYSIS,
-        "Any back = read<Known>(to.leaves)->any;\n    result",
-        "Any back = get<Known>(to.leaves)->any;\n    result",
+        "Any back = read(to.result).any;\n    result",
+        "Any back = to.result.any;\n    result",
     ),
     (
         "a callee knows no global",
@@ -194,7 +194,12 @@ CHANGES = [
         "made.first = dispatched.first;",
     ),
     ("joined tests are forgotten", ANALYSIS, "joins[to] |= all;", ";"),
-    ("a global that a routine does not touch is not known", ANALYSIS, "pass(now, callee);", ";"),
+    (
+        "a global that a routine does not touch is not known",
+        ANALYSIS,
+        "passInto(now, callee);",
+        ";",
+    ),
     (
         "one operation answers for all",
         ANALYSIS,
@@ -242,7 +247,7 @@ CHANGES = [
     (
         "what is written to a property is lost",
         ANALYSIS,
-        "sets.join(made, read<Known>(getLatticeAnchor<Property>(number))->any)",
+        "sets.join(made, read(properties[number]).any)",
         "made",
     ),
     ("a part of a property is all of it", ANALYSIS, "other ? sets.all : value", "value"),
@@ -261,13 +266,13 @@ CHANGES = [
     (
         "what is written to a table is lost",
         ANALYSIS,
-        "read<Known>(getLatticeAnchor<Table>(span.key()))->any",
+        "read(cells.written[span.key()]).any",
         "nullptr",
     ),
     (
         "a property has no writes at its address",
         ANALYSIS,
-        "sets.low(read<Known>(getLatticeAnchor<Property>(number))->any,",
+        "sets.low(read(properties[number]).any,",
         "sets.low(nullptr,",
     ),
     ("the header is a table", ANALYSIS, "span.low >= HeaderBytes", "span.low >= 0"),
@@ -397,8 +402,8 @@ CHANGES = [
     (
         "attributes need no objects",
         ANALYSIS,
-        "if (!*objects ||\n            (isa",
-        "if (false ||\n            (isa",
+        "if (!*objects || (isa",
+        "if (false || (isa",
     ),
     (
         "a property has its place without a layout",
@@ -514,7 +519,7 @@ CHANGES = [
     (
         "nothing goes to the data of a watched property",
         ANALYSIS,
-        "all->properties.test(address - z::DataOf);",
+        "all.properties.test(address - z::DataOf);",
         "false;",
     ),
     (
@@ -523,13 +528,26 @@ CHANGES = [
         "assume(op, from->low >= z::DataOf ? Bounds : Next);",
         "(from->low >= z::DataOf || assume(op, Next));",
     ),
-    ("the ends of tables are not used", ANALYSIS, "ends ? &*ends : nullptr", "nullptr"),
+    ("the ends of tables are not used", ANALYSIS, "limits = &*ends;", ""),
     ("a load of a range does not wait", ANALYSIS, "span.step && hasCells(span)", "false"),
-    ("an edge can still come to be live", ANALYSIS, "turns <= 2", "turns <= 0"),
+    (
+        "counters bound each other",
+        ANALYSIS,
+        "    for (Value value : limits->values)\n      node(value)",
+        "    for (Value value : ArrayRef<Value>())\n      node(value)",
+    ),
+    (
+        "a base that can be 0 is always in a table",
+        ANALYSIS,
+        "parts.empty() && base->contains(0)",
+        "false",
+    ),
+    ("no gate is left", ANALYSIS, "again(gate->enters + 1);", ";"),
+    ("a test that is known goes both ways", ANALYSIS, "if (only && to != only)", "if (false)"),
     ("an end holds for the header", ANALYSIS, " || z::canBeHeader(base)", ""),
     ("a scan has no size", ENDS, "m_Constant()) &&", "m_Constant()) && false &&"),
     ("null leaves its table", ENDS, "if (number >= 0 && number < 64)\n      return true;", ""),
-    ("an end can open a dispatch", ANALYSIS, "opens(*whole, *analyzer)", "false"),
+    ("an end can open a dispatch", ANALYSIS, "return whole.contains(op);", "return false;"),
     (
         "an end holds for a base from elsewhere",
         ANALYSIS,
@@ -709,8 +727,8 @@ CHANGES = [
     (
         "a run is made only once",
         ANALYSIS,
-        "return read<Known>(value)->value(); };",
-        "return get<Known>(value)->value(); };",
+        "return read(stateOf(value)).value(); };",
+        "return stateOf(value).value(); };",
     ),
     (
         "no loop starts without its root",
