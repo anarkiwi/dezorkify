@@ -3121,42 +3121,43 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     // Then no table has an end.
     if (!options.assumed.contains(Next))
       ends.emplace();
-    std::unique_ptr<DataFlowSolver> first;
-    Analyzer *whole = nullptr;
+    // The ends that hold in a run, and what the one before them found.
+    const z::Ends *limits = nullptr;
+    Strays without;
+    llvm::DenseSet<Operation *> whole;
     for (;;) {
       Strays before = strays;
-      auto solver = std::make_unique<DataFlowSolver>();
-      solver->load<dataflow::DeadCodeAnalysis>();
-      auto *analyzer = solver->load<Analyzer>(module, options, strays,
-                                              ends ? &*ends : nullptr);
-      if (failed(solver->initializeAndRun(module)))
+      DataFlowSolver solver;
+      solver.load<dataflow::DeadCodeAnalysis>();
+      auto *analyzer = solver.load<Analyzer>(module, options, strays, limits);
+      if (failed(solver.initializeAndRun(module)))
         return failure();
       if (strays != before && !analyzer->isLost())
         continue;
       if (!ends) {
         ends.emplace(analyzer->ends());
         if (!ends->empty()) {
-          first = std::move(solver);
-          whole = analyzer;
+          limits = &*ends;
+          without = strays;
+          whole.insert_range(analyzer->dispatches(false));
           continue;
         }
       }
       // With an end a base can be known, and then its writes count that were
       // assumed to miss. If that opens a dispatch, the run without ends says
-      // more.
-      if (whole && (analyzer->isLost() || opens(*whole, *analyzer)))
-        analyzer = whole;
+      // more. It is made again, as few stories need it and it takes much
+      // memory.
+      if (limits && (analyzer->isLost() ||
+                     llvm::any_of(analyzer->dispatches(true), [&](auto *op) {
+                       return whole.contains(op);
+                     }))) {
+        limits = nullptr;
+        strays = std::move(without);
+        continue;
+      }
       analyzer->annotate(*ends);
       return success();
     }
-  }
-
-  /// Whether a dispatch whose routines one run knows is open in another.
-  static bool opens(Analyzer &before, Analyzer &after) {
-    SmallVector<Operation *> open = after.dispatches(true);
-    llvm::DenseSet<Operation *> all(open.begin(), open.end());
-    return llvm::any_of(before.dispatches(false),
-                        [&](Operation *op) { return all.contains(op); });
   }
 
   /// Analyze copies without each of the assumptions that were used, and without
