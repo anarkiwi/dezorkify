@@ -4,6 +4,8 @@
 //! LLVM have to be on the path.
 #[path = "common/exits.rs"]
 mod exits;
+#[path = "common/grammar.rs"]
+mod grammar;
 #[path = "common/make.rs"]
 mod make;
 #[path = "common/play.rs"]
@@ -838,26 +840,38 @@ fn facts_hold_in_published_stories() {
 /// Exits that are derived with the facts of the analysis, against play.
 #[test]
 #[ignore = "needs fixturecache fetch tests/stories.toml"]
-fn exits_hold_in_published_stories() {
-    // The story, the lines before play, and the least number of exits that play shows.
-    let all: [(&str, &[&str], usize); 5] = [
-        ("zork2", &[], 150),
-        ("trinity", &[], 600),
-        ("sherlock", &["knock on door"], 200),
-        ("beyondzork", &[], 0),
-        ("journey", &[], 0),
+fn idioms_hold_in_published_stories() {
+    // The story, the lines before play, and the least number of exits and of forms of lines that
+    // play shows.
+    let all: [(&str, &[&str], usize, usize); 5] = [
+        ("zork2", &[], 150, 200),
+        ("trinity", &[], 600, 500),
+        ("sherlock", &["knock on door"], 200, 500),
+        (
+            "beyondzork",
+            &["no", "begin", "#13", "#13", "#13", "#13"],
+            0,
+            500,
+        ),
+        ("journey", &[], 0, 0),
     ];
-    all.into_par_iter().for_each(|(id, lines, least)| {
+    all.into_par_iter().for_each(|(id, lines, least, forms)| {
         let story = Story::new(std::fs::read(play::cached(id)).unwrap()).unwrap();
         let text = Module::new(&story, &[], true).text;
         let (_, file) = run(&text, "globals=true basis=true", false);
         let facts = dezorkify::Facts::read(&file, &story).unwrap();
-        let exits = dezorkify::interpret(&story, &facts).unwrap().exits;
+        let found = dezorkify::interpret(&story, &facts).unwrap();
+        let exits = found.exits;
         let played = exits::play(story.bytes(), &exits, lines, &exits::words(&exits));
         println!("{id}: {}", exits::row(&exits, &played));
         assert_eq!(played.wrong, [""; 0], "{id}");
         assert!(played.exits.len() >= least, "{id}");
         assert_eq!(exits::silent(&exits), least == 0, "{id}");
+        let played = grammar::play(story.bytes(), &found.grammar, lines);
+        println!("{id}: {}", grammar::row(&found.grammar, &played));
+        assert_eq!(played.wrong, [""; 0], "{id}");
+        assert!(played.forms.0 >= forms, "{id}");
+        assert_eq!(found.grammar.missing.is_empty(), forms > 0, "{id}");
     });
 }
 

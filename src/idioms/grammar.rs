@@ -1,0 +1,630 @@
+//! Grammar: the lines of the table that the number of a verb chooses, by what code does with the
+//! bytes that it reads there.
+use super::{
+    exits::Extent,
+    flow::{GLOBAL, Origin, Origins},
+    lines::{self, Compared, Read, Seen, Test, arithmetic},
+    whole::{Cells, Place, Whole},
+    words::{Getter, Words},
+};
+use crate::{Insn, Op};
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Grammar {
+    pub extent: Extent,
+    /// What is missing, and why.
+    pub missing: Vec<String>,
+    pub choices: Vec<Choice>,
+    pub tables: Vec<Table>,
+    pub verbs: Vec<Verb>,
+}
+
+/// Code that takes the lines of a verb from a table by its number.
+#[derive(Clone, Debug, Serialize)]
+pub struct Choice {
+    pub routine: u32,
+    /// The `loadw`.
+    pub at: u32,
+    pub table: u16,
+    /// The instructions that read the number of an action in a line.
+    pub actions: BTreeSet<u32>,
+    /// For each place, the addresses of the words that keep the number of its preposition.
+    pub kept: Vec<Vec<u32>>,
+    /// Assumptions of the facts at the instructions that read the lines.
+    pub assumes: BTreeSet<String>,
+}
+
+/// A table of routines, of which code calls the one with the number of an action.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Table {
+    /// The `loadw`.
+    pub at: u32,
+    pub address: u16,
+    /// The calls.
+    pub by: BTreeSet<u32>,
+}
+
+/// The number of a verb, its words, and its lines.
+#[derive(Clone, Debug, Serialize)]
+pub struct Verb {
+    pub number: u16,
+    pub words: Vec<String>,
+    /// The instructions that take the number from a word.
+    pub by: BTreeSet<u32>,
+    pub address: u16,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Line {
+    pub address: u32,
+    /// What is compared with a count that the parser keeps or, if nothing is, the last place that
+    /// it looks for an object for.
+    pub objects: Option<u16>,
+    pub prepositions: Vec<Preposition>,
+    pub attributes: Vec<Wanted>,
+    pub action: u16,
+    /// Where the number of the action is.
+    pub at: u32,
+    /// For each of `Grammar::tables` the routine, if there is one.
+    pub routines: Vec<Option<u32>>,
+    /// The addresses of what is read for something else.
+    pub others: Vec<u32>,
+}
+
+/// What is compared with the number of a word of the input.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Preposition {
+    /// Which of the numbers that the parser keeps, from 1 in the order of their places.
+    pub place: usize,
+    pub number: u16,
+    pub words: Vec<String>,
+    pub at: u32,
+}
+
+/// The number of an attribute that code tests objects for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Wanted {
+    /// The place of the preposition that the same call gets.
+    pub place: Option<usize>,
+    pub number: u16,
+    pub at: u32,
+}
+
+/// An index that arithmetic makes of a value.
+struct Index {
+    leaf: Origins,
+    /// Each operation, its constant, and whether that comes first. The last one is done first.
+    steps: Vec<(Op, u16, bool)>,
+}
+
+impl Index {
+    fn new(whole: &Whole, routine: usize, origins: &Origins) -> Index {
+        let mut index = Index {
+            leaf: origins.clone(),
+            steps: Vec::new(),
+        };
+        while let (Some(&origin), 1) = (index.leaf.first(), index.leaf.len()) {
+            let Some(insn) = whole.insn((routine, origin)) else {
+                break;
+            };
+            let operands = whole.operands(routine, insn.pc);
+            let [a, b] = &operands[..] else { break };
+            let (constant, first, leaf) = match (constant(a), constant(b)) {
+                (Some(n), None) => (n, true, b),
+                (None, Some(n)) => (n, false, a),
+                _ => break,
+            };
+            if arithmetic(insn.op, 1, 1).is_none() {
+                break;
+            }
+            index.steps.push((insn.op, constant, first));
+            index.leaf = leaf.clone();
+        }
+        index
+    }
+
+    fn of(&self, number: u16) -> Option<u16> {
+        let mut steps = self.steps.iter().rev();
+        steps.try_fold(number, |n, &(op, constant, first)| match first {
+            true => arithmetic(op, constant, n),
+            false => arithmetic(op, n, constant),
+        })
+    }
+}
+
+fn constant(origins: &Origins) -> Option<u16> {
+    match origins.first() {
+        Some(&Origin::Constant(n)) if origins.len() == 1 => Some(n),
+        _ => None,
+    }
+}
+
+/// The words for each number that is not 0, and the instructions that take it from them.
+type Numbers = BTreeMap<u16, (BTreeSet<String>, BTreeSet<u32>)>;
+
+fn numbers(whole: &Whole, words: &Words, routine: usize, origins: &Origins) -> Numbers {
+    let mut getters: BTreeMap<Getter, BTreeSet<u32>> = BTreeMap::new();
+    for cells in [Cells::Known, Cells::All] {
+        let ends = whole.trace(routine, origins, cells, |place| {
+            words.getter(whole, place).is_some()
+        });
+        // A result says what is kept there, unless it was itself only read from memory.
+        let is_load = |insn: &Insn| matches!(insn.op, Op::Loadw | Op::Loadb);
+        let from_word = |place: Place| words.getter(whole, place).is_some();
+        let known = |&place: &Place| {
+            let insn = whole.insn(place);
+            insn.is_some_and(|insn| from_word(place) || !is_load(insn))
+        };
+        let known = ends.iter().any(known);
+        for place in ends {
+            if let Some((getter, insn)) = words.getter(whole, place).zip(whole.insn(place)) {
+                getters.entry(getter).or_default().insert(insn.pc);
+            }
+        }
+        if known {
+            break;
+        }
+    }
+    let mut found = Numbers::new();
+    for (getter, by) in getters {
+        let given = words.all.iter().zip(words.apply(whole, &getter));
+        for (word, number) in given {
+            if let Some(number) = number.filter(|&n| n != 0) {
+                let (texts, places) = found.entry(number).or_default();
+                texts.insert(word.text.clone());
+                places.extend(&by);
+            }
+        }
+    }
+    found
+}
+
+/// What the other side of a comparison is.
+enum Other {
+    /// The number of a word, by the cell or global that keeps it.
+    Word(BTreeSet<Origin>, Numbers),
+    /// A variable that is set to constants and counted up or down.
+    Count,
+    Else,
+}
+
+fn other(whole: &Whole, words: &Words, (routine, pc, operand): Compared) -> Other {
+    let origins = &whole.operands(routine, pc)[operand];
+    let given = numbers(whole, words, routine, origins);
+    if !given.is_empty() {
+        let keeps = |(_, origin): Place| matches!(origin, Origin::Cell(_));
+        let ends = whole.trace(routine, origins, Cells::Known, keeps);
+        let kept = ends.into_iter().map(|(_, origin)| origin);
+        return Other::Word(
+            kept.filter(|o| !matches!(o, Origin::Constant(_))).collect(),
+            given,
+        );
+    }
+    let mut counts = false;
+    let ends = whole.trace(routine, origins, Cells::Known, |_| false);
+    let known = ends.into_iter().all(|place| {
+        let counted = whole.insn(place).is_some_and(|insn| {
+            let by_constant = || {
+                let operands = whole.operands(place.0, insn.pc);
+                operands.iter().any(|o| constant(o).is_some())
+            };
+            match insn.op {
+                Op::Inc | Op::Dec | Op::IncChk | Op::DecChk => true,
+                Op::Add | Op::Sub => by_constant(),
+                _ => false,
+            }
+        });
+        counts |= counted;
+        counted || matches!(place.1, Origin::Constant(_))
+    });
+    match known && counts {
+        true => Other::Count,
+        false => Other::Else,
+    }
+}
+
+/// The tables whose words code calls, and what each index is.
+fn dispatches(whole: &Whole) -> Vec<(Table, usize, Origins)> {
+    let mut found = BTreeMap::new();
+    for (routine, body) in whole.bodies.iter().enumerate() {
+        for &by in body.flow.before.keys() {
+            let insn = body.code[&by];
+            if insn.routine().is_none_or(|o| o.constant().is_some()) {
+                continue;
+            }
+            let called = &whole.operands(routine, by)[0];
+            for place in whole.sources(routine, called, |_| false) {
+                let Some(load) = whole.insn(place).filter(|insn| insn.op == Op::Loadw) else {
+                    continue;
+                };
+                let Some(address) = table(whole, place.0, load.pc) else {
+                    continue;
+                };
+                let at = load.pc;
+                let new = || {
+                    let by = BTreeSet::new();
+                    let index = whole.operands(place.0, at).swap_remove(1);
+                    (Table { at, address, by }, place.0, index)
+                };
+                let (table, ..) = found.entry(at).or_insert_with(new);
+                table.by.insert(by);
+            }
+        }
+    }
+    found.into_values().collect()
+}
+
+/// A place where the number of a verb can choose an entry of a table.
+struct Site {
+    routine: usize,
+    at: u32,
+    table: u16,
+    index: Index,
+    verbs: Numbers,
+}
+
+fn sites(whole: &Whole, words: &Words) -> Vec<Site> {
+    let site = |(routine, body): (usize, &super::whole::Body)| {
+        let mut found = Vec::new();
+        for &at in body.flow.before.keys() {
+            if body.code[&at].op != Op::Loadw {
+                continue;
+            }
+            let Some(table) = table(whole, routine, at) else {
+                continue;
+            };
+            let index = Index::new(whole, routine, &whole.operands(routine, at)[1]);
+            let verbs = numbers(whole, words, routine, &index.leaf);
+            if !verbs.is_empty() {
+                found.push(Site {
+                    routine,
+                    at,
+                    table,
+                    index,
+                    verbs,
+                });
+            }
+        }
+        found
+    };
+    whole
+        .bodies
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(site)
+        .collect()
+}
+
+/// The one base of a `loadw`, if it is known.
+fn table(whole: &Whole, routine: usize, pc: u32) -> Option<u16> {
+    let known = whole.numbers(routine, pc, 0)?;
+    <[u16; 1]>::try_from(known).ok().map(|[at]| at)
+}
+
+pub fn find(whole: &Whole, words: &Words) -> Grammar {
+    let mut found = Grammar {
+        extent: Extent::Nothing,
+        missing: Vec::new(),
+        choices: Vec::new(),
+        tables: Vec::new(),
+        verbs: Vec::new(),
+    };
+    let all = dispatches(whole);
+    let (mut open, mut unclear) = (0, 0);
+    let mut chosen = false;
+    for site in sites(whole, words) {
+        chosen = true;
+        let runs = site.runs(whole);
+        let roles = Roles::new(whole, words, &all, &runs);
+        if roles.actions.is_empty() {
+            continue;
+        }
+        let known = found
+            .tables
+            .iter()
+            .map(|table| table.at)
+            .collect::<Vec<_>>();
+        let new = roles
+            .tables
+            .iter()
+            .filter(|table| !known.contains(&table.at));
+        found.tables.extend(new.cloned());
+        let others = roles.others.values();
+        unclear += others.filter(|other| matches!(other, Other::Else)).count();
+        let reads = runs.iter().flat_map(|run| &run.seen.reads);
+        let places: BTreeSet<u32> = reads.map(|read| read.pc).chain([site.at]).collect();
+        found.choices.push(Choice {
+            routine: whole.bodies[site.routine].address,
+            at: site.at,
+            table: site.table,
+            actions: places_of(&roles.actions),
+            kept: roles
+                .kept
+                .iter()
+                .map(|kept| words_of(whole, kept))
+                .collect(),
+            assumes: whole.assumptions(places),
+        });
+        for run in &runs {
+            open += usize::from(!run.seen.whole);
+            let lines = roles.lines(whole, &run.seen);
+            let (words, by) = &site.verbs[&run.number];
+            if lines.is_empty() || found.verbs.iter().any(|verb| verb.number == run.number) {
+                continue;
+            }
+            found.verbs.push(Verb {
+                number: run.number,
+                words: words.iter().cloned().collect(),
+                by: by.clone(),
+                address: run.address,
+                lines,
+            });
+        }
+    }
+    let mut wrong = BTreeSet::new();
+    for line in found.verbs.iter_mut().flat_map(|verb| &mut verb.lines) {
+        for table in &found.tables {
+            let routine = routine(whole, table, line.action);
+            if routine.is_none() {
+                wrong.insert(line.action);
+            }
+            line.routines.push(routine.flatten());
+        }
+    }
+    found.verbs.sort_by_key(|verb| verb.number);
+    if open > 0 {
+        let why = format!("the code for {open} verbs has more ways than were followed");
+        found.missing.push(why);
+    }
+    if unclear > 0 {
+        let why = format!("{unclear} comparisons of what is in a line are unclear");
+        found.missing.push(why);
+    }
+    if !wrong.is_empty() {
+        let why = format!("{} actions have no routine in a table", wrong.len());
+        found.missing.push(why);
+    }
+    if found.verbs.is_empty() {
+        let why = match chosen {
+            false => "no word was found that gives the index of an entry in a table",
+            true => "no byte that an entry leads to is the index of a routine that is called",
+        };
+        found.missing.push(why.into());
+    }
+    found.extent = match (found.verbs.is_empty(), found.missing.is_empty()) {
+        (true, _) => Extent::Nothing,
+        (_, true) => Extent::Whole,
+        _ => Extent::Partial,
+    };
+    found
+}
+
+fn places_of(results: &BTreeSet<Place>) -> BTreeSet<u32> {
+    let pc = |&(_, origin): &Place| match origin {
+        Origin::Result(pc) => Some(pc),
+        _ => None,
+    };
+    results.iter().filter_map(pc).collect()
+}
+
+/// The addresses of words of memory and globals.
+fn words_of(whole: &Whole, kept: &BTreeSet<Origin>) -> Vec<u32> {
+    let globals = whole.story.layout().globals;
+    let address = |origin: &Origin| match *origin {
+        Origin::Cell(at) => Some(at.into()),
+        Origin::Variable(n @ GLOBAL..) => Some(globals + 2 * u32::from(n - GLOBAL)),
+        _ => None,
+    };
+    kept.iter().filter_map(address).collect()
+}
+
+/// The routine for an action, or none for 0, if the table has one of them.
+fn routine(whole: &Whole, table: &Table, action: u16) -> Option<Option<u32>> {
+    let at = table.address.wrapping_add(action.wrapping_mul(2));
+    let packed = whole.memory().word(at.into()).ok()?;
+    if packed == 0 {
+        return Some(None);
+    }
+    let address = whole.story.layout().routine(packed);
+    whole.is_routine(address).then_some(Some(address))
+}
+
+/// A verb and what the runs for its entry did.
+struct Run {
+    number: u16,
+    address: u16,
+    seen: Seen,
+}
+
+impl Site {
+    fn runs(&self, whole: &Whole) -> Vec<Run> {
+        let insn = whole.bodies[self.routine].code[&self.at];
+        let run = |(&number, _): (&u16, _)| {
+            let index = self.index.of(number)?.wrapping_mul(2);
+            let entry = self.table.wrapping_add(index);
+            let address = whole.memory().word(entry.into()).ok()?;
+            let seen = lines::run(whole, self.routine, insn, address);
+            Some(Run {
+                number,
+                address,
+                seen,
+            })
+        };
+        self.verbs.par_iter().filter_map(run).collect()
+    }
+}
+
+/// What code does with what it reads in the lines.
+#[derive(Default)]
+struct Roles {
+    /// The tables that the numbers of actions are indices of.
+    tables: Vec<Table>,
+    actions: BTreeSet<Place>,
+    /// The `test_attr` that each can come to.
+    attributes: BTreeMap<Place, Vec<u32>>,
+    others: BTreeMap<Compared, Other>,
+    /// Where the parser keeps the numbers of words, for each place in a line.
+    kept: BTreeSet<BTreeSet<Origin>>,
+    /// The place of the preposition that each call gets which also gets an attribute.
+    looks: BTreeMap<(usize, u32), usize>,
+}
+
+impl Roles {
+    fn new(
+        whole: &Whole,
+        words: &Words,
+        dispatches: &[(Table, usize, Origins)],
+        runs: &[Run],
+    ) -> Roles {
+        let seen = || runs.iter().map(|run| &run.seen);
+        let reads: BTreeSet<Place> = seen()
+            .flat_map(|seen| &seen.reads)
+            .map(Read::place)
+            .collect();
+        let given = |(routine, value): (usize, &Origins)| {
+            let ends = whole.trace(routine, value, Cells::Known, |place| reads.contains(&place));
+            ends.intersection(&reads).copied().collect::<Vec<_>>()
+        };
+        let mut roles = Roles::default();
+        for (table, routine, index) in dispatches {
+            let from = given((*routine, index));
+            if !from.is_empty() {
+                roles.tables.push(table.clone());
+            }
+            roles.actions.extend(from);
+        }
+        for (routine, body) in whole.bodies.iter().enumerate() {
+            let tests = body.flow.before.keys();
+            for &pc in tests.filter(|pc| body.code[pc].op == Op::TestAttr) {
+                for place in given((routine, &whole.operands(routine, pc)[1])) {
+                    roles.attributes.entry(place).or_default().push(pc);
+                }
+            }
+        }
+        let tests: BTreeSet<Compared> = seen()
+            .flat_map(|seen| &seen.tests)
+            .map(Test::compared)
+            .collect();
+        let tests: Vec<_> = tests.into_iter().collect();
+        let others = tests
+            .par_iter()
+            .map(|&test| (test, other(whole, words, test)));
+        roles.others = others.collect();
+        for other in roles.others.values() {
+            if let Other::Word(kept, _) = other {
+                roles.kept.insert(kept.clone());
+            }
+        }
+        for seen in seen() {
+            for (call, given) in &seen.calls {
+                let is_attribute = |read: &Read| {
+                    given.contains(&read.at) && roles.attributes.contains_key(&read.place())
+                };
+                let place = given.iter().find_map(|&at| roles.place(seen, at));
+                if let Some(place) = place.filter(|_| seen.reads.iter().any(is_attribute)) {
+                    roles.looks.insert(*call, place);
+                }
+            }
+        }
+        roles
+    }
+
+    /// The lines of a verb. Each starts where the code adds offsets to for the action, and ends
+    /// where the next one starts.
+    fn lines(&self, whole: &Whole, seen: &Seen) -> Vec<Line> {
+        let mut lines: BTreeMap<u32, Line> = BTreeMap::new();
+        for read in seen
+            .reads
+            .iter()
+            .filter(|read| self.actions.contains(&read.place()))
+        {
+            let line = Line {
+                address: read.base.into(),
+                objects: None,
+                prepositions: Vec::new(),
+                attributes: Vec::new(),
+                action: read.value,
+                at: read.at,
+                routines: Vec::new(),
+                others: Vec::new(),
+            };
+            lines.insert(line.address, line);
+        }
+        let mut used: BTreeSet<u32> = lines.values().map(|line| line.at).collect();
+        for test in &seen.tests {
+            let Some((_, line)) = lines.range_mut(..=test.at).next_back() else {
+                continue;
+            };
+            match &self.others[&test.compared()] {
+                Other::Count => line.objects = Some(test.value),
+                Other::Word(kept, words) => {
+                    let place = self.kept.iter().position(|one| one == kept);
+                    let words = words.get(&test.value).map(|(words, _)| words);
+                    let preposition = Preposition {
+                        place: place.map_or(0, |n| n + 1),
+                        number: test.value,
+                        words: words.into_iter().flatten().cloned().collect(),
+                        at: test.at,
+                    };
+                    if test.value != 0 && !line.prepositions.contains(&preposition) {
+                        line.prepositions.push(preposition);
+                    }
+                }
+                Other::Else => continue,
+            }
+            used.insert(test.at);
+        }
+        let mut looks: BTreeMap<u32, Option<usize>> = BTreeMap::new();
+        for read in &seen.reads {
+            let Some((_, line)) = lines.range_mut(..=read.at).next_back() else {
+                continue;
+            };
+            if let Some(tests) = self.attributes.get(&read.place()) {
+                let mut calls = seen
+                    .calls
+                    .iter()
+                    .filter(|(_, given)| given.contains(&read.at));
+                let place = calls.find_map(|(call, _)| self.looks.get(call).copied());
+                let last = looks.entry(line.address).or_default();
+                *last = place.max(*last);
+                // A number that comes to no test means that no attribute is wanted.
+                if !tests.iter().any(|&pc| whole.can_test(pc, read.value)) {
+                    continue;
+                }
+                let wanted = Wanted {
+                    place,
+                    number: read.value,
+                    at: read.at,
+                };
+                if !line.attributes.contains(&wanted) {
+                    line.attributes.push(wanted);
+                }
+            } else if !used.contains(&read.at) && !line.others.contains(&read.at) {
+                line.others.push(read.at);
+            }
+        }
+        for line in lines.values_mut() {
+            line.prepositions.sort();
+            line.attributes.sort();
+            line.others.sort_unstable();
+            if !self.looks.is_empty() {
+                let last = looks.get(&line.address).copied().flatten();
+                line.objects = line.objects.or(Some(last.unwrap_or(0) as u16));
+            }
+        }
+        lines.into_values().collect()
+    }
+
+    /// The place of the preposition at an address.
+    fn place(&self, seen: &Seen, at: u32) -> Option<usize> {
+        let mut tests = seen.tests.iter().filter(|test| test.at == at);
+        tests.find_map(|test| match &self.others[&test.compared()] {
+            Other::Word(kept, _) => Some(self.kept.iter().position(|one| one == kept)? + 1),
+            _ => None,
+        })
+    }
+}

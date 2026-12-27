@@ -14,6 +14,8 @@ pub enum Origin {
     Variable(u8),
     /// The result of the instruction at an address.
     Result(u32),
+    /// What the word of memory at an address holds, for values that were followed through it.
+    Cell(u16),
 }
 
 pub type Origins = BTreeSet<Origin>;
@@ -259,7 +261,7 @@ fn decide(op: Op, operands: &[Option<Number>]) -> Option<bool> {
 }
 
 /// Where an instruction goes on, and for a conditional branch whether its condition holds then.
-fn ways(insn: &Insn) -> Vec<(Target, Option<bool>)> {
+pub fn ways(insn: &Insn) -> Vec<(Target, Option<bool>)> {
     match insn.branch {
         Some(Branch { when, to }) => {
             vec![(to, Some(when)), (Target::Address(insn.next), Some(!when))]

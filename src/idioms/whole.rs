@@ -1,6 +1,6 @@
 //! All routines of a story, and how values go from one to another.
 use super::flow::{Code, Flow, GLOBAL, Origin, Origins, State, follow};
-use crate::{Disassembly, Facts, Insn, Op, Story, layout::Memory, opcode::flag};
+use crate::{Disassembly, Facts, Insn, Known, Op, Story, layout::Memory, opcode::flag};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Body<'a> {
     /// The header, or the first instruction if there is none.
     pub address: u32,
-    defaults: &'a [u16],
+    pub defaults: &'a [u16],
+    pub entry: u32,
     pub code: Code<'a>,
     pub flow: Flow,
 }
@@ -22,6 +23,26 @@ struct Edge {
     values: Vec<Origins>,
 }
 
+/// The words of memory that values are followed through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cells {
+    None,
+    /// Those that are read and written at known addresses.
+    Known,
+    /// Also each word of a table that is written with an unknown index.
+    All,
+}
+
+/// A `storew` to tables with known addresses.
+struct Put {
+    routine: usize,
+    values: Origins,
+    at: Vec<u16>,
+    index: Option<Vec<u16>>,
+    /// The `loadw` with the same index that gives the value, if it copies a table.
+    copies: Option<u32>,
+}
+
 pub struct Whole<'a> {
     pub story: &'a Story,
     facts: &'a Facts,
@@ -33,6 +54,11 @@ pub struct Whole<'a> {
     callers: BTreeMap<usize, Vec<Edge>>,
     /// What is stored to each global.
     stores: BTreeMap<u8, Vec<Edge>>,
+    /// The bases and the indices of each `loadw` for which they are known.
+    loads: BTreeMap<u32, (Vec<u16>, Vec<u16>)>,
+    puts: Vec<Put>,
+    /// The addresses of all tables that are read or written.
+    starts: BTreeSet<u16>,
 }
 
 impl<'a> Whole<'a> {
@@ -63,6 +89,7 @@ impl<'a> Whole<'a> {
             (known.contains(&routine.address) && code.contains_key(&routine.entry)).then(|| Body {
                 address: routine.address.unwrap_or(routine.entry),
                 defaults: &routine.locals,
+                entry: routine.entry,
                 flow: follow(&code, routine.entry, State::default(), None),
                 code,
             })
@@ -81,8 +108,12 @@ impl<'a> Whole<'a> {
             targets,
             callers: BTreeMap::new(),
             stores: BTreeMap::new(),
+            loads: BTreeMap::new(),
+            puts: Vec::new(),
+            starts: BTreeSet::new(),
         };
         whole.connect();
+        whole.tables();
         whole
     }
 
@@ -107,6 +138,62 @@ impl<'a> Whole<'a> {
         (self.callers, self.stores) = (callers, stores);
     }
 
+    /// Find the words of memory that code reads and writes at known addresses.
+    fn tables(&mut self) {
+        let (mut loads, mut puts, mut starts) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
+        for (routine, body) in self.bodies.iter().enumerate() {
+            for &pc in body.flow.before.keys() {
+                let op = body.code[&pc].op;
+                if !matches!(op, Op::Loadw | Op::Storew) {
+                    continue;
+                }
+                let known = |n: usize| self.numbers(routine, pc, n);
+                let Some(at) = known(0) else { continue };
+                starts.extend(&at);
+                let index = known(1);
+                if op == Op::Loadw {
+                    loads.extend(index.map(|index| (pc, (at, index))));
+                    continue;
+                }
+                let operands = self.operands(routine, pc);
+                let copies = |&origin: &Origin| match origin {
+                    Origin::Result(from) if body.code.get(&from)?.op == Op::Loadw => {
+                        let same = self.operands(routine, from)[1] == operands[1];
+                        same.then_some(from)
+                    }
+                    _ => None,
+                };
+                puts.push(Put {
+                    copies: operands[2].iter().find_map(copies),
+                    values: operands.into_iter().nth(2).unwrap_or_default(),
+                    routine,
+                    at,
+                    index,
+                });
+            }
+        }
+        (self.loads, self.puts, self.starts) = (loads, puts, starts);
+    }
+
+    /// All that an operand can be, if the facts know it or if it comes from nothing but constants.
+    pub fn numbers(&self, routine: usize, pc: u32, operand: usize) -> Option<Vec<u16>> {
+        let op = self.bodies[routine].code[&pc].op;
+        // The operation of a `storew` starts with the value.
+        let place = operand + usize::from(op == Op::Storew);
+        let mut facts = self.facts.at(pc);
+        let fact = facts.find(|o| o.name().strip_prefix("z.") == Some(op.name()));
+        let known = fact.and_then(|fact| fact.operands().get(place).copied());
+        if let Some(known @ Known::Numbers(_)) = known.map(|value| &value.known) {
+            return Some(known.values());
+        }
+        let ends = self.sources(routine, &self.operands(routine, pc)[operand], |_| false);
+        let number = |(_, origin): Place| match origin {
+            Origin::Constant(n) => Some(n),
+            _ => None,
+        };
+        ends.into_iter().map(number).collect()
+    }
+
     pub fn memory(&self) -> Memory<'a> {
         self.story.memory()
     }
@@ -124,6 +211,19 @@ impl<'a> Whole<'a> {
             .iter()
             .filter_map(|a| self.places.get(a).copied())
             .collect()
+    }
+
+    /// Whether the facts allow that a `test_attr` gets the number of an attribute.
+    pub fn can_test(&self, pc: u32, attribute: u16) -> bool {
+        let mut tests = self.facts.at(pc).filter(|o| o.name() == "z.attr");
+        tests.all(|test| {
+            let number = test.operands().get(1).copied();
+            number.is_none_or(|value| value.known.has(attribute))
+        })
+    }
+
+    pub fn is_routine(&self, address: u32) -> bool {
+        self.places.contains_key(&address)
     }
 
     pub fn operands(&self, routine: usize, pc: u32) -> Vec<Origins> {
@@ -192,6 +292,17 @@ impl<'a> Whole<'a> {
         &self,
         routine: usize,
         origins: &Origins,
+        stop: impl FnMut(Place) -> bool,
+    ) -> BTreeSet<Place> {
+        self.trace(routine, origins, Cells::None, stop)
+    }
+
+    /// The same, and also through words of memory.
+    pub fn trace(
+        &self,
+        routine: usize,
+        origins: &Origins,
+        cells: Cells,
         mut stop: impl FnMut(Place) -> bool,
     ) -> BTreeSet<Place> {
         let mut seen: BTreeSet<Place> = origins.iter().map(|&o| (routine, o)).collect();
@@ -200,7 +311,10 @@ impl<'a> Whole<'a> {
         while let Some(place) = work.pop() {
             let from = match stop(place) {
                 true => Vec::new(),
-                false => self.behind(place),
+                false => match self.through(place, cells) {
+                    Some(from) => from,
+                    None => self.behind(place),
+                },
             };
             if from.is_empty() {
                 ends.insert(place);
@@ -208,6 +322,51 @@ impl<'a> Whole<'a> {
             work.extend(from.into_iter().filter(|&p| seen.insert(p)));
         }
         ends
+    }
+
+    /// What a value from memory comes from: the words that a `loadw` reads, or what is put there.
+    fn through(&self, (routine, origin): Place, follow: Cells) -> Option<Vec<Place>> {
+        if follow == Cells::None {
+            return None;
+        }
+        let cells = |routine: usize, bases: &[u16], index: &[u16]| {
+            let cell = |&at: &u16| {
+                let words = index
+                    .iter()
+                    .map(move |&n| at.wrapping_add(n.wrapping_mul(2)));
+                words.map(move |at| (routine, Origin::Cell(at)))
+            };
+            bases.iter().flat_map(cell).collect::<Vec<_>>()
+        };
+        match origin {
+            Origin::Result(pc) => {
+                let (bases, index) = self.loads.get(&pc)?;
+                Some(cells(routine, bases, index))
+            }
+            Origin::Cell(at) => {
+                let mut from = Vec::new();
+                let table = self.starts.range(..=at).next_back();
+                for put in &self.puts {
+                    let index = put.at.iter().find_map(|base| {
+                        let index = at.checked_sub(*base).filter(|n| n % 2 == 0)? / 2;
+                        let hits = match &put.index {
+                            Some(known) => known.contains(&index),
+                            None => follow == Cells::All && Some(base) == table,
+                        };
+                        hits.then_some(index)
+                    });
+                    let Some(index) = index else { continue };
+                    match put.copies.and_then(|pc| self.loads.get(&pc)) {
+                        Some((bases, _)) => from.extend(cells(put.routine, bases, &[index])),
+                        None => from.extend(put.values.iter().map(|&o| (put.routine, o))),
+                    }
+                }
+                let first = self.memory().word(at.into()).ok();
+                from.extend(first.map(|n| (routine, Origin::Constant(n))));
+                Some(from)
+            }
+            _ => None,
+        }
     }
 
     fn behind(&self, place: Place) -> Vec<Place> {
@@ -220,7 +379,7 @@ impl<'a> Whole<'a> {
                 .collect::<Vec<_>>()
         };
         match origin {
-            Origin::Constant(_) => Vec::new(),
+            Origin::Constant(_) | Origin::Cell(_) => Vec::new(),
             Origin::Variable(global @ GLOBAL..) => {
                 let stores = self.stores.get(&global).into_iter().flatten();
                 let at = self.story.layout().globals + 2 * u32::from(global - GLOBAL);

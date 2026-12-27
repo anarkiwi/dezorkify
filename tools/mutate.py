@@ -32,10 +32,12 @@ FLOW = Path("src/idioms/flow.rs")
 WHOLE = Path("src/idioms/whole.rs")
 WORDS = Path("src/idioms/words.rs")
 EXITS = Path("src/idioms/exits.rs")
+LINES = Path("src/idioms/lines.rs")
+GRAMMAR = Path("src/idioms/grammar.rs")
 TESTS = "cargo test --release --locked --test pcode -- --include-ignored".split()
 LISTING_TESTS = "cargo test --release --locked --test audit --test decode".split()
 READER_TESTS = "cargo test --release --locked --test facts".split()
-IDIOM_TESTS = "cargo test --release --locked --test idioms".split()
+IDIOM_TESTS = "cargo test --release --locked --test idioms --test grammar --no-fail-fast".split()
 # A broken analysis can go on for ever.
 SECONDS = 600
 PLUGIN_TESTS = "cargo test --release --locked --features mlir --test mlir".split()
@@ -761,6 +763,32 @@ CHANGES = [
     ("any number is an object", EXITS, "(1..=objects).contains(&usize::from(*n))", "*n < 999"),
     ("a routine leads to an object", EXITS, "|_| Kind::Routine", "|_| Kind::To"),
     ("a condition is that of any way", EXITS, ".filter(common)", ""),
+    ("a copied table loses its places", WHOLE, "match put.copies.and_then", "match None.and_then"),
+    ("any write is to any word", WHOLE, "follow == Cells::All && Some(base)", "Some(base)"),
+    ("a known branch goes both ways", LINES, "holds.is_some() && side != holds", "false"),
+    ("a routine has no lines", LINES, "value.from == From::Table", "false"),
+    (
+        "arithmetic forgets what was read",
+        LINES,
+        "(from, From::Else) | (From::Else, from) => from",
+        "(From::Table, From::Else) | (From::Else, From::Table) => From::Table",
+    ),
+    ("a number is compared with itself", LINES, "(first, n + 1)", "(first, 0)"),
+    ("the index is the number", GRAMMAR, "index.steps.push((insn.op, constant, first));", ""),
+    (
+        "the constant comes last",
+        GRAMMAR,
+        "arithmetic(op, constant, n)",
+        "arithmetic(op, n, constant)",
+    ),
+    ("what is kept is not known", GRAMMAR, "!is_load(insn)", "false"),
+    ("no routine is called", GRAMMAR, "if roles.actions.is_empty() {", "if false {"),
+    ("all is in the first line", GRAMMAR, "(..=test.at).next_back()", "(..=test.at).next()"),
+    ("places start at 0", GRAMMAR, "|n| n + 1)", "|n| n)"),
+    ("nothing counts", GRAMMAR, "| Op::DecChk => true", "| Op::DecChk => false"),
+    ("no object is looked for", GRAMMAR, "last.unwrap_or(0) as u16", "0"),
+    ("any attribute is wanted", GRAMMAR, "whole.can_test(pc, read.value)", "true"),
+    ("any word is a routine", GRAMMAR, "whole.is_routine(address)", "true"),
 ]
 
 
@@ -772,7 +800,7 @@ def noticed(path: Path) -> str:
         if subprocess.run(build, capture_output=True, check=False).returncode:
             return "the compiler"
     others = {DESCENT: LISTING_TESTS, AUDIT: LISTING_TESTS, READER: READER_TESTS}
-    others |= dict.fromkeys([FLOW, WHOLE, WORDS, EXITS], IDIOM_TESTS)
+    others |= dict.fromkeys([FLOW, WHOLE, WORDS, EXITS, LINES, GRAMMAR], IDIOM_TESTS)
     tests = PLUGIN_TESTS if plugin else others.get(path, TESTS)
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "text": True}
     with subprocess.Popen(tests, start_new_session=True, **pipes) as run:
