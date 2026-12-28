@@ -22,6 +22,7 @@ struct Routine {
     name: String,
     messages: Vec<String>,
     shape: Shape,
+    tree: Vec<(&'static str, usize)>,
 }
 
 // ZIL comments discard the next expression. Escapes can quote delimiters in atoms too.
@@ -93,6 +94,8 @@ fn parse(text: &str) -> Vec<Routine> {
         let Some(name) = words.next() else { break };
         let mut stack = vec!["ROUTINE"];
         let mut messages = vec![];
+        let mut tree = vec![];
+        let mut starts = vec![0];
         let mut shape = Shape::default();
         let mut depth = 0;
         let mut recursive = false;
@@ -128,6 +131,7 @@ fn parse(text: &str) -> Vec<Routine> {
                         _ if op == name => recursive = true,
                         _ => (),
                     }
+                    starts.push(tree.len());
                     stack.push(op);
                 }
                 "(" => {
@@ -137,10 +141,26 @@ fn parse(text: &str) -> Vec<Routine> {
                         shape.cognitive += usize::from(*n > 0);
                         *n += 1;
                     }
+                    starts.push(tree.len());
                     stack.push("(");
                 }
                 ")" | ">" => {
-                    match stack.pop() {
+                    let head = stack.pop();
+                    let label = match head {
+                        Some("COND") => "COND",
+                        Some("REPEAT") => "REPEAT",
+                        Some("PROG") => "PROG",
+                        Some("AND") => "AND",
+                        Some("OR") => "OR",
+                        Some("NOT") => "NOT",
+                        Some("RETURN") => "RETURN",
+                        Some("AGAIN") => "AGAIN",
+                        Some("ROUTINE") => "ROUTINE",
+                        Some("(") => "list",
+                        _ => "form",
+                    };
+                    tree.push((label, starts.pop().unwrap()));
+                    match head {
                         Some("COND") => {
                             arms.pop();
                             depth -= 1;
@@ -154,6 +174,7 @@ fn parse(text: &str) -> Vec<Routine> {
                         result.push(Routine {
                             name: name.into(),
                             messages,
+                            tree,
                             shape,
                         });
                         break;
@@ -192,6 +213,28 @@ fn unique(rows: &[Routine]) -> BTreeMap<&[String], &Routine> {
         .collect()
 }
 
+/// Intern ordered subtrees in postorder, counting repeated occurrences separately.
+fn difference(a: &Routine, b: &Routine) -> usize {
+    let mut ids = BTreeMap::new();
+    let mut balance = Vec::<isize>::new();
+    for (routine, sign) in [(a, 1), (b, -1)] {
+        let mut forest = Vec::new();
+        for &(label, start) in &routine.tree {
+            let mut children = Vec::new();
+            while forest.last().is_some_and(|&(at, _)| at >= start) {
+                children.push(forest.pop().unwrap().1);
+            }
+            let id = *ids.entry((label, children)).or_insert_with(|| {
+                balance.push(0);
+                balance.len() - 1
+            });
+            balance[id] += sign;
+            forest.push((start, id));
+        }
+    }
+    balance.into_iter().map(isize::unsigned_abs).sum()
+}
+
 pub(super) fn compare(files: &[String], emitted: &str) -> Value {
     let original: Vec<_> = files.iter().flat_map(|s| parse(s)).collect();
     let recovered = parse(emitted);
@@ -201,7 +244,9 @@ pub(super) fn compare(files: &[String], emitted: &str) -> Value {
     for (key, a) in before {
         if let Some(b) = after.get(key) {
             pairs.push(
-                json!({"original":a.name,"recovered":b.name,"before":a.shape,"after":b.shape}),
+                json!({"original":a.name,"recovered":b.name,"before":a.shape,"after":b.shape,
+                "different_subtrees":difference(a,b),
+                "cognitive_ratio":(a.shape.cognitive>0).then(|| b.shape.cognitive as f64 / a.shape.cognitive as f64)}),
             );
         }
     }
@@ -235,6 +280,17 @@ mod tests {
         assert_eq!(pair["before"]["numbers"], 1);
         assert_eq!(pair["after"]["joins"], 1);
         assert_eq!(pair["after"]["cognitive"], 1);
+    }
+
+    #[test]
+    fn subtree_comparison_ignores_names_and_keeps_child_order() {
+        let a = r#"<ROUTINE A (X) <F .X> <REPEAT () <TELL "hello">>>"#;
+        let b = r#"<ROUTINE B (Y) <G .Y> <REPEAT () <TELL "hello">>>"#;
+        let c = r#"<ROUTINE C (X) <REPEAT () <TELL "hello">> <F .X>>"#;
+        let same = compare(&[a.into()], b);
+        assert_eq!(same["pairs"][0]["different_subtrees"], 0);
+        assert_eq!(same["pairs"][0]["cognitive_ratio"], 1.0);
+        assert_eq!(compare(&[a.into()], c)["pairs"][0]["different_subtrees"], 2);
     }
 
     #[test]
