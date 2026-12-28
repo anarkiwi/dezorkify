@@ -398,7 +398,9 @@ impl Writer<'_> {
                 format!("<CLEAR {}>", arg())
             }
             ReadChar if args.is_empty() => "<INPUT 1>".into(),
-            SetCursor if args.len() == 1 => format!("<CURSET {} 0>", arg()),
+            SetCursor if self.story.layout().version != 6 && args.len() == 1 => {
+                format!("<CURSET {} 0>", arg())
+            }
             Jump | Nop => String::new(),
             Print => return Ok(Form::Tell(text())),
             PrintRet => return Ok(Form::Tell(format!("{} CR", text()))),
