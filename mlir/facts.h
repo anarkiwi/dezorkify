@@ -12,11 +12,14 @@
 
 namespace z {
 
+struct Roles;
+
 /// What the analysis was told.
 struct Told {
   llvm::SmallVector<llvm::StringRef> assumed;
   llvm::SmallVector<unsigned> open;
   bool globals, basis;
+  const Roles *roles = nullptr;
 };
 
 /// Write the facts of a module to a file.

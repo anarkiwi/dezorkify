@@ -1,5 +1,7 @@
 # Recovering ZIL
 
+See [initializer roles](facts.md#initializer-roles) for optional MLIR evidence and [paired replay](roundtrip.md#comparing-mlir-recovery) for verification.
+
 ```sh
 dezorkify zil original.z3 --metrics=quality.json > recovered.zil
 zilf recovered.zil

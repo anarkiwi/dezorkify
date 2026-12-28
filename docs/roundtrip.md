@@ -110,3 +110,15 @@ Put shared plain-text `*.txt` scripts at the corpus root and game-specific scrip
 Optional files apply only on failure. An `assisted/` directory supplies an alternative source tree. A `routine` file supplies one hexadecimal routine header address. A `restore-tabs` marker replaces Unicode replacement characters with tabs in the generated ZIL. Use it only for verified tab corruption.
 
 The pinned corpus uses routine hints for Enchanter and Planetfall and restored tabs for Zork I. Source compatibility copies repair Zork II's misplaced COND delimiter, Planetfall's truncated object and missing MOVES declaration, Sorcerer's malformed predicate and Trinity's escaped space in a routine name.
+
+## Comparing MLIR recovery
+
+With the CLI and LLVM 22 tools on PATH and `Z_PLUGIN` set to the plugin, generate a new directory of facts keyed by story SHA-256. The helper uses the default sweep and omits block globals and per-value basis to reduce work. Role evidence still carries its module assumptions.
+
+```sh
+JOBS=4 tools/recover-facts.sh out/ifarchive/corpus out/facts
+dezorkify roundtrip --stories-only --jobs 4 --facts-dir out/facts --apply-facts \
+  out/ifarchive/corpus out/trial --baseline out/before/report.json
+```
+
+The ordinary build remains in `recovered`. The paired `facts_recovered` result includes [role counts](facts.md#initializer-roles). If the emitted source matches byte for byte the result reuses the ordinary build and replays and sets `reused`. Otherwise it builds and replays independently. The report compares the ordinary arm to the supplied baseline and the trial to the ordinary arm on the same inputs. Both comparisons gate exit status. See `facts_benchmark` for changed exact titles. Omit `--apply-facts` for a shadow comparison. A missing or damaged file fails the run.

@@ -11,7 +11,7 @@ use std::{
 use thiserror::Error as ThisError;
 
 /// The version of the format that is read. A file with another major version is refused.
-const VERSION: [u32; 2] = [1, 1];
+const VERSION: [u32; 2] = [1, 2];
 /// Variables from this one are globals.
 const FIRST_GLOBAL: u8 = 16;
 const GLOBALS: usize = 256 - FIRST_GLOBAL as usize;
@@ -267,6 +267,33 @@ struct Globals {
     others: Others,
 }
 
+/// The interpretation of a word at its original byte address.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Routine,
+    Text,
+    Table,
+    Conflict,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Origin {
+    pub routine: Option<u32>,
+    pub pc: u32,
+    pub ordinal: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Initializer {
+    pub address: u32,
+    pub word: u16,
+    pub role: Role,
+    pub sources: Vec<Origin>,
+    needs: Option<usize>,
+}
+
 #[derive(Deserialize)]
 struct File {
     #[serde(rename = "version")]
@@ -281,6 +308,8 @@ struct File {
     values: Vec<Entry>,
     facts: Vec<Fact>,
     routines: Vec<Routine>,
+    #[serde(default)]
+    roles: Vec<Initializer>,
     #[serde(default)]
     globals: Globals,
     #[serde(flatten)]
@@ -315,6 +344,7 @@ pub struct About {
 /// The facts of a story.
 pub struct Facts {
     pub about: About,
+    roles: Vec<Initializer>,
     values: Vec<Value>,
     needs: Vec<Arc<Needs>>,
     facts: Vec<Fact>,
@@ -493,8 +523,19 @@ impl Facts {
             without: file.without,
             unknown,
         };
-        Ok(Facts {
+        let mut roles = file.roles;
+        roles.sort_unstable_by_key(|i| i.address);
+        check(
+            roles.windows(2).all(|pair| {
+                pair[1].address > pair[0].address.saturating_add(1)
+                    || pair[0].address != pair[1].address
+                        && pair.iter().all(|i| i.role == Role::Conflict)
+            }),
+            || "overlapping initializer evidence".into(),
+        )?;
+        let facts = Facts {
             about,
+            roles,
             values,
             needs,
             facts: file.facts,
@@ -503,7 +544,32 @@ impl Facts {
             operations,
             blocks,
             columns,
-        })
+        };
+        for init in &facts.roles {
+            let at = init.address;
+            check(
+                story.memory().word(at).ok() == Some(init.word)
+                    && init.needs.is_none_or(|n| n < facts.needs.len())
+                    && !init.sources.is_empty()
+                    && init.sources.iter().all(|source| {
+                        facts.at(source.pc).any(|op| {
+                            op.routine == source.routine
+                                && op.number == source.ordinal
+                                && op.name() == source.name
+                                && !op.never()
+                        })
+                    }),
+                || format!("invalid initializer evidence at {at:x}"),
+            )?;
+        }
+        Ok(facts)
+    }
+
+    /// Original words with their use sites and optional assumption basis.
+    pub fn initializers(&self) -> impl Iterator<Item = (&Initializer, Option<&Needs>)> {
+        self.roles
+            .iter()
+            .map(|i| (i, i.needs.map(|n| self.needs[n].as_ref())))
     }
 
     /// All operations, routine by routine, and there by the address of the instruction.

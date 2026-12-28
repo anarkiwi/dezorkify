@@ -7,11 +7,27 @@ use std::{
     io::{self, Write},
 };
 
+pub(crate) fn instructions(found: &Disassembly) -> BTreeMap<u32, Insn> {
+    let code = found.routines.iter().flat_map(|r| &r.code);
+    code.map(|line| (line.insn.pc, line.insn)).collect()
+}
+
+/// A branch may continue in the shared tail of another routine.
+pub(crate) fn reachable(code: &BTreeMap<u32, Insn>, entry: u32) -> BTreeSet<u32> {
+    let mut paths = vec![entry];
+    let mut reached = BTreeSet::new();
+    while let Some(pc) = paths.pop() {
+        if reached.insert(pc) {
+            paths.extend(code.get(&pc).into_iter().flat_map(Insn::successors));
+        }
+    }
+    reached
+}
+
 /// Write a module with a function for each routine of the listing.
 pub fn lift(story: &Story, found: &Disassembly, out: &mut impl Write) -> io::Result<()> {
     let layout = story.layout();
-    let code = found.routines.iter().flat_map(|r| &r.code);
-    let code: BTreeMap<u32, Insn> = code.map(|line| (line.insn.pc, line.insn)).collect();
+    let code = instructions(found);
     let named = found.routines.iter().filter_map(|r| Some((r.address?, r)));
     let routines: BTreeMap<u32, &Routine> = named.collect();
     let entry = found.routines.iter().find(|r| r.entry == layout.initial_pc);
@@ -141,13 +157,7 @@ impl<'a> Lifter<'a> {
         routines: &'a BTreeMap<u32, &'a Routine>,
         entry: u32,
     ) -> Self {
-        let mut paths = vec![entry];
-        let mut reached = BTreeSet::new();
-        while let Some(pc) = paths.pop() {
-            if reached.insert(pc) {
-                paths.extend(code.get(&pc).into_iter().flat_map(Insn::successors));
-            }
-        }
+        let reached = reachable(code, entry);
         let mut lifter = Lifter {
             layout,
             routines,

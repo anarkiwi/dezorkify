@@ -23,12 +23,17 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Threading.h"
+#include "mlir/Interfaces/MemorySlotInterfaces.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/Passes.h"
 #include "objects.h"
+#include "roles.h"
 #include "z.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SCCIterator.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -612,12 +617,29 @@ struct State {
   bool knows(const State &other) const;
 };
 
+/// The parts of the solve that depend on SSA and control flow alone.
+struct Structure {
+  Structure(ModuleOp module, AnalysisManager &manager)
+      : dominance(manager.getAnalysis<DominanceInfo>()) {
+    for (auto function : module.getOps<func::FuncOp>()) {
+      equals.add(function.getBody(), dominance);
+      for (Block &block : function.getBody())
+        if (z::Loop loop(&block, dominance); loop)
+          loops.try_emplace(&block, std::move(loop));
+    }
+  }
+
+  DominanceInfo &dominance;
+  z::Equals equals;
+  DenseMap<Block *, z::Loop> loops;
+};
+
 class Analyzer : State {
 public:
   /// Those of `strays` have versions from the start, and others are added.
   /// `limits` has the ends of tables from a completed run.
   Analyzer(ModuleOp module, const Options &options, const Strays &strays,
-           const z::Ends *limits);
+           const z::Ends *limits, const Structure &structure);
 
   /// Find all that holds.
   LogicalResult solve();
@@ -629,6 +651,7 @@ public:
   /// each effect as if it were the first time.
   bool isClosed();
   const State &state() const { return *this; }
+  unsigned visits = 0;
   void restore(const State &state) { State::operator=(state); }
 
   /// Whether something can run that the text does not have.
@@ -905,11 +928,10 @@ private:
   const z::Ends *limits;
   z::Sets sets;
   std::optional<z::Objects> objects;
-  DominanceInfo dominance;
+  DominanceInfo &dominance;
   std::unique_ptr<Cycles> cycles;
-  z::Equals equals;
-  /// The loop of each header.
-  DenseMap<Block *, z::Loop> loops;
+  const z::Equals &equals;
+  const DenseMap<Block *, z::Loop> &loops;
 
   int version = 5, dynamicEnd = 0, staticEnd = 0, globals = 0;
   /// Where the globals end that the text names by constant numbers.
@@ -982,9 +1004,11 @@ private:
 };
 
 Analyzer::Analyzer(ModuleOp module, const Options &options,
-                   const Strays &strays, const z::Ends *limits)
+                   const Strays &strays, const z::Ends *limits,
+                   const Structure &structure)
     : State(strays), module(module), options(options), limits(limits),
-      dominance(module) {
+      dominance(structure.dominance), equals(structure.equals),
+      loops(structure.loops) {
   auto number = [&](StringRef name, int otherwise) {
     auto attr = module->getAttrOfType<IntegerAttr>(name);
     return attr ? int(attr.getInt()) : otherwise;
@@ -1190,8 +1214,6 @@ LogicalResult Analyzer::initialize() {
         !(*objects && objects->isOther(address, address + 1)))
       program.named.set(found->second);
 
-  for (func::FuncOp function : functions)
-    equals.add(function.getBody(), dominance);
   auto add = [&](Value value) { index.try_emplace(value, index.size()); };
   for (func::FuncOp function : functions)
     function.walk([&](Block *block) {
@@ -1200,14 +1222,9 @@ LogicalResult Analyzer::initialize() {
         llvm::for_each(op.getResults(), add);
     });
   values.resize(index.size());
-  for (func::FuncOp function : functions)
-    for (Block &block : function.getBody())
-      if (z::Loop loop(&block, dominance); loop) {
-        llvm::BitVector none(block.getNumArguments());
-        SmallVector<llvm::BitVector, 1> open(loop.roots().size(), none);
-        opens[&block] = std::move(open);
-        loops.try_emplace(&block, std::move(loop));
-      }
+  for (const auto &[block, loop] : loops)
+    opens[block].assign(loop.roots().size(),
+                        llvm::BitVector(block->getNumArguments()));
 
   // Each routine comes after those that it calls, but for recursion.
   llvm::BitVector seen(functions.size());
@@ -3238,6 +3255,7 @@ bool Analyzer::act(Operation *op) {
 }
 
 void Analyzer::visit(unsigned place) {
+  ++visits;
   here = place;
   if (place >= blocks.size()) {
     Gate *gate = &gates[(place - blocks.size()) / 2];
@@ -3451,11 +3469,110 @@ void Analyzer::annotate(const z::Ends &tables) {
 // The pass
 //===----------------------------------------------------------------------===//
 
-struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
+/// Remove facts before comparing operations or solving under new assumptions.
+/// Unreachable instructions and unconstrained results receive no annotation.
+static void clearFacts(ModuleOp module) {
+  auto empty = ArrayAttr::get(module.getContext(), {});
+  module.walk([&](Operation *op) {
+    for (NamedAttribute attr : op->getDiscardableAttrDictionary()) {
+      StringRef key = attr.getName().getValue();
+      if (llvm::is_contained({"z.in", "z.out", "z.globals", "z.never", "z.from",
+                              "z.apart", "z.ends", "z.assumes", "z.needs",
+                              "z.needs_globals", "z.without"},
+                             key))
+        op->removeDiscardableAttr(attr.getName());
+    }
+    if (auto dispatch = dyn_cast<z::Dispatch>(op)) {
+      dispatch.setTargetsAttr(empty);
+      dispatch.setComplete(false);
+    }
+  });
+}
+
+/// Keep the standalone pass and the recovery pipeline on the same options.
+template <class Base> struct Settings : Base {
+  Settings() = default;
+  Settings(const Settings &other) : Base(other) {}
+  template <class Other> explicit Settings(const Other &options) {
+    assumed = ArrayRef<std::string>(options.assumed);
+    open = ArrayRef<unsigned>(options.open);
+    globals = options.globals.getValue();
+    basis = options.basis.getValue();
+    reverse = options.reverse.getValue();
+    closed = options.closed.getValue();
+    leaveOut = options.leaveOut.getValue();
+    trace = options.trace.getValue();
+  }
+  LogicalResult writeFacts(ModuleOp module, const z::Roles *roles = nullptr) {
+    z::Told told{{},
+                 {open.begin(), open.end()},
+                 globals,
+                 basis && leaveOut.empty(),
+                 roles};
+    for (const std::string &name : assumed)
+      if (name != leaveOut && (leaveOut != "ALL" || name == Found))
+        told.assumed.push_back(name);
+    llvm::sort(told.assumed);
+    llvm::sort(told.open);
+    return z::writeFacts(module, facts, told);
+  }
+
+  typename Base::template ListOption<std::string> assumed{
+      *this, "assume", llvm::cl::desc("The assumptions that facts may rest on"),
+      llvm::cl::list_init<std::string>({Tables.str(), Bounds.str(), Named.str(),
+                                        Referred.str(), Found.str(),
+                                        Interrupt.str(), Next.str()})};
+  typename Base::template ListOption<unsigned> open{
+      *this, "open",
+      llvm::cl::desc("The instructions of which nothing is assumed")};
+  typename Base::template Option<bool> globals{
+      *this, "globals", llvm::cl::desc("Write the globals at each block"),
+      llvm::cl::init(false)};
+  typename Base::template Option<bool> reverse{
+      *this, "reverse",
+      llvm::cl::desc("Visit in the reverse order, to test that facts stay"),
+      llvm::cl::init(false)};
+  typename Base::template Option<bool> basis{
+      *this, "basis", llvm::cl::desc("Write which assumptions each fact needs"),
+      llvm::cl::init(false)};
+  typename Base::template Option<std::string> leaveOut{
+      *this, "without",
+      llvm::cl::desc("Go on without this assumption, or `ALL`, and write what "
+                     "still holds, to test the needs of facts")};
+  typename Base::template Option<bool> closed{
+      *this, "closed",
+      llvm::cl::desc("Fail if one more visit finds more, to test the runs"),
+      llvm::cl::init(false)};
+  typename Base::template Option<bool> trace{
+      *this, "trace",
+      llvm::cl::desc("Report worklist visits and solver restarts")};
+  typename Base::template Option<std::string> facts{
+      *this, "facts",
+      llvm::cl::desc("Also write the facts to a file of this name")};
+};
+
+struct Recovery : Settings<PassPipelineOptions<Recovery>> {
+  Recovery() {
+    globals = true;
+    basis = true;
+  }
+};
+
+/// The result lives on the module. A preserved key certifies which inputs
+/// produced it. A pass that changes the program invalidates this analysis.
+struct Solution {
+  explicit Solution(ModuleOp) {}
+  using Key = std::tuple<SmallVector<std::string>, SmallVector<unsigned>, bool,
+                         bool, bool, bool, std::string>;
+  Key key;
+};
+
+struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Analyze)
 
   Analyze() = default;
-  Analyze(const Analyze &other) : PassWrapper(other) {}
+  using Settings::Settings;
+  Analyze(const Analyze &other) : Settings(other) {}
 
   StringRef getArgument() const final { return "z-analyze"; }
   StringRef getDescription() const final {
@@ -3467,6 +3584,17 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     // A write that only the analysis finds has no place in the order of the
     // run that finds it, so the next one has the places.
     Strays strays;
+    const bool cached = getCachedAnalysis<Structure>().has_value();
+    const auto &structure = getAnalysis<Structure>();
+    unsigned solves = 0, writes = 0, refinements = 0, rollbacks = 0, visits = 0;
+    auto report = llvm::scope_exit([&] {
+      if (trace)
+        llvm::errs() << "z-analyze structure=" << (cached ? "reused" : "new")
+                     << " solves=" << solves << " writes=" << writes
+                     << " refinements=" << refinements
+                     << " rollbacks=" << rollbacks << " visits=" << visits
+                     << "\n";
+    });
     // More bases make tables shorter, so the ends come from a completed run,
     // and stay in the next.
     std::optional<z::Ends> ends;
@@ -3480,16 +3608,20 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     for (;;) {
       // What the run before this one had is in pieces that few others fit in.
       malloc_trim(0);
-      Analyzer analyzer(module, options, strays, limits);
+      ++solves;
+      Analyzer analyzer(module, options, strays, limits, structure);
+      auto count = llvm::scope_exit([&] { visits += analyzer.visits; });
       if (failed(analyzer.solve()))
         return failure();
       if (strays != analyzer.found() && !analyzer.isLost()) {
+        ++writes;
         strays = analyzer.found();
         continue;
       }
       if (!ends) {
         ends.emplace(analyzer.ends());
         if (!ends->empty()) {
+          ++refinements;
           limits = &*ends;
           without = strays;
           whole.insert_range(analyzer.dispatches(false));
@@ -3504,6 +3636,7 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
                      llvm::any_of(analyzer.dispatches(true), [&](auto *op) {
                        return whole.contains(op);
                      }))) {
+        ++rollbacks;
         limits = nullptr;
         strays = std::move(without);
         continue;
@@ -3593,52 +3726,103 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     options.globals = globals;
     options.reverse = reverse;
     ModuleOp module = getOperation();
+    Solution::Key key{{assumed.begin(), assumed.end()},
+                      {open.begin(), open.end()},
+                      globals,
+                      reverse,
+                      basis,
+                      closed,
+                      leaveOut};
+    if (auto solved = getCachedAnalysis<Solution>();
+        solved && solved->get().key == key) {
+      if (trace)
+        llvm::errs()
+            << "z-analyze solution=reused solves=0 visits=0 changed=0\n";
+      if (!facts.empty() && failed(writeFacts(module)))
+        signalPassFailure();
+      markAllAnalysesPreserved();
+      return;
+    }
+    SmallVector<std::pair<Operation *, DictionaryAttr>> before;
+    if (trace)
+      module.walk([&](Operation *op) {
+        before.emplace_back(op, op->getAttrDictionary());
+      });
+    clearFacts(module);
     if (failed(analyze(module, options)) ||
-        (!facts.empty() && failed(writeFacts(module))))
+        (!facts.empty() && failed(writeFacts(module)))) {
+      signalPassFailure();
+      return;
+    }
+    if (trace) {
+      auto changed = llvm::count_if(before, [](const auto &entry) {
+        return entry.first->getAttrDictionary() != entry.second;
+      });
+      llvm::errs() << "z-analyze changed=" << changed << "\n";
+    }
+    getAnalysis<Solution>().key = std::move(key);
+    markAnalysesPreserved<DominanceInfo, Structure, Solution>();
+  }
+};
+
+/// The nested function manager invalidates analyses of the enclosing module.
+/// Skip it when there are no slots left, so subsequent solves can reuse them.
+struct Prepare : PassWrapper<Prepare, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Prepare)
+
+  Prepare() { pipeline.addNestedPass<func::FuncOp>(createMem2Reg()); }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    pipeline.getDependentDialects(registry);
+  }
+
+  void runOnOperation() override {
+    auto slots = getOperation().walk([](PromotableAllocationOpInterface op) {
+      return op.getPromotableSlots().empty() ? WalkResult::advance()
+                                             : WalkResult::interrupt();
+    });
+    if (!slots.wasInterrupted())
+      markAllAnalysesPreserved();
+    else if (failed(runPipeline(pipeline, getOperation())))
       signalPassFailure();
   }
 
-  LogicalResult writeFacts(ModuleOp module) {
-    z::Told told{{}, {open.begin(), open.end()}, globals, basis};
-    for (const std::string &name : assumed)
-      if (name != leaveOut && (leaveOut != "ALL" || name == Found))
-        told.assumed.push_back(name);
-    llvm::sort(told.assumed);
-    llvm::sort(told.open);
-    return z::writeFacts(module, facts, told);
-  }
+  OpPassManager pipeline{ModuleOp::getOperationName()};
+};
 
-  ListOption<std::string> assumed{
-      *this, "assume", llvm::cl::desc("The assumptions that facts may rest on"),
-      llvm::cl::list_init<std::string>({Tables.str(), Bounds.str(), Named.str(),
-                                        Referred.str(), Found.str(),
-                                        Interrupt.str(), Next.str()})};
-  ListOption<unsigned> open{
-      *this, "open",
-      llvm::cl::desc("The instructions of which nothing is assumed")};
-  Option<bool> globals{*this, "globals",
-                       llvm::cl::desc("Write the globals at each block"),
-                       llvm::cl::init(false)};
-  Option<bool> reverse{
-      *this, "reverse",
-      llvm::cl::desc("Visit in the reverse order, to test that facts stay"),
-      llvm::cl::init(false)};
-  Option<bool> basis{*this, "basis",
-                     llvm::cl::desc("Write which assumptions each fact needs"),
-                     llvm::cl::init(false)};
-  Option<std::string> leaveOut{
-      *this, "without",
-      llvm::cl::desc("Go on without this assumption, or `ALL`, and write what "
-                     "still holds, to test the needs of facts")};
-  Option<bool> closed{
-      *this, "closed",
-      llvm::cl::desc("Fail if one more visit finds more, to test the runs"),
-      llvm::cl::init(false)};
-  Option<std::string> facts{
-      *this, "facts",
-      llvm::cl::desc("Also write the facts to a file of this name")};
+/// Replacing solver annotations invalidates the cached roles.
+struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Export)
+
+  explicit Export(const Recovery &options) : Settings(options) {
+    facts = options.facts.getValue();
+  }
+  Export(const Export &other) : Settings(other) {}
+
+  void runOnOperation() override {
+    bool cached = getCachedAnalysis<z::Roles>().has_value();
+    const auto &roles = getAnalysis<z::Roles>();
+    if (trace)
+      llvm::errs() << "z-recover roles=" << (cached ? "reused" : "new")
+                   << " words=" << roles.words.size()
+                   << " conflicts=" << roles.conflicts
+                   << " visits=" << (cached ? 0 : roles.visits) << "\n";
+    if (failed(writeFacts(getOperation(), &roles)))
+      signalPassFailure();
+    markAllAnalysesPreserved();
+  }
 };
 
 } // namespace
 
-void z::registerAnalysis() { PassRegistration<Analyze>(); }
+void z::registerAnalysis() {
+  PassRegistration<Analyze>();
+  PassPipelineRegistration<Recovery>(
+      "z-recover", "Promote slots, solve values and recover initializer roles",
+      [](OpPassManager &pm, const Recovery &options) {
+        pm.addPass(std::make_unique<Prepare>());
+        pm.addPass(std::make_unique<Analyze>(options));
+        if (!options.facts.empty())
+          pm.addPass(std::make_unique<Export>(options));
+      });
+}

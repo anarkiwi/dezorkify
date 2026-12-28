@@ -1,5 +1,6 @@
 //! Editable ZIL for ZILF.
 mod data;
+mod evidence;
 mod flow;
 mod grammar;
 mod inform;
@@ -732,14 +733,16 @@ fn arguments(args: &[String]) -> String {
 
 /// Recover ZIL declarations and routines from a disassembly of this story.
 pub fn zil(story: &Story, found: &Disassembly) -> Result<String, String> {
-    Ok(write(story, found, false)?.0)
+    Ok(write(story, found, false, None)?.0)
 }
 
 pub(crate) fn write(
     story: &Story,
     found: &Disassembly,
     experimental_inform: bool,
+    input: Option<(&crate::Facts, bool)>,
 ) -> Result<(String, serde_json::Value), String> {
+    let mut evidence = evidence::Evidence::new(input, found)?;
     let mut rows = Vec::new();
     if !matches!(found.version, 3..=6 | 8) {
         return Err(format!("unsupported ZIL version {}", found.version));
@@ -813,6 +816,7 @@ pub(crate) fn write(
     writer.pool.declare(&mut out);
     out.push_str(
         &data::emit(
+            &mut evidence,
             story,
             &symbols,
             &dictionary,
@@ -824,7 +828,11 @@ pub(crate) fn write(
         out.push_str(&g.syntax);
     }
     // Surplus arguments are evaluated and count for CHECK_ARG_COUNT.
-    let mut arity = BTreeMap::<u32, usize>::new();
+    let mut arity = if input.is_some_and(|(_, apply)| apply) {
+        evidence.arity.clone()
+    } else {
+        BTreeMap::new()
+    };
     for line in symbols.code.iter().flat_map(|r| &r.code) {
         if let Some(at) = line.call {
             let count = arity.entry(at).or_default();
@@ -937,6 +945,9 @@ pub(crate) fn write(
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
     report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions - shared);
     report["coverage"]["shared_instructions"] = serde_json::json!(shared);
+    if input.is_some() {
+        report["roles"] = evidence.report();
+    }
     Ok((out, report))
 }
 

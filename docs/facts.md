@@ -150,3 +150,18 @@ With `globals` and `basis`, for three published stories:
 | Zork II, release 48 | 18.2 MB | 0.29 MB | 0.06 s | 0.01 s |
 | Shogun | 85.2 MB | 1.01 MB | 0.2 s | 0.02 s |
 | Trinity | 98.3 MB | 1.11 MB | 0.2 s | 0.02 s |
+
+## Initializer roles
+
+[Adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
+
+The basis for a relocation includes the assumptions of the entire solve because other accesses must also stay disjoint. A proven dispatch target alone does not justify replacing a word. Unbounded aliases, writes, mixed numeric uses and overlapping reads can prevent recovery. Missing roles leave the ordinary writer in control. `Facts::initializers()` yields each initializer and its resolved basis.
+
+```sh
+dezorkify zil story.z5 --facts a.json --metrics shadow.json > original.zil
+dezorkify zil story.z5 --facts a.json --apply-facts --metrics applied.json > trial.zil
+```
+
+Use facts from a trusted run with the same lift and tool version. The reader checks story identity, original word and operation references. The writer checks routine coverage and reachable source instructions, including shared tails. These checks cannot authenticate an analysis result. Shadow mode records choices without changing output. Application requires a known destination, a proven role under the standard LEGAL and FOUND conditions and no open instructions or unknown extensions. The metrics include the original choice, proposed choice, provenance and status at each site.
+
+Proven indirect dispatches also supply the maximum number of arguments observed at call sites for each possible target. The writer can extend the optional parameter list when callers supply more arguments than the original locals. It keeps the indirect call and its argument evaluations intact. Timed input callbacks supply no arguments. See `roles.arity` in the metrics report.

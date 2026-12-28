@@ -2,6 +2,7 @@
 
 #include "facts.h"
 #include "basis.h"
+#include "roles.h"
 #include "z.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/JSON.h"
@@ -12,7 +13,7 @@ namespace json = llvm::json;
 
 namespace {
 
-constexpr int Major = 1, Minor = 1;
+constexpr int Major = 1, Minor = 2;
 
 /// Texts of JSON without equal ones, which have numbers in order.
 class Shared {
@@ -44,6 +45,7 @@ private:
 /// the first there.
 struct Place {
   unsigned pc, fact;
+  Operation *op;
   ArrayAttr globals;
   DenseI8ArrayAttr needs;
 };
@@ -80,6 +82,12 @@ private:
   std::vector<unsigned> blocks;
   std::vector<std::vector<std::pair<unsigned, unsigned>>> columns;
   unsigned count = 0;
+  struct Source {
+    std::optional<int> routine;
+    unsigned pc, ordinal;
+  };
+  DenseMap<Operation *, Source> sources;
+  unsigned roleNeeds = 0;
 };
 
 } // namespace
@@ -247,7 +255,7 @@ LogicalResult Writer::collect(Block &block, std::vector<Place> &places) {
     FailureOr<unsigned> found = fact(op, never, why);
     if (failed(found))
       return failure();
-    places.push_back({location.getLine(), *found, globals, needs});
+    places.push_back({location.getLine(), *found, &op, globals, needs});
     globals = {};
   }
   return success();
@@ -279,13 +287,25 @@ LogicalResult Writer::collect() {
     llvm::stable_sort(code.places, [](const Place &a, const Place &b) {
       return a.pc < b.pc;
     });
+    unsigned pc = 0, ordinal = 0;
     for (const Place &place : code.places) {
+      if (told.roles) {
+        if (pc != place.pc) {
+          pc = place.pc;
+          ordinal = 0;
+        }
+        if (isa<z::Loadw, z::Prop, z::Get>(place.op))
+          sources[place.op] = {code.address, pc, ordinal};
+        ++ordinal;
+      }
       if (place.globals)
         addGlobals(place);
       ++count;
     }
     routines.push_back(std::move(code));
   }
+  if (told.roles && !told.roles->words.empty())
+    roleNeeds = need(told.roles->needs);
   return success();
 }
 
@@ -316,7 +336,7 @@ void Writer::write(json::OStream &to) {
   to.object([&] {
     to.attributeArray("version", [&] {
       to.value(Major);
-      to.value(Minor);
+      to.value(told.roles ? Minor : 1);
     });
     if (auto version = module->getAttrOfType<StringAttr>("z.dezorkify"))
       to.attribute("dezorkify", version.getValue());
@@ -365,6 +385,27 @@ void Writer::write(json::OStream &to) {
           });
         });
     });
+    if (told.roles)
+      to.attributeArray("roles", [&] {
+        for (auto &entry : told.roles->words)
+          to.object([&] {
+            to.attribute("address", entry.first);
+            to.attribute("word", entry.second.value);
+            to.attribute("role", entry.second.role);
+            to.attribute("needs", roleNeeds);
+            to.attributeArray("sources", [&] {
+              for (Operation *op : entry.second.sources)
+                to.object([&] {
+                  const Source &source = sources.at(op);
+                  if (source.routine)
+                    to.attribute("routine", *source.routine);
+                  to.attribute("pc", source.pc);
+                  to.attribute("ordinal", source.ordinal);
+                  to.attribute("name", op->getName().getStringRef());
+                });
+            });
+          });
+      });
     if (told.globals)
       to.attributeObject("globals", [&] {
         to.attributeArray("blocks", [&] {

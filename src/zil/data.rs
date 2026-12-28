@@ -642,6 +642,7 @@ fn object_ref(objects: &[Object], n: u16) -> Option<String> {
 }
 
 fn globals(
+    evidence: &mut super::evidence::Evidence,
     out: &mut String,
     story: &Story,
     found: &super::Symbols<'_>,
@@ -724,6 +725,7 @@ fn globals(
         } else {
             symbol(story, found, n).unwrap_or_else(|| n.to_string())
         };
+        let value = evidence.word(story, found, layout.globals + 2 * i as u32, value);
         writeln!(out, "<GLOBAL G{i} {value}>").unwrap();
     }
     for &from in bounds {
@@ -755,13 +757,21 @@ fn globals(
                 && bytes[0] as usize + 1 == bytes.len()
                 && bytes[1..].is_ascii())
         {
-            out.push_str(if pure {
-                "<TABLE (PURE BYTE)"
+            if !printed.contains(&from)
+                && bytes.len() > 1
+                && let Some(body) = evidence.byte_table(story, found, from, bytes)
+            {
+                out.push_str(if pure { "<TABLE (PURE)" } else { "<TABLE" });
+                out.push_str(&body);
             } else {
-                "<TABLE (BYTE)"
-            });
-            for n in bytes {
-                write!(out, " {n}").unwrap();
+                out.push_str(if pure {
+                    "<TABLE (PURE BYTE)"
+                } else {
+                    "<TABLE (BYTE)"
+                });
+                for n in bytes {
+                    write!(out, " {n}").unwrap();
+                }
             }
         } else {
             out.push_str(if pure { "<TABLE (PURE)" } else { "<TABLE" });
@@ -804,6 +814,7 @@ fn globals(
                 } else {
                     symbol(story, found, n).unwrap_or_else(|| n.to_string())
                 };
+                let item = evidence.word(story, found, from + 2 * i as u32, item);
                 write!(out, " {item}").unwrap();
             }
             if let [last] = bytes.as_chunks::<2>().1 {
@@ -897,6 +908,7 @@ fn individual(story: &Story, found: &super::Symbols<'_>, address: u16) -> Option
 }
 
 pub(super) fn emit(
+    evidence: &mut super::evidence::Evidence,
     story: &Story,
     found: &super::Symbols<'_>,
     words: &[Word],
@@ -1009,7 +1021,7 @@ pub(super) fn emit(
     if soft_globals(found, limit, required) {
         out.push_str("<FUNNY-GLOBALS?>\n");
     }
-    globals(&mut out, story, found, &objects, limit, required)?;
+    globals(evidence, &mut out, story, found, &objects, limit, required)?;
     for id in (1..=properties).rev() {
         let n = story
             .memory()
@@ -1097,30 +1109,31 @@ pub(super) fn emit(
                     write!(out, " {n}").unwrap();
                 }
             } else {
-                for n in words_in(&p.data) {
-                    if found.properties.printed.contains(&u16::from(p.id))
+                for (i, n) in words_in(&p.data).enumerate() {
+                    let item = if found.properties.printed.contains(&u16::from(p.id))
                         && n != 0
                         && found.strings.contains(&n)
                         && let Ok((text, _)) = story.text(story.layout().string(n))
                     {
-                        write!(out, " {}", quote(&text)).unwrap();
+                        quote(&text)
                     } else if called.contains(&u16::from(p.id))
                         && let Some(name) = symbol(story, found, n)
                         && name.starts_with('R')
                     {
-                        write!(out, " {name}").unwrap();
+                        name
                     } else if let Some(name) = found
                         .inform
                         .as_ref()
                         .and_then(|p| p.names.get(&u32::from(n)))
                     {
-                        write!(out, " {name}").unwrap();
+                        name.clone()
                     } else if let Some(word) = dictionary.get(&n) {
-                        write!(out, " <VOC {}>", quote(word)).unwrap();
+                        format!("<VOC {}>", quote(word))
                     } else {
-                        let value = symbol(story, found, n).unwrap_or_else(|| n.to_string());
-                        write!(out, " {value}").unwrap();
-                    }
+                        symbol(story, found, n).unwrap_or_else(|| n.to_string())
+                    };
+                    let item = evidence.word(story, found, p.address + 2 * i as u32, item);
+                    write!(out, " {item}").unwrap();
                 }
             }
             out.push(')');
