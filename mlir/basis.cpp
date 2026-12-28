@@ -31,106 +31,87 @@ static bool isWithin(Attribute part, Attribute whole) {
   return true;
 }
 
-/// Whether a dispatch goes to no other routines than it does in another run.
-static bool isWithin(Dispatch part, Dispatch whole) {
-  ArrayRef<Attribute> all = whole.getTargets().getValue();
-  return part.getComplete() &&
-         llvm::all_of(part.getTargets(), [&](Attribute target) {
-           return llvm::is_contained(all, target);
-         });
-}
-
-namespace {
-
-/// The facts of a block in one run.
-struct Place {
-  Block::iterator op;
-  int8_t bit;
-  /// Whether a run of the story comes here.
-  bool live = true;
-};
-
-/// The needs of the facts of one operation, whose places are in all runs.
-struct Needs {
-  MutableArrayRef<Place> places;
-  /// What a fact can need that `FOUND` is enough for.
-  int8_t least;
-  SmallVector<int8_t> all;
-
-  void add(function_ref<bool(Place &)> holds) {
-    int8_t missing = 0;
-    for (Place &place : places)
-      // No value is there where no run comes.
-      if (place.live && !holds(place))
-        missing |= place.bit;
-    all.push_back(missing & Proven ? missing ^ Proven
-                                   : Proven | (missing & least));
-  }
-
-  /// Facts in a list, which is absent if all are anything.
-  void addList(Operation &op, StringRef name, size_t count) {
+/// Go to the facts of an operation in order: the list that each is in, or
+/// "z.never" or "targets", its place there, and the fact if it is in a list.
+/// Returns whether the block has more.
+static bool eachFact(Operation &op,
+                     function_ref<void(StringRef, unsigned, Attribute)> act) {
+  auto list = [&](StringRef name, unsigned count) {
     auto facts = op.getAttrOfType<ArrayAttr>(name);
-    for (size_t n = 0; n < count; ++n)
-      add([&](Place &place) {
-        auto other = place.op->getAttrOfType<ArrayAttr>(name);
-        return !facts || isa<UnitAttr>(facts[n]) ||
-               (other && isWithin(other[n], facts[n]));
-      });
+    for (unsigned n = 0; n < count; ++n)
+      act(name, n, facts ? facts[n] : UnitAttr::get(op.getContext()));
+  };
+  if (auto globals = op.getAttrOfType<ArrayAttr>("z.globals"))
+    list("z.globals", globals.size());
+  if (op.hasAttr("z.never")) {
+    act("z.never", 0, nullptr);
+    return false;
   }
-
-  void write(Operation &op, StringRef name) {
-    op.setAttr(name, DenseI8ArrayAttr::get(op.getContext(), all));
-    all.clear();
+  auto dispatch = dyn_cast<Dispatch>(op);
+  if (op.hasAttr("z.in") || op.hasAttr("z.out") ||
+      (dispatch && dispatch.getComplete())) {
+    list("z.in", op.getNumOperands());
+    list("z.out", op.getNumResults());
+    if (dispatch)
+      act("targets", 0, nullptr);
   }
-};
-
-} // namespace
-
-static void compare(Block &block, MutableArrayRef<Place> places, int8_t least) {
-  Needs needs{places, least, {}};
-  for (Operation &op : block) {
-    for (Place &place : places)
-      place.live &= !place.op->hasAttr("z.never");
-    if (auto facts = op.getAttrOfType<ArrayAttr>("z.globals")) {
-      needs.addList(op, "z.globals", facts.size());
-      needs.write(op, "z.needs_globals");
-    }
-    if (op.hasAttr("z.never")) {
-      needs.add([](Place &) { return false; });
-      needs.write(op, "z.needs");
-      return;
-    }
-    auto dispatch = dyn_cast<Dispatch>(op);
-    if (op.hasAttr("z.in") || op.hasAttr("z.out") ||
-        (dispatch && dispatch.getComplete())) {
-      needs.addList(op, "z.in", op.getNumOperands());
-      needs.addList(op, "z.out", op.getNumResults());
-      if (dispatch)
-        needs.add([&](Place &place) {
-          return !dispatch.getComplete() ||
-                 isWithin(cast<Dispatch>(*place.op), dispatch);
-        });
-      needs.write(op, "z.needs");
-    }
-    for (Place &place : places)
-      ++place.op;
-  }
+  return true;
 }
 
-void z::writeNeeds(ModuleOp module, ArrayRef<Without> runs, bool found) {
-  SmallVector<Block *> blocks;
-  module.walk<WalkOrder::PreOrder>([&](func::FuncOp function) {
+/// Go through all blocks as far as they have facts.
+static void eachBlock(ModuleOp module, function_ref<bool(Operation &)> act) {
+  for (auto function : module.getOps<func::FuncOp>())
     for (Block &block : function.getBody())
-      blocks.push_back(&block);
+      (void)llvm::all_of(block, act);
+}
+
+bool Needs::look(Operation &op, const Facts &found) {
+  auto holds = [&](StringRef name, unsigned n, Attribute whole) {
+    if (name == "z.never")
+      return false;
+    if (name == "targets") {
+      auto dispatch = cast<Dispatch>(op);
+      return !dispatch.getComplete() ||
+             (found.complete && llvm::all_of(found.targets, [&](Attribute one) {
+                return llvm::is_contained(dispatch.getTargets(), one);
+              }));
+    }
+    ArrayRef<Attribute> part = name == "z.in"    ? found.in
+                               : name == "z.out" ? found.out
+                                                 : ArrayRef(found.globals);
+    return isa<UnitAttr>(whole) ||
+           (n < part.size() && isWithin(part[n], whole));
+  };
+  return eachFact(op, [&](StringRef name, unsigned n, Attribute whole) {
+    if (at == missing.size())
+      missing.push_back(0);
+    // No value is there where no run comes.
+    if (found.live && !holds(name, n, whole))
+      missing[at] |= bit;
+    ++at;
   });
-  std::vector<SmallVector<Place>> places(blocks.size());
-  for (Without run : runs) {
-    size_t number = 0;
-    run.module.walk<WalkOrder::PreOrder>([&](func::FuncOp function) {
-      for (Block &block : function.getBody())
-        places[number++].push_back({block.begin(), run.bit});
+}
+
+void Needs::lookAtNothing() {
+  eachBlock(module, [&](Operation &op) { return look(op, {}); });
+}
+
+void Needs::write(bool found) {
+  // What a fact can need that `FOUND` is enough for.
+  int8_t least = found ? Found : 0;
+  at = 0;
+  eachBlock(module, [&](Operation &op) {
+    SmallVector<int8_t> globals, all;
+    bool more = eachFact(op, [&](StringRef name, unsigned, Attribute) {
+      int8_t lacks = missing[at++];
+      (name == "z.globals" ? globals : all)
+          .push_back(lacks & Proven ? lacks ^ Proven
+                                    : Proven | (lacks & least));
     });
-  }
-  for (auto [block, all] : llvm::zip_equal(blocks, places))
-    compare(*block, all, found ? Found : 0);
+    for (auto [name, needs] :
+         {std::pair("z.needs_globals", &globals), {"z.needs", &all}})
+      if (!needs->empty())
+        op.setAttr(name, DenseI8ArrayAttr::get(op.getContext(), *needs));
+    return more;
+  });
 }

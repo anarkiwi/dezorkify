@@ -542,20 +542,104 @@ static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
 /// text does not say it.
 using Strays = llvm::DenseMap<Operation *, Variables>;
 
-class Analyzer {
+/// A routine or a gate: where it is entered and left, and the versions of the
+/// variables there. It has none of those that it does not touch, and at the
+/// end none of those that it does not write.
+struct Callee {
+  /// The place where it is entered. A gate is left at the next one.
+  unsigned enters;
+  Known result = {};
+  Versions entry = {}, exit = {};
+  /// The globals without a version at the entry that are loose at a call, and
+  /// those without one at the end that are written like that.
+  Variables looseIn, looseOut;
+};
+/// Where dispatches enter that can go to the same routines, and where they
+/// return to.
+struct Gate : Callee {
+  /// The routines, or all that are referred to if it is open.
+  llvm::BitVector targets;
+  bool open = false;
+  /// What the arguments can be, and the fewest that are given.
+  std::array<Any, MostArguments> passed = {};
+  unsigned fewest = MostArguments;
+};
+/// All that a visit can change but for what follows from the text or the
+/// operands alone. So a run can go on more than once from where it is: its
+/// parts stay where they are when a copy is put back.
+struct State {
+  explicit State(const Strays &strays) : strays(strays) {}
+
+  /// Where writes were found that the text does not say.
+  Strays strays;
+  /// All that is known, but for versions and the results of routines.
+  std::vector<Known> values;
+  std::array<Known, PropertyCount> properties;
+  Cells cells;
+  Program program;
+  /// All places that wait for a visit.
+  llvm::BitVector waiting;
+  /// The blocks that write to ranges, which are visited for that when nothing
+  /// else is left.
+  llvm::SmallSetVector<unsigned, 0> late;
+  llvm::DenseSet<Block *> reached;
+  /// What was passed on for the first time.
+  llvm::DenseSet<std::tuple<const void *, const void *, int>> ways;
+  std::deque<Version> versions;
+  std::deque<Edge> edges;
+  DenseMap<const Version *, SmallVector<Value, 1>> results;
+  DenseMap<const Version *, llvm::SmallSetVector<unsigned, 1>> readers;
+  std::vector<Callee> callees;
+  std::vector<std::pair<Operation *, Callee *>> callers;
+  std::deque<Gate> gates;
+  std::map<std::vector<unsigned>, Gate *> gatesByTargets;
+  /// What is loose where each block starts.
+  std::vector<Loose> looseAt;
+  DenseMap<Operation *, SmallVector<Any, 2>> widened;
+  /// For each root of a loop the arguments that its runs do not tell.
+  DenseMap<Block *, SmallVector<llvm::BitVector, 1>> opens;
+  /// The origins of the writes without a known end that went to all cells they
+  /// can, until code reads another span.
+  llvm::DenseSet<Any> spread;
+
+  /// What the operations on tables go to, as far as it is found.
+  llvm::MapVector<Operation *, z::Access> accesses;
+
+  /// Whether the same is known. What waits for it and what was passed on can
+  /// differ.
+  bool knows(const State &other) const;
+};
+
+class Analyzer : State {
 public:
   /// Those of `strays` have versions from the start, and others are added.
   /// `limits` has the ends of tables from a completed run.
-  Analyzer(ModuleOp module, const Options &options, Strays &strays,
+  Analyzer(ModuleOp module, const Options &options, const Strays &strays,
            const z::Ends *limits);
 
   /// Find all that holds.
   LogicalResult solve();
+  /// Go on from a completed run with these assumptions alone, which are some of
+  /// those that it had. All that it came to is visited again, so what it found
+  /// stays only where it holds without the others too.
+  void goOn(const llvm::StringSet<> &assumed);
+  /// Whether one more visit of all that the run came to finds nothing new, with
+  /// each effect as if it were the first time.
+  bool isClosed();
+  const State &state() const { return *this; }
+  void restore(const State &state) { State::operator=(state); }
 
   /// Whether something can run that the text does not have.
   bool isLost() const { return program.lost; }
-  /// Write what was found to the operations, with the ends of tables.
+  /// Tell what was found of each operation, with the ends of tables. `act`
+  /// returns whether it has to see the rest of a block that no run goes on in.
+  void tell(const z::Ends &tables,
+            function_ref<bool(Operation &, const z::Facts &)> act);
+  /// Write that to the operations.
   void annotate(const z::Ends &tables);
+  /// The assumptions of what was told.
+  ArrayAttr assumptions();
+  const Strays &found() const { return strays; }
   /// Where the tables end that reached code goes to.
   z::Ends ends();
   /// The dispatches that a run comes to whose routines are not known, or are.
@@ -563,6 +647,9 @@ public:
 
 private:
   LogicalResult initialize();
+  /// Visit all that waits, and what that changes.
+  void run();
+  void visitAll(function_ref<void(unsigned)> act);
   /// Visit a block, or where a gate is entered or left.
   void visit(unsigned place);
   void again(unsigned place) { waiting.set(place); }
@@ -605,33 +692,11 @@ private:
   Any numbersOf(Operation *op, ArrayRef<Any> operands, bool grows);
   void widen(Operation *op, MutableArrayRef<Any> in);
   Any computeRange(Operation *op, ArrayRef<Any> operands);
-  void run(Block *block);
+  void runLoop(Block *block);
 
   // Operations. They return whether the run goes on after them.
   bool step(Operation *op);
   bool act(Operation *op);
-  /// A routine or a gate: where it is entered and left, and the versions of the
-  /// variables there. It has none of those that it does not touch, and at the
-  /// end none of those that it does not write.
-  struct Callee {
-    /// The place where it is entered. A gate is left at the next one.
-    unsigned enters;
-    Known result = {};
-    Versions entry = {}, exit = {};
-    /// The globals without a version at the entry that are loose at a call, and
-    /// those without one at the end that are written like that.
-    Variables looseIn, looseOut;
-  };
-  /// Where dispatches enter that can go to the same routines, and where they
-  /// return to.
-  struct Gate : Callee {
-    /// The routines, or all that are referred to if it is open.
-    llvm::BitVector targets;
-    bool open = false;
-    /// What the arguments can be, and the fewest that are given.
-    std::array<Any, MostArguments> passed = {};
-    unsigned fewest = MostArguments;
-  };
   Gate *gateTo(ArrayRef<unsigned> targets);
   Gate *makeGate();
   bool call(Operation *op, std::optional<unsigned> target, Gate *gate,
@@ -830,21 +895,15 @@ private:
   Attribute fact(Any any);
 
   ModuleOp module;
-  const Options &options;
-  Strays &strays;
+  Options options;
   const z::Ends *limits;
   z::Sets sets;
   std::optional<z::Objects> objects;
   DominanceInfo dominance;
   std::unique_ptr<Cycles> cycles;
   z::Equals equals;
-  /// The loop of each header, and for each of its roots the arguments that the
-  /// runs do not tell.
-  struct Runs {
-    z::Loop loop;
-    SmallVector<llvm::BitVector, 1> open;
-  };
-  DenseMap<Block *, Runs> loops;
+  /// The loop of each header.
+  DenseMap<Block *, z::Loop> loops;
 
   int version = 5, dynamicEnd = 0, staticEnd = 0, globals = 0;
   /// Where the globals end that the text names by constant numbers.
@@ -858,11 +917,6 @@ private:
   llvm::BitVector routines;
   SmallVector<unsigned> catching;
 
-  /// All that is known, but for versions and the results of routines.
-  std::vector<Known> values;
-  std::array<Known, PropertyCount> properties;
-  Cells cells;
-  Program program;
   /// The number of each value among them.
   DenseMap<Value, unsigned> index;
 
@@ -871,26 +925,18 @@ private:
   /// visited. Each has its number as its place, and those of the gates follow.
   std::vector<Block *> blocks;
   DenseMap<Block *, unsigned> order;
-  /// The place that is visited, and all that wait for it.
+  /// The place that is visited.
   unsigned here = 0;
-  llvm::BitVector waiting;
-  std::deque<Version> versions;
-  std::deque<Edge> edges;
   std::deque<Version *> grown;
   DenseMap<Operation *, SmallVector<Edge, 0>> links;
-  DenseMap<const Version *, SmallVector<Value, 1>> results;
-  DenseMap<const Version *, llvm::SmallSetVector<unsigned, 1>> readers;
   /// What each routine touches and writes with all that it can call, and the
   /// same of all that a dispatch can go to.
   std::vector<std::pair<Variables, Variables>> effects;
   std::pair<Variables, Variables> dispatched;
-  std::vector<Callee> callees;
-  std::vector<std::pair<Operation *, Callee *>> callers;
   /// The versions that are equal to a value of the routine.
   DenseMap<Value, SmallVector<Version *, 1>> equal;
-  /// What is loose at the visited operation, and where each block starts.
+  /// What is loose at the visited operation.
   Loose loose;
-  std::vector<Loose> looseAt;
   /// What is written where the text does not say that it is, and all that a
   /// variable ever is.
   Versions stray, ever;
@@ -900,18 +946,10 @@ private:
   std::array<Any, VariableCount> atStart = {};
   /// The versions of blocks where some come together.
   DenseMap<Block *, SmallVector<Version *, 0>> merges;
-  llvm::DenseSet<Block *> reached;
-  llvm::DenseSet<std::tuple<const void *, const void *, int>> ways;
-  std::deque<Gate> gates;
-  std::map<std::vector<unsigned>, Gate *> gatesByTargets;
   Gate *openGate;
-  /// The blocks that write to ranges, which are visited for that when nothing
-  /// else is left.
-  llvm::SmallSetVector<unsigned, 0> late;
   bool settled = false;
 
   DenseMap<std::pair<Block *, Value>, SmallVector<Test, 1>> tests;
-  DenseMap<Operation *, SmallVector<Any, 2>> widened;
   /// An operation by its name, its predicate and the type of its operands.
   using Kind = std::tuple<void *, int, Type>;
   DenseMap<std::tuple<Kind, int, Any, Any>, Any> computed;
@@ -925,23 +963,19 @@ private:
   DenseMap<Span::Key, std::optional<Content>> contents;
   /// The bytes of globals that the text names by their numbers.
   llvm::BitVector named{MemoryBytes};
-  /// The origins of the writes without a known end that went to all cells they
-  /// can, until code reads another span.
-  llvm::DenseSet<Any> spread;
-
-  /// What the operations on tables go to, as far as it is found.
-  llvm::MapVector<Operation *, z::Access> accesses;
-
   bool writing = false;
+  DenseMap<Any, Attribute> facts;
   llvm::SmallSetVector<StringRef, 8> used;
+  /// What is told of an operation.
+  z::Facts told;
   SmallVector<Attribute> reasons;
-  /// For `z.from` and `z.apart`.
-  SmallVector<Attribute> origins, written;
+  /// For `z.from`, `z.apart` and `z.ends`.
+  SmallVector<Attribute> origins, written, within;
 };
 
-Analyzer::Analyzer(ModuleOp module, const Options &options, Strays &strays,
-                   const z::Ends *limits)
-    : module(module), options(options), strays(strays), limits(limits),
+Analyzer::Analyzer(ModuleOp module, const Options &options,
+                   const Strays &strays, const z::Ends *limits)
+    : State(strays), module(module), options(options), limits(limits),
       dominance(module) {
   auto number = [&](StringRef name, int otherwise) {
     auto attr = module->getAttrOfType<IntegerAttr>(name);
@@ -1005,19 +1039,102 @@ Analyzer::Analyzer(ModuleOp module, const Options &options, Strays &strays,
 LogicalResult Analyzer::solve() {
   if (failed(initialize()))
     return failure();
+  run();
+  return success();
+}
+
+void Analyzer::run() {
+  // In sweeps, so that a visit takes in what all that waited before it found.
+  auto start = [&] { return options.reverse ? int(waiting.size()) : -1; };
+  int place = start();
   while (!isLost()) {
-    int place = options.reverse ? waiting.find_last() : waiting.find_first();
+    place =
+        options.reverse ? waiting.find_prev(place) : waiting.find_next(place);
     if (place >= 0) {
       waiting.reset(place);
       visit(place);
-    } else if (!late.empty()) {
-      llvm::SaveAndRestore all(settled, true);
-      llvm::for_each(late.takeVector(), [&](unsigned place) { visit(place); });
-    } else {
-      break;
+      continue;
     }
+    place = start();
+    if (waiting.any())
+      continue;
+    if (late.empty())
+      break;
+    llvm::SaveAndRestore all(settled, true);
+    llvm::for_each(late.takeVector(), [&](unsigned place) { visit(place); });
   }
-  return success();
+}
+
+/// Go to the blocks that a run comes to and the gates that it enters.
+void Analyzer::visitAll(function_ref<void(unsigned)> act) {
+  for (unsigned place = 0; place < blocks.size(); ++place)
+    if (reached.contains(blocks[place]))
+      act(place);
+  for (size_t n = 0; n < gates.size(); ++n)
+    if (Gate &gate = gates[n]; ways.contains({&gate, nullptr, 0}))
+      act(gate.enters), act(gate.enters + 1);
+}
+
+void Analyzer::goOn(const llvm::StringSet<> &assumed) {
+  options.assumed = assumed;
+  writing = false;
+  used.clear();
+  visitAll([&](unsigned place) { again(place); });
+  run();
+}
+
+bool Analyzer::isClosed() {
+  if (isLost())
+    return true;
+  State before = state();
+  SmallVector<unsigned> places;
+  visitAll([&](unsigned place) { places.push_back(place); });
+  ways.clear();
+  llvm::SaveAndRestore all(settled, true);
+  for (unsigned place : places) {
+    spread.clear();
+    visit(place);
+  }
+  bool closed = knows(before);
+  restore(before);
+  return closed;
+}
+
+bool State::knows(const State &other) const {
+  auto same = [](const Known &a, const Known &b) {
+    return a.any == b.any && a.run == b.run;
+  };
+  auto sameWritten = [&](const auto &a, const auto &b) {
+    return a.first == b.first && same(a.second, b.second);
+  };
+  auto sameVersion = [](const Version &a, const Version &b) {
+    return a.value == b.value && a.written == b.written && a.kept == b.kept &&
+           a.same == b.same;
+  };
+  auto sameLoose = [](const Loose &a, const Loose &b) {
+    return a.held == b.held && a.written == b.written;
+  };
+  auto sameEnd = [&](const Callee &a, const Callee &b) {
+    return same(a.result, b.result) && a.looseIn == b.looseIn &&
+           a.looseOut == b.looseOut;
+  };
+  auto sameGate = [&](const Gate &a, const Gate &b) {
+    return sameEnd(a, b) && a.passed == b.passed && a.fewest == b.fewest;
+  };
+  auto flags = [](const Program &all) {
+    return std::tie(all.named, all.variables, all.properties, all.shaped,
+                    all.shapeless, all.tableless, all.printsToMemory, all.lost);
+  };
+  return llvm::equal(values, other.values, same) &&
+         llvm::equal(properties, other.properties, same) &&
+         llvm::equal(cells.spans, other.cells.spans) &&
+         llvm::equal(cells.written, other.cells.written, sameWritten) &&
+         flags(program) == flags(other.program) && strays == other.strays &&
+         llvm::equal(versions, other.versions, sameVersion) &&
+         reached == other.reached &&
+         llvm::equal(callees, other.callees, sameEnd) &&
+         llvm::equal(gates, other.gates, sameGate) &&
+         llvm::equal(looseAt, other.looseAt, sameLoose);
 }
 
 LogicalResult Analyzer::initialize() {
@@ -1058,7 +1175,8 @@ LogicalResult Analyzer::initialize() {
       if (z::Loop loop(&block, dominance); loop) {
         llvm::BitVector none(block.getNumArguments());
         SmallVector<llvm::BitVector, 1> open(loop.roots().size(), none);
-        loops.try_emplace(&block, Runs{std::move(loop), std::move(open)});
+        opens[&block] = std::move(open);
+        loops.try_emplace(&block, std::move(loop));
       }
 
   // Each routine comes after those that it calls, but for recursion.
@@ -1467,11 +1585,11 @@ Any Analyzer::computeRange(Operation *op, ArrayRef<Any> in) {
 
 /// Run the loop that starts with a block, if there is one. An argument that the
 /// runs tell is that, and any other is what comes over the edges.
-void Analyzer::run(Block *block) {
+void Analyzer::runLoop(Block *block) {
   auto found = loops.find(block);
   if (found == loops.end())
     return;
-  auto &[loop, opens] = found->second;
+  const z::Loop &loop = found->second;
   // Only memory that cannot change is read for one of the runs.
   auto compute = [&](Operation *op, ArrayRef<Any> in) -> Any {
     if (!isa<z::Loadb, z::Loadw>(op))
@@ -1484,7 +1602,7 @@ void Analyzer::run(Block *block) {
   };
   auto known = [&](Value value) { return read(stateOf(value)).value(); };
   SmallVector<std::optional<Any>> told(block->getNumArguments());
-  for (auto [root, open] : llvm::zip(loop.roots(), opens)) {
+  for (auto [root, open] : llvm::zip(loop.roots(), opens[block])) {
     if (open.all())
       continue;
     auto tuples = loop.run(root, sets, {known, compute}, open);
@@ -1768,6 +1886,12 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     int at = uint16_t(base->low + width * index->low);
     return Span{at, at, 0, width};
   };
+  // Memory does not go on at 0 within a word, so that the run stops there.
+  auto stops = [&](Any base, Any index) {
+    return one(base) && one(index) && address(base, index).last() > UINT16_MAX;
+  };
+  if (stops(base, index))
+    return;
   if (one(base) && one(index))
     if (auto global = word(base, index)) {
       write(address(base, index), value);
@@ -1795,6 +1919,8 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     return;
   }
   each(sets, base, index, [&](Any base, Any index) {
+    if (stops(base, index))
+      return;
     bool single = one(base) && one(index);
     auto where = single ? address(base, index) : span(base, index, width);
     if (where) {
@@ -2488,7 +2614,7 @@ void Analyzer::enter(unsigned function, ArrayRef<Any> arguments) {
   reach(block);
 }
 
-Analyzer::Gate *Analyzer::makeGate() {
+Gate *Analyzer::makeGate() {
   Gate *gate = &gates.emplace_back();
   gate->enters = waiting.size();
   waiting.resize(waiting.size() + 2);
@@ -2500,7 +2626,7 @@ Analyzer::Gate *Analyzer::makeGate() {
 }
 
 /// The gate of all dispatches to these routines.
-Analyzer::Gate *Analyzer::gateTo(ArrayRef<unsigned> targets) {
+Gate *Analyzer::gateTo(ArrayRef<unsigned> targets) {
   Gate *&gate = gatesByTargets[targets.vec()];
   if (gate)
     return gate;
@@ -2611,8 +2737,8 @@ bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments) {
     SmallVector<Attribute> all;
     for (unsigned target : targets)
       all.push_back(FlatSymbolRefAttr::get(functions[target].getNameAttr()));
-    call.setTargetsAttr(ArrayAttr::get(op->getContext(), all));
-    call.setComplete(!open);
+    told.targets = std::move(all);
+    told.complete = !open;
   }
   std::optional<unsigned> only;
   if (targets.size() == 1)
@@ -3029,7 +3155,7 @@ void Analyzer::visit(unsigned place) {
     return settle();
   }
   loose = looseAt[place];
-  run(blocks[place]);
+  runLoop(blocks[place]);
   for (Operation &op : *blocks[place])
     if (!step(&op))
       break;
@@ -3073,12 +3199,16 @@ z::Ends Analyzer::ends() {
 
 Attribute Analyzer::fact(Any any) {
   MLIRContext *context = module.getContext();
+  Attribute &made = facts[any];
+  if (made)
+    return made;
   if (!any || (any->few.empty() && any->low == z::Least &&
                any->high == z::Most && any->stride == 1))
-    return UnitAttr::get(context);
+    return made = UnitAttr::get(context);
   if (!any->all().empty())
-    return z::NumbersAttr::get(context, SmallVector<int32_t>(any->all()));
-  return z::RangeAttr::get(context, any->low, any->high, any->stride);
+    return made =
+               z::NumbersAttr::get(context, SmallVector<int32_t>(any->all()));
+  return made = z::RangeAttr::get(context, any->low, any->high, any->stride);
 }
 
 SmallVector<Operation *> Analyzer::dispatches(bool open) {
@@ -3096,84 +3226,101 @@ SmallVector<Operation *> Analyzer::dispatches(bool open) {
   return all;
 }
 
-void Analyzer::annotate(const z::Ends &tables) {
-  if (options.globals && !program.lost)
+void Analyzer::tell(const z::Ends &tables,
+                    function_ref<bool(Operation &, const z::Facts &)> act) {
+  if (options.globals)
     finish();
   writing = true;
-  Builder builder(module.getContext());
-  if (program.lost) {
-    module->setAttr("z.assumes", builder.getArrayAttr({}));
-    return;
-  }
   used.insert(Legal);
-  for (unsigned number = 0; options.globals && number < functions.size();
-       ++number)
-    eachStart(number, [&](Block &block, const Versions &start) {
-      SmallVector<Attribute> all;
-      for (unsigned n = FirstGlobal; n < VariableCount; ++n)
-        all.push_back(fact(!program.variables.test(n) ? nullptr
-                           : looseAt[order.lookup(&block)].held[n]
-                               ? sets.all
-                               : sets.join(start[n]->value, stray[n]->value)));
-      block.front().setAttr("z.globals", builder.getArrayAttr(all));
-    });
-  for (func::FuncOp function : functions)
+  MLIRContext *context = module.getContext();
+  for (auto [number, function] : llvm::enumerate(functions)) {
+    DenseMap<Block *, SmallVector<Attribute, 0>> globals;
+    if (options.globals)
+      eachStart(number, [&](Block &block, const Versions &start) {
+        for (unsigned n = FirstGlobal; n < VariableCount; ++n)
+          globals[&block].push_back(
+              fact(!program.variables.test(n) ? nullptr
+                   : looseAt[order.lookup(&block)].held[n]
+                       ? sets.all
+                       : sets.join(start[n]->value, stray[n]->value)));
+      });
     for (Block &block : function.getBody()) {
       here = order.lookup(&block);
-      loose = looseAt[here];
-      bool live = reached.contains(&block);
+      bool goesOn = reached.contains(&block);
+      if (goesOn)
+        loose = looseAt[here];
       for (Operation &op : block) {
-        SmallVector<Any> in;
-        for (Value operand : op.getOperands())
-          in.push_back(live ? at(operand) : nullptr);
-        if (!live || llvm::is_contained(in, nullptr)) {
-          op.setAttr("z.never", builder.getUnitAttr());
-          break;
-        }
+        told = {};
+        if (&op == &block.front())
+          told.globals = std::move(globals[&block]);
         reasons.clear();
         origins.clear();
         written.clear();
-        live = step(&op);
-        auto write = [&](StringRef name, ArrayRef<Any> all) {
-          SmallVector<Attribute> facts;
-          for (Any any : all)
-            facts.push_back(fact(any));
-          if (!llvm::all_of(facts, llvm::IsaPred<UnitAttr>))
-            op.setAttr(name, builder.getArrayAttr(facts));
-        };
-        if (!isa<arith::ConstantOp>(op)) {
-          write("z.in", in);
-          SmallVector<Any> out;
+        within.clear();
+        SmallVector<Any> in;
+        for (Value operand : op.getOperands())
+          in.push_back(goesOn ? at(operand) : nullptr);
+        told.live = goesOn && !llvm::is_contained(in, nullptr);
+        goesOn = told.live && step(&op);
+        if (told.live) {
+          for (Any any : in)
+            told.in.push_back(fact(any));
           for (Value value : op.getResults())
-            out.push_back(stateOf(value).any);
-          write("z.out", out);
+            told.out.push_back(fact(stateOf(value).any));
+          auto access = accesses.find(&op);
+          Any base = access == accesses.end() ? nullptr : access->second.base;
+          for (const z::End &end :
+               base ? endsOf(&tables, &op, base) : ArrayRef<z::End>()) {
+            stays(&op, base->from, end.why);
+            within.push_back(z::EndAttr::get(context, end.why, end.start,
+                                             end.end, end.least, end.most));
+          }
         }
-        SmallVector<Attribute> ends;
-        auto access = accesses.find(&op);
-        Any base = access == accesses.end() ? nullptr : access->second.base;
-        for (const z::End &end :
-             base ? endsOf(&tables, &op, base) : ArrayRef<z::End>()) {
-          stays(&op, base->from, end.why);
-          ends.push_back(z::EndAttr::get(module.getContext(), end.why,
-                                         end.start, end.end, end.least,
-                                         end.most));
-        }
-        if (!ends.empty())
-          op.setAttr("z.ends", builder.getArrayAttr(ends));
-        if (!reasons.empty())
-          op.setAttr("z.assumes", builder.getArrayAttr(reasons));
-        if (!origins.empty())
-          op.setAttr("z.from", builder.getArrayAttr(origins));
-        if (!written.empty())
-          op.setAttr("z.apart", builder.getArrayAttr(written));
-        if (isa<BranchOpInterface>(op))
+        if (!act(op, told) && !told.live)
           break;
       }
     }
+  }
+}
+
+ArrayAttr Analyzer::assumptions() {
   SmallVector<Attribute> all;
   for (StringRef what : used)
-    all.push_back(builder.getStringAttr(what));
-  module->setAttr("z.assumes", builder.getArrayAttr(all));
+    all.push_back(StringAttr::get(module.getContext(), what));
+  return ArrayAttr::get(module.getContext(), all);
+}
+
+void Analyzer::annotate(const z::Ends &tables) {
+  Builder builder(module.getContext());
+  if (!program.lost)
+    tell(tables, [&](Operation &op, const z::Facts &told) {
+      if (!told.globals.empty())
+        op.setAttr("z.globals", builder.getArrayAttr(told.globals));
+      if (!told.live) {
+        op.setAttr("z.never", builder.getUnitAttr());
+        return false;
+      }
+      auto write = [&](StringRef name, ArrayRef<Attribute> all) {
+        if (!llvm::all_of(all, llvm::IsaPred<UnitAttr>))
+          op.setAttr(name, builder.getArrayAttr(all));
+      };
+      if (!isa<arith::ConstantOp>(op)) {
+        write("z.in", told.in);
+        write("z.out", told.out);
+      }
+      if (auto dispatch = dyn_cast<z::Dispatch>(op)) {
+        dispatch.setTargetsAttr(builder.getArrayAttr(told.targets));
+        dispatch.setComplete(told.complete);
+      }
+      for (auto [name, all] : {std::pair("z.ends", &within),
+                               {"z.assumes", &reasons},
+                               {"z.from", &origins},
+                               {"z.apart", &written}})
+        if (!all->empty())
+          op.setAttr(name, builder.getArrayAttr(*all));
+      return true;
+    });
+  module->setAttr("z.assumes", assumptions());
 }
 
 //===----------------------------------------------------------------------===//
@@ -3191,8 +3338,8 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     return "Find what the values and globals of a story can be";
   }
 
-  /// Write the facts to a module.
-  static LogicalResult analyze(ModuleOp module, const Options &options) {
+  /// Write the facts to a module, and what each needs.
+  LogicalResult analyze(ModuleOp module, const Options &options) {
     // A write that only the analysis finds has no place in the order of the
     // run that finds it, so the next one has the places.
     Strays strays;
@@ -3207,14 +3354,15 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     Strays without;
     llvm::DenseSet<Operation *> whole;
     for (;;) {
-      Strays before = strays;
       // What the run before this one had is in pieces that few others fit in.
       malloc_trim(0);
       Analyzer analyzer(module, options, strays, limits);
       if (failed(analyzer.solve()))
         return failure();
-      if (strays != before && !analyzer.isLost())
+      if (strays != analyzer.found() && !analyzer.isLost()) {
+        strays = analyzer.found();
         continue;
+      }
       if (!ends) {
         ends.emplace(analyzer.ends());
         if (!ends->empty()) {
@@ -3236,57 +3384,79 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
         strays = std::move(without);
         continue;
       }
+      if (!leaveOut.empty()) {
+        if (failed(goOn(analyzer, assumedWithout(options, leaveOut))))
+          return failure();
+        analyzer.annotate(leaveOut == "ALL" || leaveOut == Next ? z::Ends()
+                                                                : *ends);
+        return success();
+      }
+      if (!basis) {
+        analyzer.annotate(*ends);
+        return check(analyzer);
+      }
+      const State state = analyzer.state();
       analyzer.annotate(*ends);
-      return success();
+      return findNeeds(module, options, analyzer, state, *ends);
     }
   }
 
-  /// Analyze copies without each of the assumptions that were used, and without
-  /// all but `FOUND`. They have nothing in common but the context.
-  LogicalResult findNeeds(ModuleOp module, ModuleOp plain,
-                          const Options &options) {
-    struct Copy {
-      int8_t bit;
-      StringRef name;
-      OwningOpRef<ModuleOp> module;
-      Options options;
-    };
+  /// All assumptions but one, or for `ALL` none but `FOUND`.
+  static llvm::StringSet<> assumedWithout(const Options &options,
+                                          StringRef what) {
+    llvm::StringSet<> assumed;
+    for (StringRef name : options.assumed.keys())
+      if (what == "ALL" ? name == Found : name != what)
+        assumed.insert(name);
+    return assumed;
+  }
+
+  LogicalResult check(Analyzer &analyzer) {
+    if (closed && !analyzer.isClosed())
+      return getOperation().emitError("a visit finds more after the run");
+    return success();
+  }
+
+  LogicalResult goOn(Analyzer &analyzer, const llvm::StringSet<> &assumed) {
+    analyzer.goOn(assumed);
+    return check(analyzer);
+  }
+
+  /// Go on from the completed run without each of the assumptions that it used,
+  /// and without all but `FOUND`.
+  LogicalResult findNeeds(ModuleOp module, const Options &options,
+                          Analyzer &analyzer, const State &state,
+                          const z::Ends &ends) {
     auto name = [&](StringRef what) {
       return StringAttr::get(&getContext(), what);
     };
-    auto usedIn = [](ModuleOp module) {
-      return module->getAttrOfType<ArrayAttr>("z.assumes");
-    };
-    ArrayAttr used = usedIn(module);
+    auto used = module->getAttrOfType<ArrayAttr>("z.assumes");
     // Then nothing is known.
     if (used.empty())
       return success();
-    std::vector<Copy> copies;
-    copies.push_back({z::Proven, "ALL", plain.clone(), options});
-    llvm::StringSet<> least;
-    if (options.assumed.contains(Found))
-      least.insert(Found);
-    copies.back().options.assumed = least;
-    for (auto [place, what] : llvm::enumerate(z::Assumptions)) {
-      if (!llvm::is_contained(used, name(what)))
-        continue;
-      Options others = options;
-      others.assumed.erase(what);
-      copies.push_back({int8_t(1 << place), what, plain.clone(), others});
-    }
-    if (failed(failableParallelForEach(&getContext(), copies, [](Copy &copy) {
-          return analyze(*copy.module, copy.options);
-        })))
-      return failure();
-    SmallVector<z::Without> runs;
+    SmallVector<std::pair<int8_t, StringRef>> runs = {{z::Proven, "ALL"}};
+    for (auto [place, what] : llvm::enumerate(z::Assumptions))
+      if (llvm::is_contained(used, name(what)))
+        runs.push_back({int8_t(1 << place), what});
+    z::Needs needs(module);
     SmallVector<NamedAttribute> all;
-    for (Copy &copy : copies) {
-      runs.push_back({copy.bit, *copy.module});
-      all.emplace_back(copy.name, usedIn(*copy.module));
+    for (auto [bit, what] : runs) {
+      analyzer.restore(state);
+      llvm::StringSet<> assumed = assumedWithout(options, what);
+      if (failed(goOn(analyzer, assumed)))
+        return failure();
+      needs.start(bit);
+      if (analyzer.isLost())
+        needs.lookAtNothing();
+      else
+        analyzer.tell(assumed.contains(Next) ? ends : z::Ends(),
+                      [&](Operation &op, const z::Facts &told) {
+                        return needs.look(op, told);
+                      });
+      all.emplace_back(name(what), analyzer.assumptions());
     }
-    z::writeNeeds(
-        module, runs,
-        llvm::is_contained(usedIn(*copies.front().module), name(Found)));
+    auto least = cast<ArrayAttr>(all.front().getValue());
+    needs.write(llvm::is_contained(least, name(Found)));
     module->setAttr("z.without", DictionaryAttr::get(&getContext(), all));
     return success();
   }
@@ -3299,9 +3469,7 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
     options.globals = globals;
     options.reverse = reverse;
     ModuleOp module = getOperation();
-    OwningOpRef<ModuleOp> plain = basis ? module.clone() : ModuleOp();
     if (failed(analyze(module, options)) ||
-        (basis && failed(findNeeds(module, *plain, options))) ||
         (!facts.empty() && failed(writeFacts(module))))
       signalPassFailure();
   }
@@ -3309,7 +3477,8 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
   LogicalResult writeFacts(ModuleOp module) {
     z::Told told{{}, {open.begin(), open.end()}, globals, basis};
     for (const std::string &name : assumed)
-      told.assumed.push_back(name);
+      if (name != leaveOut && (leaveOut != "ALL" || name == Found))
+        told.assumed.push_back(name);
     llvm::sort(told.assumed);
     llvm::sort(told.open);
     return z::writeFacts(module, facts, told);
@@ -3333,6 +3502,14 @@ struct Analyze : PassWrapper<Analyze, OperationPass<ModuleOp>> {
   Option<bool> basis{*this, "basis",
                      llvm::cl::desc("Write which assumptions each fact needs"),
                      llvm::cl::init(false)};
+  Option<std::string> leaveOut{
+      *this, "without",
+      llvm::cl::desc("Go on without this assumption, or `ALL`, and write what "
+                     "still holds, to test the needs of facts")};
+  Option<bool> closed{
+      *this, "closed",
+      llvm::cl::desc("Fail if one more visit finds more, to test the runs"),
+      llvm::cl::init(false)};
   Option<std::string> facts{
       *this, "facts",
       llvm::cl::desc("Also write the facts to a file of this name")};

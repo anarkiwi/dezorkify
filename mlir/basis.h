@@ -9,6 +9,7 @@
 #define Z_BASIS_H
 
 #include "mlir/IR/BuiltinOps.h"
+#include <vector>
 
 namespace z {
 
@@ -21,17 +22,45 @@ constexpr int8_t Found = 1 << 5;
 /// it is negative.
 constexpr int8_t Proven = int8_t(1 << std::size(Assumptions));
 
-/// The same module with the facts that were found without some assumptions.
-struct Without {
-  /// The bit of the one that was left out, or `Proven` if all but `FOUND` were.
-  int8_t bit;
-  mlir::ModuleOp module;
+/// What a run finds of an operation. A list is empty if all of it can be
+/// anything.
+struct Facts {
+  /// Whether a run of the story comes here.
+  bool live = true;
+  llvm::SmallVector<mlir::Attribute, 0> globals;
+  llvm::SmallVector<mlir::Attribute> in, out;
+  /// The routines that a dispatch goes to, and whether these are all.
+  llvm::SmallVector<mlir::Attribute, 0> targets;
+  bool complete = false;
 };
 
-/// Write to the facts of a module which of the runs do not find them.
-/// `found` says whether the one with only `FOUND` used it.
-void writeNeeds(mlir::ModuleOp module, llvm::ArrayRef<Without> runs,
-                bool found);
+/// Which facts of a module do not hold in runs without some assumptions.
+class Needs {
+public:
+  explicit Needs(mlir::ModuleOp module) : module(module) {}
+
+  /// Begin with another run. `bit` is that of the assumption that it is
+  /// without, or `Proven` if that is all but `FOUND`.
+  void start(int8_t bit) {
+    this->bit = bit;
+    at = 0;
+  }
+  /// Look at what the run finds of the next operation. Returns whether its
+  /// block has more facts.
+  bool look(mlir::Operation &op, const Facts &found);
+  /// The run finds nothing.
+  void lookAtNothing();
+  /// Write the needs to the module. `found` says whether the run with only
+  /// `FOUND` used it.
+  void write(bool found);
+
+private:
+  mlir::ModuleOp module;
+  int8_t bit = 0;
+  size_t at = 0;
+  /// For each fact in order the bits of the runs that lack it.
+  std::vector<int8_t> missing;
+};
 
 } // namespace z
 

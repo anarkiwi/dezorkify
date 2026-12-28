@@ -38,7 +38,7 @@ What is standard stays standard: a routine is a `func.func`, a branch is `cf.con
 | Group | Operations | Why not standard |
 | --- | --- | --- |
 | Arithmetic | `div rem lsh ash` | `arith` leaves -32768 / -1 and shifts by 16 or more undefined, and [vm.md](vm.md) defines them |
-| Memory | `loadb loadw storeb storew`, with base and index apart, `scan copy` | addresses wrap at 65536, and a base is a value |
+| Memory | `loadb loadw storeb storew`, with base and index apart, `scan copy` | addresses wrap at 65536, but a word at 65535 stops the run, and a base is a value |
 | Variables | `get set` of globals, `push pop getvar setvar` | globals are at an address of memory, and the others are for routines that keep their variables |
 | Objects | `attr setattr parent sibling child insert remove prop setprop propaddr proplen propnext` | |
 | Calls | `dispatch %address(args) [@r1, @r2, ...]`, `arguments`, `catch` | a call through a value. The analysis gives it the routines that it goes to, and `complete` if they are all. A constant one is `func.call` |
@@ -65,7 +65,7 @@ An operation that can fault has no effect of its own for that: p-code is about r
 
 ## Analysis
 
-All facts come from **one run with one worklist**, whose places are the blocks. The rules of each lattice read the others while they grow, so that a range can make a branch dead, a dead branch can narrow what a call goes to, and that can bound a table. No fact goes back into the text for a next round. There are only two causes to start again. If a run finds that an operation writes some value to a global where the text does not say it, the next one takes from it which operations write which variables. And the ends of tables need a completed run, so another one has them as assumptions ([bounds](#bounds)).
+All facts come from **one run with one worklist**, whose places are the blocks. It is gone through in sweeps in the order of the text, until nothing waits. The rules of each lattice read the others while they grow, so that a range can make a branch dead, a dead branch can narrow what a call goes to, and that can bound a table. No fact goes back into the text for a next round. There are only two causes to start again. If a run finds that an operation writes some value to a global where the text does not say it, the next one takes from it which operations write which variables. And the ends of tables need a completed run, so another one has them as assumptions ([bounds](#bounds)).
 
 | Lattice | At | Holds |
 | --- | --- | --- |
@@ -120,7 +120,9 @@ mlir-opt --load-dialect-plugin=z.so --load-pass-plugin=z.so \
 | `open=PC,...` | instructions of which nothing is assumed |
 | `globals=true` | that the globals are written at the start of each block |
 | `reverse=true` | the opposite order of visits, to test that facts do not depend on it |
-| `basis=true` | that each fact has the assumptions that it needs. This takes a run for each |
+| `basis=true` | that each fact has the assumptions that it needs. The finished run goes on without each of them for that |
+| `without=NAME` | that the finished run goes on without an assumption, or for `ALL` without all but `FOUND`, and what still holds then is written, to test the needs |
+| `closed=true` | that the analysis fails if one more visit of all that a run came to finds more, to test it |
 | `facts=FILE` | that all facts are also written to a [file](facts.md), which needs no MLIR to read |
 
 It writes facts as attributes on the same text:
@@ -138,7 +140,7 @@ It writes facts as attributes on the same text:
 | `z.assumes` | the module | all assumptions that the facts rest on. It is empty if nothing is known |
 | `z.needs` | an operation | with `basis=true`, a byte for each operand and then for each result. A dispatch has one more for its targets, and an operation with `z.never` only one, for that. It is absent where there is no fact |
 | `z.needs_globals` | the first operation of a block | the same for each of the 240 globals |
-| `z.without` | the module | for each assumption that a run left out, what that run assumed, and for `ALL` what the one with only `FOUND` did |
+| `z.without` | the module | for each assumption that a run left out, what that run assumed, and for `ALL` what the one with only `FOUND` did. Each is the finished run that went on without it, and the list is empty if nothing is known then |
 
 An effect is a place or a set of places, and there is no place "anything":
 
@@ -180,7 +182,9 @@ An open access is not a failure to be tuned away. A buffer that tells `read` a l
 
 ## Basis
 
-All facts of a run rest on the set of the module, which has each assumption that any of them used. That is sound, but says more than one fact needs. With `basis=true` the analysis runs again without each assumption of that set, and without all but `FOUND`. No value carries a set of assumptions, as a fact can also rest on a write that is assumed not to be there. A fact needs an assumption if the run without it does not give the fact or a narrower one. That is a bit in its byte:
+All facts of a run rest on the set of the module, which has each assumption that any of them used. That is sound, but says more than one fact needs. With `basis=true` the finished run **goes on** without each assumption of that set, and without all but `FOUND`: all blocks that it came to are visited again without the assumption, and what grows is passed on until nothing changes. Then the states of the finished run are put back for the next one. No value carries a set of assumptions, as a fact can also rest on a write that is assumed not to be there.
+
+A fact needs an assumption if it does not survive when that is taken away from the finished run. Where the run has gone on to, one more visit of any block changes nothing. So all that is found there holds without the assumption, and a fact that is still there does not need it. It is not said that no other run finds the fact without the assumption: what the finished run had found on its way stays, and a write to a global that is only found now goes to all reads of it without regard to order. So a fact can need more than a run from the start would say. The need is a bit in its byte:
 
 | Bit | Set if the fact |
 | --- | --- |
@@ -189,7 +193,7 @@ All facts of a run rest on the set of the module, which has each assumption that
 
 * A byte of 128 is a fact that rests on `LEGAL` alone, or also on `FOUND` if `ALL` in `z.without` has it and the run did not. What can be anything has this too.
 * A byte of 0 is a fact that `FOUND` is not enough for, although it needs no other assumption by itself: one of several is enough.
-* Without one assumption a run can make another one instead, which the whole run did not. So a fact that does not need an assumption rests on what `z.without` has for it.
+* Without one assumption a run can make another one instead, which the whole run did not. So a fact that does not need an assumption rests on what `z.without` has for it. If that has `NEXT`, the ends of tables are those of the finished run, which `z.ends` has.
 * Every fact rests on `LEGAL`, as nothing is known after a rule is broken.
 * If an instruction breaks an assumption in play, the facts that do not need it stay. For those that do, a run with `open` says what is left.
 
@@ -225,7 +229,9 @@ Whether a story has code or strings in dynamic memory is one flag of the story, 
 | `tests/mlir.rs`: random tables in static memory, whose loop has exactly the addresses and words of their entries, and in dynamic memory, played in both | Runs of loops that leave out or add a turn |
 | `tests/mlir.rs`: an object that is moved to each other one, whose properties are tested. The parent that is read after that is exactly one of those that pass, and any if the object was moved again | Tests of properties that say too little or too much of an object |
 | `tests/mlir.rs`: the examples, the fixtures and random stories with the order of visits reversed | Facts that depend on that order |
-| `tests/mlir.rs`: exact needs in `mlir/tests/basis.mlir`, and those of fixtures, random and published stories, and random tables, against separate runs without each assumption | A basis that names too little or too much |
+| `tests/mlir.rs`: the same and stories whose routines share globals, with `closed=true`, also after each assumption is taken away | A change that is not passed on to what reads it |
+| `tests/mlir.rs`: random stories whose routines share globals through calls, dispatches, throws and addresses that are not known, played with and without `BOUNDS` and `NAMED` | Writes that are lost on the way from one routine to another |
+| `tests/mlir.rs`: exact needs in `mlir/tests/basis.mlir`, and those of fixtures, random and published stories, stories whose routines share globals, and random tables, against what still holds when the run goes on without each assumption. All of these runs are closed: one more visit, with each effect as if it were the first time, changes nothing | A basis that names too little or too much |
 | `tests/mlir.rs`: fixtures, random and published stories played with their facts. The evaluator looks whether each operand, result and global is in its fact, whether a dispatch goes to one of its targets, and whether what is assumed of each instruction holds. An access that is assumed to stay in a table or in the data of a property breaks that if it leaves it. A write that hits what a fact read from a table or a watched place, and that `z.apart` says it misses, breaks it too. One that breaks an assumption is analyzed again with `open`. `Z_STORIES=a.z3:b.z5` adds stories | Unsound facts, and assumptions that stories break |
 | `tests/mlir.rs`: the [file of facts](facts.md#checks) against the text, for fixtures, random and published stories | A file that says something else |
 | `tools/mutate.py`: mutations of the lift, of the analysis, and of the file of facts | Tests that prove nothing |

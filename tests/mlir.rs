@@ -27,7 +27,6 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
-    sync::Mutex,
     time::Instant,
 };
 
@@ -98,7 +97,7 @@ fn analysis_finds_what_can_be() {
         ("basis", "CHECK", "basis=true"),
     ] {
         for reverse in [false, true] {
-            let options = format!("{options} reverse={reverse}");
+            let options = format!("{options} reverse={reverse} closed=true");
             let passes = format!("--pass-pipeline=builtin.module(z-analyze{{{options}}})");
             let options = ["--split-input-file", &passes];
             check(&format!("mlir/tests/{file}.mlir"), prefix, &options);
@@ -403,12 +402,7 @@ fn run(text: &str, options: &str, print: bool) -> (String, Vec<u8>) {
         true => command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]),
         false => command.args(["-o", "/dev/null"]),
     };
-    // One with a basis uses all processors, and memory for all of its runs.
-    static ALONE: Mutex<()> = Mutex::new(());
-    let alone = options.contains("basis=true").then(|| ALONE.lock());
-    let printed = output(command.arg(&lifted));
-    drop(alone);
-    let printed = String::from_utf8(printed).unwrap();
+    let printed = String::from_utf8(output(command.arg(&lifted))).unwrap();
     (printed, std::fs::read(facts).unwrap())
 }
 
@@ -549,10 +543,22 @@ fn hold(
     steps: u64,
     lines: &[&str],
 ) -> (u64, BTreeSet<u32>) {
+    hold_with(name, story, sweep, steps, lines, "")
+}
+
+/// The same with some more options.
+fn hold_with(
+    name: &str,
+    story: &Story,
+    sweep: bool,
+    steps: u64,
+    lines: &[&str],
+    more: &str,
+) -> (u64, BTreeSet<u32>) {
     let (mut roots, mut open) = (Vec::new(), BTreeSet::new());
     loop {
         let mut module = Module::new(story, &roots, sweep);
-        let options = without(&open);
+        let options = format!("{} {more}", without(&open));
         let facts = match open.is_empty() {
             true => analyze_twice(name, story, &module.text, &options).0,
             false => analyze(story, &module.text, &options),
@@ -577,7 +583,7 @@ fn made() -> Vec<(String, Vec<u8>)> {
         .map(|v| ("play", v))
         .chain([5, 6, 8].map(|v| ("keys", v)));
     let fixtures = fixtures.map(|(name, v)| (format!("{name} {v}"), play::compile(name, v)));
-    let random = (0..90u64).map(|seed| {
+    let random = (0..100u64).map(|seed| {
         let version = 3 + (seed % 6) as u8;
         (
             format!("{seed} {version}"),
@@ -593,8 +599,14 @@ fn facts_do_not_depend_on_the_order_of_visits() {
     made().into_par_iter().progress().for_each(|(name, bytes)| {
         let story = Story::new(bytes).unwrap();
         let text = Module::new(&story, &[], true).text;
-        let [one, other] = ["false", "true"]
-            .map(|reverse| run(&text, &format!("globals=true reverse={reverse}"), false).1);
+        let [one, other] = ["false", "true"].map(|reverse| {
+            run(
+                &text,
+                &format!("globals=true reverse={reverse} closed=true"),
+                false,
+            )
+            .1
+        });
         assert!(one == other, "{name}");
     });
 }
@@ -606,6 +618,24 @@ fn facts_hold_in_fixtures_and_random_stories() {
         let (held, open) = hold(&name, &story, true, 100_000, &LINES);
         println!("{name}: {held} facts held, nothing assumed of {open:?}");
         held
+    });
+    let held: u64 = all.sum();
+    assert!(held > 5_000_000, "{held}");
+}
+
+/// Globals that calls, throws and unknown addresses share. Nothing is found by another visit, and
+/// play agrees, also if no write is assumed to miss.
+#[test]
+fn facts_hold_where_routines_share_globals() {
+    let all: Vec<_> = (0..120u64).collect();
+    let all = all.into_par_iter().progress().map(|seed| {
+        let version = 4 + (seed % 5) as u8;
+        let story = Story::new(make::sharing_story(version, seed)).unwrap();
+        let of = |assume: &str| {
+            let more = format!("closed=true reverse={} {assume}", seed % 2 == 0);
+            hold_with(&format!("{seed}"), &story, true, 10_000, &LINES, &more).0
+        };
+        of("") + of("assume=TABLES,REFERRED,FOUND,NEXT,INTERRUPT")
     });
     let held: u64 = all.sum();
     assert!(held > 5_000_000, "{held}");
@@ -1104,12 +1134,13 @@ fn lacks(whole: &Fact, part: &Fact, after: bool, known: bool) -> Vec<(u8, bool)>
     all
 }
 
-/// Analyze a story with the needs of its facts, and look whether they are those that separate runs
-/// without the assumptions give. `only` picks one of these runs. Returns the number of facts, and of
-/// those that `FOUND` is not enough for.
+/// Analyze a story with the needs of its facts, and look whether they are what no longer holds when
+/// the finished run goes on without each assumption. It fails if one more visit then finds more, so
+/// a fact that does not need an assumption holds without it. `only` picks one of these runs. Returns
+/// the number of facts, and of those that `FOUND` is not enough for.
 fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> (usize, usize) {
     let text = Module::new(story, &[], true).text;
-    let options_of_all = format!("basis=true {options}");
+    let options_of_all = format!("basis=true closed=true {options}");
     let (whole, after) = analyze_twice(name, story, &text, &options_of_all);
     let used = ASSUMPTIONS
         .iter()
@@ -1128,10 +1159,8 @@ fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> 
             continue;
         }
         let place = ASSUMPTIONS.iter().position(|a| a == without);
-        let others = ASSUMPTIONS.iter().filter(|a| *a != without);
-        let others: Vec<&str> = others.copied().collect();
-        let assume = place.map_or("FOUND".into(), |_| others.join(","));
-        let part = analyze(story, &text, &format!("{options} assume={assume}"));
+        let options = format!("{options} without={without} closed=true");
+        let part = analyze(story, &text, &options);
         assert_eq!(&part.assumes, used, "{name} without {without}");
         let known = !part.assumes.is_empty();
         for (key, fact) in &whole.all {
@@ -1165,9 +1194,8 @@ fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> 
     (needs.count(), more)
 }
 
-/// What a fact needs is what a run of its own says.
 #[test]
-fn needs_are_those_of_separate_runs() {
+fn needs_are_what_goes_without_the_assumption() {
     let fixtures = (3..=8).map(|v| (format!("play {v}"), play::compile("play", v)));
     let random = (0..90u64).map(|seed| {
         let version = 3 + (seed % 6) as u8;
@@ -1183,7 +1211,15 @@ fn needs_are_those_of_separate_runs() {
             make::tables(version, seed, seed < 6).0,
         )
     });
-    let all: Vec<_> = fixtures.chain(random).chain(tables).collect();
+    let sharing = (0..60u64).map(|seed| {
+        let version = 4 + (seed % 5) as u8;
+        (
+            format!("sharing {seed} {version}"),
+            make::sharing_story(version, seed),
+        )
+    });
+    let all = fixtures.chain(random).chain(tables).chain(sharing);
+    let all: Vec<_> = all.collect();
     let all = all.into_par_iter().progress().map(|(name, bytes)| {
         let found = needs_hold(&name, &Story::new(bytes).unwrap(), "globals=true", None);
         println!("{name}: {found:?}");
@@ -1221,7 +1257,7 @@ fn what_is_open_is_open_in_all_runs() {
 /// The same with one of the runs of each story, and without the globals of its blocks.
 #[test]
 #[ignore = "needs fixturecache fetch tests/stories.toml"]
-fn needs_are_those_of_separate_runs_in_published_stories() {
+fn needs_are_what_goes_without_the_assumption_in_published_stories() {
     let manifest = std::fs::read_to_string("tests/stories.toml").unwrap();
     let ids = manifest.lines();
     let ids = ids.filter_map(|l| l.strip_prefix("[fixtures.")?.strip_suffix(']'));

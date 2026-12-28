@@ -340,17 +340,18 @@ impl Module {
     /// The bytes that an operation reads of which its facts say something, with the origin of each.
     fn read_by(&self, fact: &Fact, end: u32) -> Vec<(u32, Origin)> {
         let mut all = Vec::new();
+        let operand = |n: usize| fact.operands.get(n).unwrap_or(&Known::Any);
         for (place, from) in fact.from.iter().enumerate() {
-            let base = &fact.operands[place];
+            let base = operand(place);
             if *from == Known::Any {
                 continue;
             }
             // Other operations read the first byte of a buffer.
             let (indices, width) = match fact.name.as_str() {
-                "z.loadw" => (fact.operands[1].values(), 2),
-                "z.loadb" => (fact.operands[1].values(), 1),
+                "z.loadw" => (operand(1).values(), 2),
+                "z.loadb" => (operand(1).values(), 1),
                 "z.copy" => {
-                    let sizes = fact.operands[2].values().into_iter();
+                    let sizes = operand(2).values().into_iter();
                     let most = sizes.map(|n| (n as i16).unsigned_abs()).max();
                     ((0..most.unwrap()).collect(), 1)
                 }

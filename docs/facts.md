@@ -88,8 +88,8 @@ All addresses are in decimal, as in the other JSON. A number in a table counts f
 | `story` | the SHA-256 of the whole file, and the release, serial number and checksum of the header. A reader refuses the facts if its story has another SHA-256. The others are for people |
 | `options` | what `z-analyze` was told: the assumptions that it was free to make, the `open` instructions, and whether it wrote `globals` and `basis` |
 | `assumes` | `z.assumes` of the module: the assumptions that all facts together rest on. It is empty if nothing is known |
-| `without` | `z.without`: for each assumption that a run left out, what that run assumed, and for `ALL` what the one with only `FOUND` did. It is absent without `basis` |
-| `needs` | the table of needs. `assumptions` are those without which a fact is not found. `proven` says that it rests on nothing but these and `LEGAL`. If that is false, the fact can need one of several others too |
+| `without` | `z.without`: for each assumption that a run left out, what that run assumed, and for `ALL` what the one with only `FOUND` did. Each is the finished run that [goes on](pcode.md#basis) without the assumption. The list is empty if nothing is known then. It is absent without `basis` |
+| `needs` | the table of needs. `assumptions` are those that a fact does not survive without, if they are taken away from the finished run. `proven` says that it rests on nothing but these and `LEGAL`. If that is false, the fact can need one of several others too |
 | `values` | the table of values. Each has `numbers` in order, or a `range` with the least, the greatest and the step, or neither if it can be anything. `needs` is a place in that table |
 | `facts` | the table of facts of an operation |
 | `routines` | the `address` of each routine, and in `code` a row for each instruction in order of address: the address, and then the place in `facts` for each of its operations |
@@ -138,7 +138,7 @@ An assumption that the analysis can go without comes from `Assumptions` in [basi
 | `tests/facts.rs`: changed bytes, numbers and ends of a file | Panics |
 | `tests/mlir.rs`: the file against the text of the same run, for fixtures, random and published stories | A writer that differs from the attributes |
 | `tests/mlir.rs`: the keys of all operations against those that the lift has without MLIR | Keys that are not unique, or that depend on a pass |
-| `tests/mlir.rs`: stories played with the facts of the file, and needs against separate runs | Facts that are not true of a story |
+| `tests/mlir.rs`: stories played with the facts of the file, and needs against what still holds when the run goes on without an assumption | Facts that are not true of a story |
 | `tools/mutate.py`: mutations of the writer and the reader | Tests that prove nothing |
 
 ## Size

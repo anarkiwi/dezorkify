@@ -300,6 +300,37 @@ impl Maker {
     }
 }
 
+/// The bytes of routines with some locals and their first values, and their packed addresses.
+fn code(version: u8, bodies: &[Vec<Insn>], locals: &[u8], values: &[u16]) -> (Vec<u8>, Vec<u16>) {
+    let scale = [2, 4, 4, 4, 4, 8][usize::from(version) - 3];
+    // The sizes do not depend on the places.
+    let mut packed = Vec::new();
+    let mut code = Vec::new();
+    for _ in 0..2 {
+        let known = std::mem::take(&mut packed);
+        code.clear();
+        for (body, &locals) in bodies.iter().zip(locals) {
+            code.resize(code.len().next_multiple_of(8), 0);
+            packed.push(((CODE + code.len()) / scale) as u16);
+            code.push(locals);
+            if version < 5 {
+                let initial = values.iter().take(locals.into());
+                code.extend(initial.flat_map(|v| v.to_be_bytes()));
+            }
+            let mut places = Vec::new();
+            let mut at = CODE + code.len();
+            for insn in body {
+                places.push(at);
+                at += Maker::assemble(insn, at, &[], &known).len();
+            }
+            for (insn, &at) in body.iter().zip(&places) {
+                code.extend(Maker::assemble(insn, at, &places, &known));
+            }
+        }
+    }
+    (code, packed)
+}
+
 /// A story, which depends on the seed alone.
 pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -322,33 +353,7 @@ pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
     let values: Vec<u16> = (0..16)
         .map(|_| *EDGES.choose(&mut maker.rng).unwrap())
         .collect();
-    let scale = [2, 4, 4, 4, 4, 8][usize::from(version) - 3];
-
-    // The sizes do not depend on the places.
-    let mut packed = Vec::new();
-    let mut code = Vec::new();
-    for _ in 0..2 {
-        let known = std::mem::take(&mut packed);
-        code.clear();
-        for (body, &locals) in bodies.iter().zip(&maker.locals) {
-            code.resize(code.len().next_multiple_of(8), 0);
-            packed.push(((CODE + code.len()) / scale) as u16);
-            code.push(locals);
-            if version < 5 {
-                let initial = values.iter().take(locals.into());
-                code.extend(initial.flat_map(|v| v.to_be_bytes()));
-            }
-            let mut places = Vec::new();
-            let mut at = CODE + code.len();
-            for insn in body {
-                places.push(at);
-                at += Maker::assemble(insn, at, &[], &known).len();
-            }
-            for (insn, &at) in body.iter().zip(&places) {
-                code.extend(Maker::assemble(insn, at, &places, &known));
-            }
-        }
-    }
+    let (code, packed) = code(version, &bodies, &maker.locals, &values);
 
     let mut story = vec![0; CODE];
     story[0] = version;
@@ -578,4 +583,240 @@ pub fn tables(version: u8, seed: u64, fixed: bool) -> (Vec<u8>, BTreeSet<u16>, B
     story[SINGLE + 1 + locals..][..code.len()].copy_from_slice(&code);
     story.resize(story.len().next_multiple_of(8), 0);
     (story, addresses, values)
+}
+
+/// Values, a routine to call, the number of a variable, an address, a frame, and how many calls and
+/// turns are left.
+const VALUES: std::ops::Range<u8> = 16..20;
+const ROUTINE: u8 = VALUES.end;
+const NUMBER: u8 = ROUTINE + 1;
+const ADDRESS: u8 = NUMBER + 1;
+const FRAME: u8 = ADDRESS + 1;
+const LEFT: u8 = FRAME + 1;
+/// How many kinds of steps there are, and those that write through what is not known.
+const KINDS: u8 = 33;
+const UNKNOWN: [u8; 7] = [13, 14, 15, 16, 17, 30, 31];
+
+/// A story of version 4 or later whose routines share a few globals. They call themselves and each
+/// other, also through a global and a table, throw out of calls and loops, and write to all of these
+/// through addresses and numbers that the text does not have.
+pub fn sharing_story(version: u8, seed: u64) -> Vec<u8> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let forms = forms(version);
+    let insn = |name: &str, operands: &[Operand], store: Option<u8>, to: Option<usize>| {
+        let form = *forms.iter().find(|f| f.name == name).unwrap();
+        // The next instruction, if it has to go somewhere.
+        let to = to.ok_or(2);
+        let branch = form.branch.then_some((true, to));
+        let store = form.store.then(|| store.unwrap());
+        let text = false;
+        #[rustfmt::skip]
+        let rest = Rest { store, branch, text };
+        Insn(form, operands.to_vec(), rest)
+    };
+    let routines = rng.random_range(3..7usize);
+    // Each story lacks other kinds of steps, as some of them hide what others do.
+    let mut kinds: Vec<u8> = (0..KINDS).collect();
+    kinds.retain(|_| rng.random());
+    kinds.extend([1, 4, 8]);
+    // How many writes through addresses that are not known there can be.
+    let mut writes = rng.random_range(0..5);
+    // In some of them the text never sets the last value.
+    let set = VALUES.start..VALUES.end - rng.random_range(0..2);
+    let throws = version > 4 && rng.random();
+    if throws {
+        kinds.extend([31, 31]);
+    }
+    // No other step gives these numbers.
+    let mut own_number = 1000..;
+    let table = TABLES as u16;
+    let bodies: Vec<_> = (0..routines)
+        .map(|routine| {
+            let size = rng.random_range(6..20usize);
+            let catches = throws && routine > 0 && rng.random_range(0..3) == 0;
+            // The globals that the text of the routine sets.
+            let own = rng.random_range(set.clone())..=rng.random_range(set.clone());
+            let mut steps = vec![match routine {
+                0 => set
+                    .clone()
+                    .zip(1..)
+                    .chain([(LEFT, 40)])
+                    .map(|(global, n)| insn("store", &[Small(global), Small(n)], None, None))
+                    .collect(),
+                _ => vec![insn("dec_chk", &[Small(LEFT), Small(1)], None, Some(size))],
+            }];
+            if catches {
+                steps.push(vec![insn("catch", &[], Some(FRAME), None)]);
+            }
+            while steps.len() < size {
+                let here = steps.len();
+                let global = rng.random_range(VALUES);
+                let to = match routine > 0 && (own.is_empty() || rng.random()) {
+                    true => rng.random_range(1..4),
+                    false if own.is_empty() => *own.start(),
+                    false => rng.random_range(own.clone()),
+                };
+                let mut value = || match rng.random_range(0..6) {
+                    0 if routine > 0 => Variable(rng.random_range(1..4)),
+                    0..3 => Variable(rng.random_range(VALUES)),
+                    _ => Small(rng.random_range(0..8)),
+                };
+                let (a, b) = (value(), value());
+                // Most calls go down, so that much is written far below what reads it.
+                let other = Routine(match rng.random_range(0..4) {
+                    0 => rng.random_range(1..routines),
+                    _ => (routine + 1).min(routines - 1),
+                });
+                let at = |variable: u8| Large((GLOBALS + 2 * usize::from(variable - 16)) as u16);
+                let cell = Large(table + 0x40);
+                let next = Some(rng.random_range(here + 1..=size));
+                // Push an address that is not known. What it has is searched for there.
+                let lose = |place: Operand| {
+                    [
+                        insn("loadw", &[place, Small(0)], Some(0), None),
+                        insn("scan_table", &[Variable(0), place, Small(1)], Some(0), None),
+                    ]
+                };
+                let write = |place, value| {
+                    let [load, scan] = lose(place);
+                    vec![
+                        load,
+                        scan,
+                        insn("storew", &[Variable(0), Small(0), value], None, None),
+                    ]
+                };
+                // The same, but the table is known and the index is not.
+                let write_in = |table, place, value| {
+                    let [load, scan] = lose(place);
+                    let index = insn("sub", &[Variable(0), place], Some(0), None);
+                    vec![
+                        load,
+                        scan,
+                        index,
+                        insn("storew", &[table, Variable(0), value], None, None),
+                    ]
+                };
+                let few = Small(rng.random_range(0..4));
+                let new = Large(own_number.next().unwrap());
+                let row = Large(table + 2 * u16::from(global - 16));
+                let kind = *kinds.choose(&mut rng).unwrap();
+                if UNKNOWN.contains(&kind) {
+                    if writes == 0 {
+                        continue;
+                    }
+                    writes -= 1;
+                }
+                steps.push(match kind {
+                    0 => vec![insn("store", &[Small(to), a], None, None)],
+                    1 => vec![insn("add", &[a, few], Some(to), None)],
+                    2 => vec![insn("and", &[a, Small(7)], Some(to), None)],
+                    3 => vec![insn("inc", &[Small(to)], None, None)],
+                    4 | 5 => vec![insn("je", &[Variable(global), b], None, next)],
+                    6 => vec![insn("jl", &[Variable(global), b], None, next)],
+                    7 => vec![
+                        insn("dec_chk", &[Small(LEFT), Small(1)], None, Some(here + 1)),
+                        insn("jump", &[Label(rng.random_range(1..=here))], None, None),
+                    ],
+                    8 | 9 => vec![insn("call_vs", &[other, a, b], Some(to), None)],
+                    10 | 11 => vec![insn("call_vs", &[Variable(ROUTINE), a], Some(to), None)],
+                    12 => {
+                        let any = if rng.random() { other } else { Small(0) };
+                        vec![insn("store", &[Small(ROUTINE), any], None, None)]
+                    }
+                    13 => write(at(global), new),
+                    14 => write(at(ROUTINE), other),
+                    15 => write(cell, other),
+                    16 => write_in(row, row, new),
+                    17 => write_in(Large(table), Large(table), new),
+                    18 => vec![insn("loadw", &[cell, Small(0)], Some(ROUTINE), None)],
+                    19 => vec![insn(
+                        "storew",
+                        &[at(to.max(VALUES.start)), Small(0), new],
+                        None,
+                        None,
+                    )],
+                    20 => vec![insn("store", &[Small(NUMBER), Small(global)], None, None)],
+                    21 => vec![insn("store", &[Variable(NUMBER), new], None, None)],
+                    22 => vec![insn("load", &[Variable(NUMBER)], Some(to), None)],
+                    23 => {
+                        let any = [Small(0), Large(table), Large(table + 8), at(global)];
+                        let any = *any.choose(&mut rng).unwrap();
+                        vec![insn("store", &[Small(ADDRESS), any], None, None)]
+                    }
+                    24 => {
+                        let of = [rng.random_range(1..=5), rng.random_range(1..=12)];
+                        vec![insn("get_prop_addr", &of.map(Small), Some(ADDRESS), None)]
+                    }
+                    25 => vec![insn("loadw", &[Variable(ADDRESS), few], Some(to), None)],
+                    26 => vec![
+                        insn("jz", &[Variable(ADDRESS)], None, Some(here + 1)),
+                        insn("storew", &[Variable(ADDRESS), Small(0), new], None, None),
+                    ],
+                    27 => vec![insn("loadw", &[row, few], Some(to), None)],
+                    28 => vec![insn("storew", &[row, few, new], None, None)],
+                    29 => vec![insn("call_vs", &[Routine(0)], Some(to), None)],
+                    30 => {
+                        let call = insn("call_vs", &[Variable(ROUTINE), b], Some(to), None);
+                        write(at(global), new).into_iter().chain([call]).collect()
+                    }
+                    _ if throws && routine > 0 => {
+                        let mut all = vec![
+                            insn("jz", &[Variable(FRAME)], None, Some(here + 1)),
+                            insn("store", &[Small(3), Variable(FRAME)], None, None),
+                            insn("store", &[Small(FRAME), Small(0)], None, None),
+                        ];
+                        if kind == 31 {
+                            all.extend(write(at(global), new));
+                        }
+                        all.push(insn("throw", &[a, Variable(3)], None, None));
+                        all
+                    }
+                    _ => vec![insn("add", &[a, b], Some(to), None)],
+                });
+            }
+            steps.push(match routine {
+                0 => vec![insn("jump", &[Label(0)], None, None)],
+                _ => {
+                    let end = insn("ret", &[Variable(rng.random_range(VALUES))], None, None);
+                    // The frame is gone after that.
+                    let gone = insn("store", &[Small(FRAME), Small(0)], None, None);
+                    if catches { vec![gone, end] } else { vec![end] }
+                }
+            });
+            // Labels are steps so far.
+            let starts: Vec<_> = steps
+                .iter()
+                .scan(0, |at, step| {
+                    *at += step.len();
+                    Some(*at - step.len())
+                })
+                .collect();
+            let mut body: Vec<_> = steps.into_iter().flatten().collect();
+            for Insn(_, operands, rest) in &mut body {
+                if let Some((_, Ok(to))) = &mut rest.branch {
+                    *to = starts[*to];
+                }
+                for operand in operands {
+                    if let Label(to) = operand {
+                        *to = starts[*to];
+                    }
+                }
+            }
+            body
+        })
+        .collect();
+    let locals: Vec<_> = (0..routines).map(|n| if n > 0 { 3 } else { 0 }).collect();
+    let (code, packed) = code(version, &bodies, &locals, &[0; 3]);
+    let mut story = random_story(version, seed);
+    story.resize(CODE, 0);
+    if version == 6 {
+        story[6..8].copy_from_slice(&packed[0].to_be_bytes());
+    }
+    story[GLOBALS..GLOBALS + 18].fill(0);
+    for global in 0..usize::from(VALUES.end - VALUES.start) {
+        story[GLOBALS + 2 * global + 1] = rng.random_range(0..8);
+    }
+    story.extend(code);
+    story.resize(story.len().next_multiple_of(8), 0);
+    story
 }

@@ -180,8 +180,8 @@ func.func @second() -> i16 attributes {z.address = 2020 : i32} {
 // -----
 
 // A loop runs to the number in a global, which a write is assumed to
-// miss. Without that, the word that it reads has the end of its table.
-// CHECK: module attributes {{.*}}z.without = {ALL = ["LEGAL"], NAMED = ["LEGAL", "TABLES", "NEXT"]}
+// miss. Without that nothing says where the loop ends.
+// CHECK: module attributes {{.*}}z.without = {ALL = ["LEGAL"], NAMED = ["LEGAL"]}
 module attributes {z.version = 3 : i32, z.entry = @start,
     z.dynamic_end = 1000 : i32, z.static_end = 1006 : i32,
     z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
@@ -197,7 +197,7 @@ func.func @start() -> i16 {
   z.storew %two, %far[%zero]
   cf.br ^turn(%first : i16)
 ^turn(%p: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<1000, 1002, 1004>, #z.numbers<0>], z.needs = array<i8: 4, -128, 0>, z.out = [#z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<1000, 1002, 1004>, #z.numbers<0>], z.needs = array<i8: 4, -128, 4>, z.out = [#z.numbers<0>]}
   %word = z.loadw %p[%zero]
   %next = arith.addi %p, %two : i16
   %end = z.get 16
@@ -226,5 +226,34 @@ func.func @start() -> i16 {
   %1 = arith.addi %0, %one : i16
   %2 = z.loadw %next[%zero]
   return %1 : i16
+}
+}
+
+// -----
+
+// Object 1 has 1000 as property 5, so no run comes to the store. If nothing is
+// known of properties one does, and that is the first time that it is found to
+// write a global.
+// CHECK: module attributes {{.*}}z.without = {ALL = ["LEGAL"], TABLES = ["LEGAL"]}}
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<"0x030000000000000000000040010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000087002503E800"> : tensor<140xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %five = arith.constant 5 : i16
+  %globals = arith.constant 256 : i16
+  %routine = arith.constant 1000 : i16
+  z.set 16, %five
+  %0 = z.prop %one[%five]
+  %1 = arith.cmpi eq, %0, %routine : i16
+  cf.cond_br %1, ^end, ^other(%globals : i16)
+^other(%base: i16):
+  // CHECK: z.storew{{.*}}{z.needs = array<i8: 1>, z.never}
+  z.storew %one, %base[%zero]
+  cf.br ^end
+^end:
+  // CHECK: z.get 16 {z.needs = array<i8: 1>, z.out = [#z.numbers<5>]}
+  %2 = z.get 16
+  return %2 : i16
 }
 }
