@@ -1092,6 +1092,29 @@ fn a_game_plays_the_same_after_its_code_moved() {
     }
 }
 
+#[test]
+fn shuffled_packed_strings_move_without_the_count_or_cursor() {
+    let (mut story, written, built) = moved("shuffle", 100);
+    assert_eq!(written.matches("\t.WORD S").count(), 5);
+    assert!(!written.contains("unresolved table base or index"));
+    let played = zap::play(&story, "");
+    for color in ["red", "green", "blue"] {
+        assert_eq!(played.lines().filter(|&line| line == color).count(), 1);
+    }
+    assert_eq!(zap::play(&built.bytes, ""), played);
+
+    let word = |at| usize::from(u16::from_be_bytes([story[at], story[at + 1]]));
+    let table = word(word(12) + 6);
+    let count = word(table);
+    story[table + 2..table + 4].copy_from_slice(&(count as u16).to_be_bytes());
+    let changed = Story::new(story.clone()).unwrap();
+    let text = Module::new(&changed, &[], true).text;
+    let (_, facts) = run(&text, "globals=true basis=true", false);
+    let written = zap::assembly(&story, &[("facts", &facts)], &["--move-code=100"]);
+    assert_eq!(written.matches("\t.WORD S").count(), 2);
+    assert!(written.contains("unresolved table base or index"));
+}
+
 /// Texts and routines that go through globals, tables, properties, their defaults and arguments
 /// become labels. The addresses of routines that are only numbers, a text whose bytes are read too,
 /// one that nothing reads, and one that is read by what also reads a number stay and are listed.

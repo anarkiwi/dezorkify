@@ -1,6 +1,7 @@
 //! A story of version 3 as assembly for ZAPF, the assembler of ZILF (docs/zap.md).
 pub(crate) mod names;
 mod shown;
+pub(crate) mod trace;
 
 use crate::{
     Basis, Disassembly, Facts, Insn, Operand, Routine, Story, Target,
@@ -51,6 +52,8 @@ pub struct Open {
     pub op: &'static str,
     /// The instructions that give it what is not known, if the facts are there.
     pub from: Vec<u32>,
+    /// The limitation at each source PC.
+    pub reasons: BTreeMap<u32, String>,
 }
 
 /// A number that a routine or a text has as its packed address, although nothing shows that it is
@@ -133,13 +136,24 @@ struct Writer<'a> {
 
 /// Write a story as ZAP.
 pub fn zap(story: &Story, found: &Disassembly, options: &ZapOptions) -> Result<Zap, ZapError> {
-    let mut writer = Writer::new(story, found)?;
+    witnessed(story, found, options, trace::Evidence::default())
+}
+
+pub(crate) fn witnessed(
+    story: &Story,
+    found: &Disassembly,
+    options: &ZapOptions,
+    mut evidence: trace::Evidence,
+) -> Result<Zap, ZapError> {
+    let packed = options.shift != 0 && (options.facts.is_some() || !evidence.sites.is_empty());
+    let mut writer = Writer::new(story, found, packed)?;
     let mut open: Vec<Open> = shown::indirect(found)
         .into_iter()
         .map(|(pc, op)| Open {
             pc,
             op,
             from: Vec::new(),
+            reasons: BTreeMap::new(),
         })
         .collect();
     let starts = writer.starts()?;
@@ -157,6 +171,10 @@ pub fn zap(story: &Story, found: &Disassembly, options: &ZapOptions) -> Result<Z
         writer.sites.extend(shown.sites);
         open = shown.open;
     }
+    evidence
+        .sites
+        .retain(|_, to| *to >= writer.first && (routines.contains(to) || story.text(*to).is_ok()));
+    evidence.apply(&mut writer.sites);
     writer.texts()?;
     if let Some(built) = options.built {
         writer.compare(built)?;
@@ -182,7 +200,7 @@ fn quoted(text: &str) -> String {
 }
 
 impl<'a> Writer<'a> {
-    fn new(story: &'a Story, found: &'a Disassembly) -> Result<Writer<'a>, ZapError> {
+    fn new(story: &'a Story, found: &'a Disassembly, packed: bool) -> Result<Writer<'a>, ZapError> {
         let (layout, memory) = (*story.layout(), story.memory());
         if layout.version != 3 {
             return Err(ZapError::Version(layout.version));
@@ -218,7 +236,12 @@ impl<'a> Writer<'a> {
             !routine.code.is_empty()
                 && (routine.basis == Basis::Decoded || kinds.all(|kind| *kind == Kind::Data))
         };
-        let mut routines: Vec<_> = found.routines.iter().filter(is_code).collect();
+        let code = if packed && let Ok(range) = crate::zil::packed_code(story, found) {
+            &found.routines[range]
+        } else {
+            &found.routines[..]
+        };
+        let mut routines: Vec<_> = code.iter().filter(is_code).collect();
         routines.sort_by_key(|r| top(story, r));
         let mut writer = Writer {
             story,
@@ -698,10 +721,19 @@ impl<'a> Writer<'a> {
             let count = open.len();
             text +=
                 &format!("; {count} instructions get packed addresses that are not all known:\n");
-            for Open { pc, op, from } in open {
+            for Open {
+                pc,
+                op,
+                from,
+                reasons,
+            } in open
+            {
                 let from: Vec<String> = from.iter().map(|pc| format!(" {pc:05x}")).collect();
                 let by = if from.is_empty() { "" } else { " from" };
                 let _ = writeln!(text, ";   {pc:05x} {op}{by}{}", from.concat());
+                for (source, reason) in reasons {
+                    let _ = writeln!(text, ";     {source:05x} {reason}");
+                }
             }
         }
         self.lines.extend(text.lines().map(str::to_string));

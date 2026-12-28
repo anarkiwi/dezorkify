@@ -137,3 +137,31 @@ fn flags_of_the_header_are_kept_or_named() {
     let text = assembly(&story, &[], &[]);
     assert!(text.contains("byte 01 of the header is 16"));
 }
+
+#[test]
+fn replay_tracks_copies_into_indirect_calls_and_prints() {
+    for (fixture, script) in [("moved", ""), ("lamp", LAMP)] {
+        let story = zap::compile(fixture);
+        let text = assembly(
+            &story,
+            &[("inputs", script.as_bytes())],
+            &["--move-code=100"],
+        );
+        let built = build(&story, &text);
+        assert_eq!(zap::play(&built.bytes, script), zap::play(&story, script));
+        assert!(text.contains(".WORD S"));
+        if fixture == "moved" {
+            assert_eq!(text.matches(".WORD R").count(), 3);
+        }
+    }
+}
+
+#[test]
+fn replay_preserves_initial_and_installed_callbacks() {
+    let story = zap::compile("clock");
+    let text = assembly(&story, &[("inputs", b"")], &["--move-code=100"]);
+    let built = build(&story, &text);
+    let played = zap::play(&built.bytes, "");
+    assert_eq!(played, zap::play(&story, ""));
+    assert!(played.contains("first\nready\nsecond"));
+}

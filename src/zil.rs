@@ -38,41 +38,55 @@ struct Symbols<'a> {
     pointers: BTreeSet<u32>,
 }
 
+pub(crate) fn packed_code(
+    story: &Story,
+    found: &Disassembly,
+) -> Result<std::ops::Range<usize>, String> {
+    let all = &found.routines;
+    let root = |r: &Routine| r.basis == crate::Basis::Decoded;
+    let mut first = all.iter().position(root).ok_or("no entry routine")?;
+    let mut end = all.iter().rposition(root).unwrap() + 1;
+    let layout = story.layout();
+    let limit = |r: &Routine| r.code.last().map_or(r.entry, |l| l.insn.next);
+    let adjacent = |i: usize| layout.routines_from(limit(&all[i - 1])).next() == all[i].address;
+    // A direct call can bridge padding or dead code between runs of routines.
+    let mut pending = vec![(first, end)];
+    while let Some((start, stop)) = pending.pop() {
+        let (lo, hi) = (first, end);
+        for line in all[start..stop].iter().flat_map(|r| &r.code) {
+            if let Some(at) = line.insn.routine_address(layout)
+                && (at < all[first].start() || at > all[end - 1].start())
+                && let Ok(i) = all.binary_search_by_key(&at, Routine::start)
+            {
+                first = first.min(i);
+                end = end.max(i + 1);
+            }
+        }
+        while first > 0 && adjacent(first) {
+            first -= 1;
+        }
+        while end < all.len() && adjacent(end) {
+            end += 1;
+        }
+        if first < lo {
+            pending.push((first, lo));
+        }
+        if end > hi {
+            pending.push((hi, end));
+        }
+    }
+    Ok(first..end)
+}
+
 impl<'a> Symbols<'a> {
     fn new(story: &Story, found: &'a Disassembly) -> Result<Self, String> {
         let all = &found.routines;
-        let root = |r: &Routine| r.basis == crate::Basis::Decoded;
-        let mut first = all.iter().position(root).ok_or("no entry routine")?;
-        let mut end = all.iter().rposition(root).unwrap() + 1;
         let layout = story.layout();
+        let std::ops::Range {
+            start: first,
+            mut end,
+        } = packed_code(story, found)?;
         let limit = |r: &Routine| r.code.last().map_or(r.entry, |l| l.insn.next);
-        let adjacent = |i: usize| layout.routines_from(limit(&all[i - 1])).next() == all[i].address;
-        // A direct call can bridge padding or dead code between runs of routines.
-        let mut pending = vec![(first, end)];
-        while let Some((start, stop)) = pending.pop() {
-            let (lo, hi) = (first, end);
-            for line in all[start..stop].iter().flat_map(|r| &r.code) {
-                if let Some(at) = line.insn.routine_address(layout)
-                    && (at < all[first].start() || at > all[end - 1].start())
-                    && let Ok(i) = all.binary_search_by_key(&at, Routine::start)
-                {
-                    first = first.min(i);
-                    end = end.max(i + 1);
-                }
-            }
-            while first > 0 && adjacent(first) {
-                first -= 1;
-            }
-            while end < all.len() && adjacent(end) {
-                end += 1;
-            }
-            if first < lo {
-                pending.push((first, lo));
-            }
-            if end > hi {
-                pending.push((hi, end));
-            }
-        }
         let mut pool = limit(&all[end - 1]);
         if layout.version == 6
             && let Some((count, start)) = v6::string_pool(layout, &all[first..])

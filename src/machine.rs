@@ -650,6 +650,18 @@ impl Machine {
         self.word_at(global(&self.layout, variable)).unwrap_or(0)
     }
 
+    /// Read an operand without popping the stack or invoking memory hooks.
+    pub(crate) fn peek_variable(&self, variable: u8) -> Option<u16> {
+        match variable {
+            0 => (self.top > self.base).then(|| self.core.stack[usize::from(self.top - 1)]),
+            1..16 => {
+                let at = self.locals.checked_add(u16::from(variable) - 1)?;
+                (at < self.base).then(|| self.core.stack[usize::from(at)])
+            }
+            _ => self.word_at(global(&self.layout, variable)),
+        }
+    }
+
     /// The score that the status line shows, in a version 3 story that keeps score (S 8.2.3.1).
     pub fn score(&self) -> Option<i16> {
         let time = self.program.story().bytes()[1] & 2 != 0;
