@@ -19,21 +19,6 @@ fn quote(text: &str) -> String {
     )
 }
 
-/// ZILF normalizes sentence spacing within a literal. Keep the following
-/// spaces in their own TELL argument.
-fn tell(text: &str) -> String {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if matches!(c, '\n' | '.' | '!' | '?') && text[i + 1..].starts_with("  ") {
-            parts.push(quote(&text[start..=i]));
-            start = i + 1;
-        }
-    }
-    parts.push(quote(&text[start..]));
-    parts.join(" ")
-}
-
 /// Infocom and ZILF pack code together. The sweep can also decode parts of
 /// the string pools on either side as candidate routines.
 struct Symbols<'a> {
@@ -226,7 +211,7 @@ impl Writer<'_> {
             *index = format!("<GETB ,ID-TO-ACTION {index}>");
         }
         let arg = || args.first().map(String::as_str).unwrap_or("");
-        let text = || tell(line.text.as_deref().unwrap_or_default());
+        let text = || quote(line.text.as_deref().unwrap_or_default());
         let expr = match op {
             CheckArgCount => format!("<ASSIGNED? L{}>", arg()),
             Jump | Nop => String::new(),
@@ -415,10 +400,13 @@ pub(crate) fn write(
         grammar,
     };
     let mut out = format!(
-        "<VERSION {}>\n<CONSTANT RELEASEID {}>\n",
+        "<VERSION {}>\n<CONSTANT RELEASEID {}>\n<SETG PRESERVE-SPACES? T>\n",
         found.version,
         u16::from_be_bytes([story.bytes()[2], story.bytes()[3]])
     );
+    if found.version >= 5 {
+        out.push_str("<SETG DO-FUNNY-RETURN? <>>\n");
+    }
     out.push_str(
         &data::emit(
             story,

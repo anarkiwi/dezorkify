@@ -231,3 +231,34 @@ fn a_length_that_equals_a_string_address() {
     assert!(source.contains(&format!("<COPYT ,G0 0 {packed}>")));
     assert_eq!(zap::play(&compile(&source, 5), ""), "done");
 }
+
+#[test]
+fn named_block_exit_in_v5() {
+    let bytes = compile("<VERSION 5> <ROUTINE GO () <QUIT>>", 5);
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    let (header, _) = source.split_once("<ROUTINE GO ").unwrap();
+    let probe = format!(
+        r#"{header}
+<GLOBAL SWITCH 1>
+<ROUTINE GO ()
+    <PROG JOIN-1 () <COND (,SWITCH <RETURN 0 .JOIN-1>)> <TELL "bad">>
+    <TELL "ok"> <QUIT>>"#
+    );
+    assert_eq!(zap::play(&compile(&probe, 5), ""), "ok");
+}
+
+#[test]
+fn table_passed_to_a_routine() {
+    let bytes = compile(
+        r#"<VERSION 5>
+<CONSTANT DATA <TABLE 19 27>>
+<ROUTINE GO () <TELL N <FETCH ,DATA>> <QUIT>>
+<ROUTINE FETCH (TAB) <RETURN <GET .TAB 1>>>"#,
+        5,
+    );
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<TABLE 19 27"));
+    assert_eq!(zap::play(&compile(&source, 5), ""), "27");
+}

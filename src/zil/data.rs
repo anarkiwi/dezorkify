@@ -205,13 +205,26 @@ pub(super) fn tables(
     let in_data = |at: &u32| dynamic.contains(at) || pure.contains(at);
     let mut bounds: BTreeSet<_> = words_in(values).map(u32::from).filter(in_data).collect();
     let mut words = BTreeSet::new();
-    for ins in found
-        .code
-        .iter()
-        .flat_map(|r| r.code.iter().map(|l| l.insn))
-    {
+    // A table used at routine entry also types the corresponding call argument.
+    let mut parameters = BTreeSet::new();
+    for routine in found.code {
+        let (Some(at), Some(first)) = (routine.address, routine.code.first()) else {
+            continue;
+        };
+        for (i, arg) in first.insn.operands().iter().enumerate() {
+            if let Operand::Variable(v @ 1..=15) = arg
+                && address_operand(first.insn.op, i)
+            {
+                parameters.insert((at, usize::from(*v)));
+            }
+        }
+    }
+    for line in found.code.iter().flat_map(|r| &r.code) {
+        let ins = line.insn;
         for (i, &op) in ins.operands().iter().enumerate() {
-            if !address_operand(ins.op, i) {
+            if !address_operand(ins.op, i)
+                && !line.call.is_some_and(|at| parameters.contains(&(at, i)))
+            {
                 continue;
             }
             let at = match op {
