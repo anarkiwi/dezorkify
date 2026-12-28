@@ -30,6 +30,9 @@ pub struct Options {
     corpus: PathBuf,
     /// New directory for builds, transcripts and report.json.
     output: PathBuf,
+    /// Recover from binaries without compiling or comparing original sources.
+    #[arg(long)]
+    stories_only: bool,
     /// Fail on lost builds or replay regressions relative to this report.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -84,6 +87,7 @@ fn replay(
     options: &Options,
     observer: &mut impl crate::Observer,
 ) -> Result<Replay> {
+    let program = crate::Program::interpreted(Story::new(story.bytes().to_vec())?);
     let mut replay = Replay::default();
     for path in scripts {
         for &seed in &options.seeds {
@@ -94,16 +98,12 @@ fn replay(
                     .to_str()
                     .ok_or("invalid script name")?
             );
-            let args = play::Run::replay(path.clone(), seed, options.budget);
+            let args = play::Run::replay(path.clone(), seed, options.budget, options.stories_only);
             let mut bytes = Vec::new();
             let mut states = Vec::new();
-            let result = play::observed(
-                &args,
-                Story::new(story.bytes().to_vec())?,
-                &mut bytes,
-                observer,
-                |machine| states.push(coverage::state(machine)),
-            );
+            let result = play::observed(&args, program.clone(), &mut bytes, observer, |machine| {
+                states.push(coverage::state(machine))
+            });
             replay.states.insert(name.clone(), states);
             fs::write(dir.join(format!("{name}.jsonl")), &bytes)?;
             let mut stops = Vec::new();
@@ -244,34 +244,39 @@ impl Game<'_> {
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
             )?;
-            let originals = files(&self.path.join("source"))?
-                .into_iter()
-                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zil")))
-                .map(|p| Ok(String::from_utf8_lossy(&fs::read(p)?).into_owned()))
-                .collect::<Result<Vec<_>>>()?;
-            let mut comparison = source::compare(&originals, &text);
-            fs::write(
-                dir.join("source.json"),
-                serde_json::to_vec_pretty(&comparison)?,
-            )?;
-            if let Some(baseline) = &self.options.baseline {
-                let previous = baseline
-                    .with_file_name(self.path.file_name().unwrap())
-                    .join(arm)
-                    .join("source.json");
-                if previous.try_exists()? {
-                    let old = serde_json::from_slice(&fs::read(previous)?)?;
-                    let mut delta = source::quality_delta(&old, &comparison);
-                    if !delta.is_null() {
-                        fs::write(dir.join("quality.json"), serde_json::to_vec_pretty(&delta)?)?;
-                        let changes = delta["changes"].as_array().unwrap().len();
-                        delta["changes"] = json!(changes);
-                        report["quality"] = delta;
+            if !self.options.stories_only {
+                let originals = files(&self.path.join("source"))?
+                    .into_iter()
+                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zil")))
+                    .map(|p| Ok(String::from_utf8_lossy(&fs::read(p)?).into_owned()))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut comparison = source::compare(&originals, &text);
+                fs::write(
+                    dir.join("source.json"),
+                    serde_json::to_vec_pretty(&comparison)?,
+                )?;
+                if let Some(baseline) = &self.options.baseline {
+                    let previous = baseline
+                        .with_file_name(self.path.file_name().unwrap())
+                        .join(arm)
+                        .join("source.json");
+                    if previous.try_exists()? {
+                        let old = serde_json::from_slice(&fs::read(previous)?)?;
+                        let mut delta = source::quality_delta(&old, &comparison);
+                        if !delta.is_null() {
+                            fs::write(
+                                dir.join("quality.json"),
+                                serde_json::to_vec_pretty(&delta)?,
+                            )?;
+                            let changes = delta["changes"].as_array().unwrap().len();
+                            delta["changes"] = json!(changes);
+                            report["quality"] = delta;
+                        }
                     }
                 }
+                comparison["pairs"] = json!(comparison["pairs"].as_array().unwrap().len());
+                report["source"] = comparison;
             }
-            comparison["pairs"] = json!(comparison["pairs"].as_array().unwrap().len());
-            report["source"] = comparison;
             report["types"] = metrics["types"].clone();
             report["coverage"] = metrics["coverage"].clone();
             report["distributions"] = metrics["distributions"].clone();
@@ -289,7 +294,14 @@ impl Game<'_> {
         };
         let header = self.story.bytes();
         let release = u16::from_be_bytes([header[2], header[3]]);
-        let serial = std::str::from_utf8(&header[18..24])?;
+        let serial = match std::str::from_utf8(&header[18..24]) {
+            Ok(serial) if !serial.contains('\0') => serial,
+            _ if self.options.stories_only => {
+                report["error"] = json!("invalid story serial");
+                return Ok(report);
+            }
+            _ => return Err("invalid story serial".into()),
+        };
         let log = fs::File::create(dir.join("build.log"))?;
         let status = Command::new("timeout")
             .args(["-k", "10", "300", "zilf", &root])
@@ -303,7 +315,13 @@ impl Game<'_> {
             return Ok(report);
         }
         let file = dir.join(root).with_extension(format!("z{}", header[0]));
-        let built = open(&file)?;
+        let built = match open(&file) {
+            Err(e) if self.options.stories_only => {
+                report["error"] = json!(e.to_string());
+                return Ok(report);
+            }
+            result => result?,
+        };
         report["built"] = json!(true);
         report["bytes"] = json!(built.bytes().len());
         match self
@@ -320,7 +338,10 @@ impl Game<'_> {
         }
         let built_replay = replay(&built, &dir, self.scripts, self.options, &mut ())?;
         for (name, trace) in built_replay.traces {
-            report["runs"][&name] = compare(&self.original.traces[&name], &trace);
+            let Some(expected) = self.original.traces.get(&name) else {
+                continue;
+            };
+            report["runs"][&name] = compare(expected, &trace);
             report["runs"][&name]["objects"] =
                 coverage::differences(&self.original.states[&name], &built_replay.states[&name]);
             if source.is_some() {
@@ -336,9 +357,11 @@ impl Game<'_> {
         let found = disassemble(&self.story, &[], true);
         let mut control = Traces::new();
         let header = self.story.bytes();
-        let mut game = json!({"sha256":found.sha256, "version":header[0], "release":u16::from_be_bytes([header[2],header[3]]), "serial":std::str::from_utf8(&header[18..24])?});
+        let mut game = json!({"sha256":found.sha256, "version":header[0], "release":u16::from_be_bytes([header[2],header[3]]), "serial":String::from_utf8_lossy(&header[18..24])});
         game["execution"] = self.paths.report(&found);
-        game["control"] = self.build("control", Some("source"), &found, false, &mut control)?;
+        if !self.options.stories_only {
+            game["control"] = self.build("control", Some("source"), &found, false, &mut control)?;
+        }
         if game["control"]["built"] == false && self.path.join("assisted").exists() {
             game["assisted_control"] = self.build(
                 "assisted_control",
@@ -374,7 +397,7 @@ fn regressions(old: &Value, new: &Value) -> Vec<String> {
     let mut lost = vec![];
     for (game, before) in old.as_object().unwrap() {
         let after = &new[game];
-        if before["reference"] != after["reference"] {
+        if before["archive_error"].is_null() && before["reference"] != after["reference"] {
             lost.push(format!("{game} archive replay changed"));
         }
         for arm in [
@@ -450,6 +473,7 @@ fn summary(games: &Value, total: usize) -> Value {
         "assisted_control",
         "assisted_recovered",
     ] {
+        let mut emitted = 0;
         let mut built = 0;
         let mut faults = 0;
         let mut passed = 0;
@@ -460,6 +484,7 @@ fn summary(games: &Value, total: usize) -> Value {
             } else {
                 &game[key]
             };
+            emitted += usize::from(arm["routines"].is_number());
             built += usize::from(arm["built"] == true);
             if let Some(runs) = arm["runs"].as_object() {
                 faults += runs.values().filter(|r| failed(r)).count();
@@ -475,6 +500,9 @@ fn summary(games: &Value, total: usize) -> Value {
             }
         }
         scores[key] = json!({"built":built,"faults_or_timeouts":faults,"passed":passed,"object_state_passed":state_passed,"total":total,"score":100.*passed as f64/total as f64});
+        if key.ends_with("recovered") {
+            scores[key]["emitted"] = json!(emitted);
+        }
     }
     scores
 }
@@ -510,15 +538,26 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
     let [input] = inputs.as_slice() else {
         return Err(format!("{name}: expected one input story").into());
     };
-    let story = open(input)?;
+    let replays = scripts.len() * options.seeds.len();
+    let story = match Story::new(fs::read(input)?) {
+        Err(e) if options.stories_only => {
+            return Ok(json!({"archive_error":e.to_string(), "replays":replays}));
+        }
+        result => result?,
+    };
     let mut paths = coverage::Paths::default();
-    let original = replay(&story, &archive, &scripts, options, &mut paths)?;
+    let mut original = replay(&story, &archive, &scripts, options, &mut paths)?;
+    let reference = hex(&Sha256::digest(serde_json::to_vec(&original.traces)?));
+    let mut failures = BTreeMap::new();
     for (key, trace) in &original.traces {
         if trace.is_empty() || trace.iter().any(failed) {
-            return Err(format!("{name}: invalid archive replay {key}").into());
+            if !options.stories_only {
+                return Err(format!("{name}: invalid archive replay {key}").into());
+            }
+            failures.insert(key.clone(), trace.last().map(|stop| stop["stop"].clone()));
         }
     }
-    let reference = hex(&Sha256::digest(serde_json::to_vec(&original.traces)?));
+    original.traces.retain(|key, _| !failures.contains_key(key));
     let game = Game {
         path,
         out,
@@ -529,7 +568,10 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
         paths,
     };
     let mut result = game.measure()?;
-    result["replays"] = json!(scripts.len() * options.seeds.len());
+    if !failures.is_empty() {
+        result["archive_failures"] = json!(failures);
+    }
+    result["replays"] = json!(replays);
     result["reference"] = json!(reference);
     Ok(result)
 }
@@ -555,8 +597,11 @@ pub fn run(options: &Options) -> Result<bool> {
     if !compiler.status.success() {
         return Err("cannot get ZILF version".into());
     }
-    let config = json!({"schema":1,"corpus":fingerprint(&options.corpus)?,"budget":options.budget,
+    let mut config = json!({"schema":1,"corpus":fingerprint(&options.corpus)?,"budget":options.budget,
         "seeds":options.seeds,"zilf":std::str::from_utf8(&compiler.stdout)?.trim()});
+    if options.stories_only {
+        config["stories_only"] = json!(true);
+    }
     let old = if let Some(file) = &options.baseline {
         let data: Value = serde_json::from_slice(&fs::read(file)?)?;
         if data["config"] != config
@@ -604,7 +649,32 @@ pub fn run(options: &Options) -> Result<bool> {
         .values()
         .map(|game| game["replays"].as_u64().unwrap() as usize)
         .sum();
-    let scores = summary(&games, total);
+    let mut scores = summary(&games, total);
+    if options.stories_only {
+        scores
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| key.ends_with("recovered"));
+        let cases = games.as_object().unwrap();
+        let loaded = cases
+            .values()
+            .filter(|g| g["archive_error"].is_null())
+            .count();
+        let invalid: usize = cases
+            .values()
+            .map(|g| {
+                if g["archive_error"].is_null() {
+                    g["archive_failures"]
+                        .as_object()
+                        .map_or(0, |runs| runs.len())
+                } else {
+                    g["replays"].as_u64().unwrap() as usize
+                }
+            })
+            .sum();
+        scores["archive"] =
+            json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
+    }
     let report = json!({"config":config,"games":games,"summary":scores,"regressions":lost});
     fs::write(
         options.output.join("report.json"),
@@ -673,6 +743,17 @@ mod tests {
             compare(std::slice::from_ref(&budget), std::slice::from_ref(&budget))["pass"],
             false
         );
+    }
+
+    #[test]
+    fn newly_unreadable_story_fails_baseline() {
+        let good = json!({"lamp":{"reference":"replay","recovered":{"built":true}}});
+        let bad = json!({"lamp":{"archive_error":"invalid version"}});
+        assert_eq!(
+            regressions(&good, &bad),
+            ["lamp archive replay changed", "lamp recovered build"]
+        );
+        assert!(regressions(&bad, &good).is_empty());
     }
 
     #[test]

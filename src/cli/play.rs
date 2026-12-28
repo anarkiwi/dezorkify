@@ -31,16 +31,19 @@ pub struct Run {
     /// Print a line of JSON for each stop.
     #[arg(long)]
     json: bool,
+    #[arg(skip)]
+    fit_line: bool,
 }
 
 impl Run {
-    pub(super) fn replay(inputs: PathBuf, seed: u32, budget: u64) -> Self {
+    pub(super) fn replay(inputs: PathBuf, seed: u32, budget: u64, fit_line: bool) -> Self {
         Self {
             story: PathBuf::new(),
             inputs: Some(inputs),
             seed,
             budget,
             json: true,
+            fit_line,
         }
     }
 }
@@ -179,12 +182,12 @@ fn open(path: &Path) -> Result<BufReader<File>, Box<dyn Error>> {
 }
 
 pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    observed(options, story, out, &mut (), |_| {})
+    observed(options, Program::new(story), out, &mut (), |_| {})
 }
 
 pub(super) fn observed(
     options: &Run,
-    story: Story,
+    program: Arc<Program>,
     out: &mut impl Write,
     observer: &mut impl Observer,
     mut stopped: impl FnMut(&Machine),
@@ -194,7 +197,6 @@ pub(super) fn observed(
         Some(path) => Box::new(open(path)?),
         None => Box::new(io::stdin().lock()),
     };
-    let program = Program::new(story);
     let config = Config {
         seed: options.seed,
         ..Config::default()
@@ -250,6 +252,13 @@ pub(super) fn observed(
         if echo && !options.json {
             writeln!(out, "{line}")?;
         }
+        let line = match stop {
+            Stop::Line { room, .. } if options.fit_line => line
+                .char_indices()
+                .nth(usize::from(room))
+                .map_or(line, |(end, _)| &line[..end]),
+            _ => line,
+        };
         if let Some(input) = answer(&program, stop, line) {
             machine.give(&input)?;
         }

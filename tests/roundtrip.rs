@@ -103,3 +103,136 @@ fn replay_and_gate() {
     assert!(!incompatible.status.success());
     assert!(String::from_utf8_lossy(&incompatible.stderr).contains("incompatible baseline"));
 }
+
+#[test]
+#[ignore = "requires ZILF and ZAPF"]
+fn binaries_without_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let corpus = dir.join("corpus");
+    fs::create_dir_all(corpus.join("lamp")).unwrap();
+    fs::create_dir(corpus.join("truncated")).unwrap();
+    fs::write(corpus.join("look.txt"), "look\nquit\n").unwrap();
+    let bytes = zap::compile("lamp");
+    fs::write(corpus.join("lamp/input.z3"), &bytes).unwrap();
+    fs::write(corpus.join("truncated/input.z3"), &bytes[..32]).unwrap();
+
+    let run = |name: &str, args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+            .current_dir(dir)
+            .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
+            .args([
+                "roundtrip",
+                "corpus",
+                name,
+                "--stories-only",
+                "--seeds",
+                "1",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&fs::read(dir.join(name).join("report.json")).unwrap()).unwrap()
+    };
+
+    let report = run("first", &[]);
+    assert_eq!(report["config"]["stories_only"], true);
+    assert!(report["summary"].get("control").is_none());
+    assert!(report["games"]["truncated"]["archive_error"].is_string());
+    assert_eq!(report["summary"]["archive"]["games"], 2);
+    assert_eq!(report["summary"]["archive"]["loaded"], 1);
+    assert_eq!(report["summary"]["archive"]["valid"], 1);
+    assert_eq!(report["summary"]["recovered"]["emitted"], 1);
+    assert_eq!(report["summary"]["recovered"]["total"], 2);
+    assert_eq!(report["summary"]["recovered"]["passed"], 1);
+    let lamp = &report["games"]["lamp"];
+    assert!(lamp.get("control").is_none());
+    assert!(lamp["recovered"].get("source").is_none());
+    assert_eq!(lamp["recovered"]["runs"]["look:1"]["pass"], true);
+
+    let limited = run("limited", &["--budget", "1"]);
+    assert_eq!(
+        limited["games"]["lamp"]["archive_failures"]["look:1"],
+        "budget"
+    );
+    assert_eq!(limited["games"]["lamp"]["recovered"]["built"], true);
+    assert_eq!(limited["summary"]["recovered"]["passed"], 0);
+    assert_eq!(limited["summary"]["recovered"]["object_state_passed"], 0);
+}
+
+#[test]
+fn ifarchive_manifest_has_unique_titles_and_stories() {
+    use std::collections::BTreeSet;
+    let mut ids = BTreeSet::new();
+    let mut hashes = BTreeSet::new();
+    for row in include_str!("ifarchive.tsv").lines() {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [id, language, path, sha] = fields.as_slice() else {
+            panic!("invalid manifest row: {row}");
+        };
+        assert!(!language.is_empty() && !path.contains(".."));
+        assert!(id.bytes().all(|c| c.is_ascii_alphanumeric()) && ids.insert(*id));
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|c| c.is_ascii_hexdigit()) && hashes.insert(*sha));
+    }
+    assert!(ids.len() >= 300);
+}
+
+#[test]
+#[ignore = "requires Inform 6, ZILF and ZAPF"]
+fn cached_inform_game() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for sub in ["tests", "tools", "cache"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+    }
+    fs::copy("tools/ifarchive.sh", dir.join("tools/ifarchive.sh")).unwrap();
+    let story = dir.join("cache/search.z3");
+    assert!(
+        Command::new("inform6")
+            .args(["-w", "-~S", "-v3", "tests/fixtures/search.inf"])
+            .arg(&story)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hash = Sha256::digest(fs::read(&story).unwrap());
+    let sha = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    fs::write(
+        dir.join("tests/ifarchive.tsv"),
+        format!("search\tenglish\tsearch.z3\t{sha}\n"),
+    )
+    .unwrap();
+    let prepare = |dest: &str| {
+        Command::new("bash")
+            .current_dir(dir)
+            .env("IFARCHIVE_CACHE", dir.join("cache"))
+            .args(["tools/ifarchive.sh", dest])
+            .output()
+            .unwrap()
+    };
+    assert!(prepare("corpus").status.success());
+    fs::write(dir.join("corpus/long.txt"), "é".repeat(128)).unwrap();
+    fs::write(story, b"damaged").unwrap();
+    assert!(!prepare("bad").status.success());
+    assert!(!dir.join("bad").exists());
+    let run = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .current_dir(dir)
+        .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
+        .args([
+            "roundtrip",
+            "--stories-only",
+            "--seeds",
+            "1",
+            "corpus",
+            "result",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["recovered"]["passed"], 3);
+    assert_eq!(report["recovered"]["object_state_passed"], 3);
+}

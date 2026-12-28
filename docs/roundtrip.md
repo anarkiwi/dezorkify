@@ -55,6 +55,22 @@ Each run's `objects.mismatches` lists stops with different object state or a mis
 * Recovered builds report emitted ROOM, OBJECT and SYNTAX counts, routine count, instruction coverage and complexity distributions. Per-routine data is in `metrics.json`. Coverage depends on which routines were discovered.
 * Each build directory retains the source, `build.log`, assembly and any story produced. Structural and object scores are diagnostic. They do not gate a replay.
 
+## Non-Infocom games
+
+[The IF Archive](https://www.ifarchive.org/indexes/if-archive/games/zcode/) provides the raw story files. [The manifest](../tests/ifarchive.tsv) pins 386 distinct IFDB entries by ID, collection, relative archive path and SHA-256. The sample includes 8 version 3, 300 version 5 and 78 version 8 stories from 11 language collections. Each digest and ID occurs once. Translations can have separate entries. Games distributed only as ZIP or Blorb files are outside the sample.
+
+```sh
+bash tools/ifarchive.sh out/ifarchive/corpus
+dezorkify roundtrip --stories-only out/ifarchive/corpus out/ifarchive/before --jobs 4
+dezorkify roundtrip --stories-only out/ifarchive/corpus out/ifarchive/after --jobs 4 --baseline out/ifarchive/before/report.json
+```
+
+The setup script needs Bash, curl and GNU coreutils. Set `IFARCHIVE_CACHE` to change the default `.fixturecache/ifarchive` cache. Setup verifies cached files and can run offline with a populated cache. A checksum mismatch stops setup. Keep downloads and generated files local. Run the compiler in an isolated environment without credentials or network access, with read-only inputs and a separate writable output directory. ZILF can execute code during compilation.
+
+`--stories-only` skips source builds and source comparisons. It needs no `source/` or `root`. The runner uses a shared interpreted program and fresh machine state per replay. In this mode a line is limited to the remaining character capacity of the current prompt. The shared script starts with two returns and tries short commands. The second script uses commands selected by collection. A game can use a different language or require menu choices. Exact matches can cover only the introductory screens.
+
+Read `summary.archive` for the number of games loaded and valid reference replays. Unreadable stories appear under `archive_error`, and invalid reference stops under `archive_failures`. These cases remain in the denominator. Read `summary.recovered` for emitted stories, successful builds and exact replays. Inspect each game's `recovered.error` and `recovered/build.log` for failures. Inform stories exercise the limits of the ZIL emitter, which targets Infocom and ZILF layouts.
+
 ## Custom corpus
 
 Put shared plain-text `*.txt` scripts at the corpus root and game-specific scripts under each game's `scripts/` directory, one input per line. Each game needs at least one applicable script. Give shared and local scripts distinct filenames. Each immediate subdirectory is a game. Include one `input.z3` (or another supported story version), a flat `source/` directory of ZIL files and a `root` file with the entry filename. Changing the scripts requires a new baseline. Set `--seeds 1,2` and `--budget 1000000` to control replay.
