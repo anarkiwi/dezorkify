@@ -146,7 +146,8 @@ opcodes! {
     Restore "restore" [ZERO 6, 3 to 3, B] [ZERO 6, 4 to 4, S] [EXT 1, 5 to 8, S];
     Restart "restart" [ZERO 7, 3 to 8, E];
     RetPopped "ret_popped" [ZERO 8, 3 to 8, E];
-    Pop "pop" [ZERO 9, 3 to 4];
+    // Infocom's V4 CLEAN-STACK? also uses operandless EXT:21.
+    Pop "pop" [ZERO 9, 3 to 4] [EXT 21, 4 to 4];
     Catch "catch" [ZERO 9, 5 to 8, S];
     Quit "quit" [ZERO 10, 3 to 8, E];
     NewLine "new_line" [ZERO 11, 3 to 8];

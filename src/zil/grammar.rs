@@ -3,7 +3,7 @@ use super::{data, symbol};
 use crate::{Insn, Op, Operand, Story, Word};
 use std::{collections::BTreeMap, fmt::Write};
 
-const SEARCH: [(u8, &str); 7] = [
+const SEARCH: [(u8, &str); 8] = [
     (128, "HELD"),
     (64, "CARRIED"),
     (32, "IN-ROOM"),
@@ -11,11 +11,13 @@ const SEARCH: [(u8, &str); 7] = [
     (8, "TAKE"),
     (4, "MANY"),
     (2, "HAVE"),
+    (1, "BIT0"),
 ];
 
 pub(super) struct Grammar {
-    pub base: u32,
-    pub compact: bool,
+    pub base: Option<u32>,
+    addresses: [u32; 4],
+    action_offset: u16,
     pub syntax: String,
     dispatch: Vec<u8>,
 }
@@ -23,21 +25,53 @@ pub(super) struct Grammar {
 impl Grammar {
     pub fn translates(&self, ins: Insn) -> bool {
         ins.op == Op::Loadb
-            && ins.operands().get(1).and_then(|v| v.constant()) == Some(7)
+            && ins.operands().get(1).and_then(|v| v.constant()) == Some(self.action_offset)
             && ins.store.is_some_and(|v| self.dispatch.contains(&v))
     }
     pub fn action_table(&self, ins: Insn) -> bool {
         !self.dispatch.is_empty()
             && ins.op == Op::Loadw
-            && matches!(ins.operands().first(),Some(Operand::Variable(v)) if matches!(self.global(*v),Some("ACTIONS"|"PREACTIONS")))
+            && matches!(
+                ins.operands().first().and_then(|&op| self.table(op)),
+                Some("ACTIONS" | "PREACTIONS")
+            )
     }
 
-    pub fn global(&self, v: u8) -> Option<&'static str> {
-        let index = u32::from(v).checked_sub(self.base + 16)?;
+    pub fn table(&self, op: Operand) -> Option<&'static str> {
+        let index = match op {
+            Operand::Variable(v) => u32::from(v).checked_sub(self.base? + 16)? as usize,
+            Operand::Large(n) if self.base.is_none() => {
+                self.addresses.iter().position(|&a| a == u32::from(n))?
+            }
+            _ => return None,
+        };
         ["PREPOSITIONS", "ACTIONS", "PREACTIONS", "VERBS"]
-            .get(index as usize)
+            .get(index)
             .copied()
     }
+}
+
+fn compact_lines(mut bytes: &[u8], count: u32) -> Option<Vec<[u8; 8]>> {
+    let prep = |n: u8| if n & 63 == 0 { 0 } else { n | 192 };
+    let mut lines = Vec::new();
+    for _ in 0..count {
+        let n = *bytes.first()? >> 6;
+        let length = *[2, 4, 7].get(usize::from(n))?;
+        let (row, rest) = bytes.split_at_checked(length)?;
+        let mut line = [n, prep(row[0]), 0, 0, 0, 0, 0, row[1]];
+        if n > 0 {
+            line[3] = row[2];
+            line[5] = row[3];
+        }
+        if n == 2 {
+            line[2] = prep(row[4]);
+            line[4] = row[5];
+            line[6] = row[6];
+        }
+        lines.push(line);
+        bytes = rest;
+    }
+    bytes.is_empty().then_some(lines)
 }
 
 fn names(words: &[Word], bit: u8) -> BTreeMap<u8, String> {
@@ -46,56 +80,151 @@ fn names(words: &[Word], bit: u8) -> BTreeMap<u8, String> {
         if let Some(n) = data::role(w, bit)
             && data::word_name(w).is_some()
         {
-            names
-                .entry(n)
-                .or_insert_with(|| w.text.to_ascii_uppercase().replace('#', "\\#"));
+            names.entry(n).or_insert_with(|| data::atom(w));
         }
     }
     names
 }
 
-pub(super) fn find(story: &Story, found: &super::Symbols<'_>, words: &[Word]) -> Option<Grammar> {
-    let verbs = names(words, 64);
-    let preps = names(words, 8);
-    if verbs.is_empty() {
-        return None;
-    }
+pub(super) fn find(
+    story: &Story,
+    found: &super::Symbols<'_>,
+    words: &mut [Word],
+) -> Option<Grammar> {
+    let short =
+        story.layout().version >= 4 && !words.is_empty() && words.iter().all(|w| w.data.len() == 2);
+    let stride = if short { 3 } else { 4 };
     let layout = story.layout();
     let memory = story.memory();
     let word = |at| memory.word(at).ok().map(u32::from);
     // Infocom packs only used verbs. ZILF reserves all 255 slots.
-    let tables = (0..=236).find_map(|base| {
-        let g = layout.globals + base * 2;
-        let [p, a, b, v] = [word(g)?, word(g + 2)?, word(g + 4)?, word(g + 6)?];
-        if p < layout.static_base
-            || v < layout.static_base
-            || b <= a
-            || b - a > 512
-            || (b - a) % 2 != 0
-        {
-            return None;
+    let tables = (0..=236)
+        .find_map(|base| {
+            let g = layout.globals + base * 2;
+            let [p, a, b, v] = [word(g)?, word(g + 2)?, word(g + 4)?, word(g + 6)?];
+            if p < layout.static_base
+                || v < layout.static_base
+                || b <= a
+                || b - a > 512
+                || (b - a) % 2 != 0
+            {
+                return None;
+            }
+            let end = p + 2 + stride * word(p)?;
+            let compact = v < a && p == b + (b - a) && end == layout.dictionary;
+            let full = end == v && a == v + 510;
+            (compact || full).then_some((Some(base), a, b, v, p))
+        })
+        .or_else(|| {
+            // Some compilers inline the table addresses instead of reserving globals.
+            let v = layout.static_base;
+            let indexed: std::collections::BTreeSet<_> = found
+                .code
+                .iter()
+                .flat_map(|r| &r.code)
+                .filter(|l| l.insn.op == Op::Loadw)
+                .filter_map(|l| l.insn.operands().first()?.constant().map(u32::from))
+                .filter(|&addr| (v..layout.dictionary).contains(&addr))
+                .collect();
+            if !indexed.contains(&v) {
+                return None;
+            }
+            for &a in indexed.range(v + 1..) {
+                for &b in indexed.range(a + 1..=a + 512) {
+                    let p = b + (b - a);
+                    if (b - a) % 2 == 0
+                        && p < layout.dictionary
+                        && p + 2 + stride * word(p)? == layout.dictionary
+                    {
+                        return Some((None, a, b, v, p));
+                    }
+                }
+            }
+            None
+        })?;
+    let (base, actions, before, table, prep) = tables;
+    if short {
+        for w in words.iter_mut() {
+            w.data.push(0);
         }
-        let end = p + 2 + 4 * word(p)?;
-        let compact = v < a && p == b + (b - a) && end == layout.dictionary;
-        let full = end == v && a == v + 510;
-        (compact || full).then_some((base, a, b, v, compact))
-    })?;
-    let (base, actions, before, table, compact) = tables;
-    let mut syntax = String::new();
-    let mut seen = BTreeMap::new();
-    let mut old = Vec::new();
-    // ZILF prepends lines and numbers actions by first appearance.
-    let mut order: Vec<_> = verbs.iter().collect();
-    if !compact {
-        order.reverse();
     }
-    for (&number, verb) in order {
+    let verbs = names(words, 64);
+    if verbs.is_empty() {
+        return None;
+    }
+    let mut preps = if short {
+        BTreeMap::new()
+    } else {
+        names(words, 8)
+    };
+    // A synonym can replace a word's dictionary ID after syntax was compiled.
+    for i in 0..word(prep)? {
+        let entry = prep + 2 + stride * i;
+        let address = word(entry)?;
+        let id = if short {
+            memory.byte(entry + 2).ok()?
+        } else {
+            u8::try_from(word(entry + 2)?).ok()?
+        };
+        if let Ok(index) = words.binary_search_by_key(&address, |w| w.address)
+            && data::word_name(&words[index]).is_some()
+        {
+            if short {
+                let data = &mut words[index].data;
+                let slot = if data[0] & 3 == 0 { 1 } else { 2 };
+                data[slot] = id;
+            }
+            preps.entry(id).or_insert_with(|| data::atom(&words[index]));
+        }
+    }
+    // A zero search mask is distinct from the compiler's default scope.
+    let mut syntax = String::from(
+        "<CONSTANT SEARCH-ALL 0>\n<CONSTANT SEARCH-DO-TAKE 8>\n<CONSTANT SEARCH-MUST-HAVE 2>\n<CONSTANT SEARCH-MANY 4>\n<SETG NEW-SFLAGS [HELD 128 CARRIED 64 IN-ROOM 32 ON-GROUND 16 BIT0 1]>\n",
+    );
+    if short {
+        syntax.push_str("<SETG COMPACT-VOCABULARY? T>\n");
+    }
+    let first = word(table)?;
+    let lines_end = |next| {
+        if next == first || next == actions || word(next)? == 0 {
+            Some(if first < actions {
+                actions
+            } else {
+                layout.dictionary
+            })
+        } else {
+            word(next)
+        }
+    };
+    let end = lines_end(table + 2)?;
+    let packed = first < end && end < first + 1 + 8 * u32::from(memory.byte(first).ok()?);
+    if packed {
+        syntax.push_str("<SETG COMPACT-SYNTAXES? T>\n");
+    }
+    let mut seen = [false; 256];
+    let mut old = Vec::new();
+    let mut null_action = false;
+    // ZILF prepends lines and numbers actions by first appearance.
+    // Parsers also compare verb IDs directly against numeric literals.
+    for (&number, verb) in verbs.iter().rev() {
         let at = word(table + 2 * (255 - u32::from(number)))?;
         if at < layout.static_base || at >= layout.dictionary {
             return None;
         }
         let count = u32::from(memory.byte(at).ok()?);
-        for line in memory.slice(at + 1, count * 8).ok()?.rchunks_exact(8) {
+        let lines = if packed {
+            let next = table + 2 * (256 - u32::from(number));
+            let end = lines_end(next)?;
+            compact_lines(memory.slice(at + 1, end.checked_sub(at + 1)?).ok()?, count)?
+        } else {
+            memory
+                .slice(at + 1, count * 8)
+                .ok()?
+                .as_chunks::<8>()
+                .0
+                .to_vec()
+        };
+        for line in lines.into_iter().rev() {
             if line[0] > 2 {
                 return None;
             }
@@ -109,7 +238,7 @@ pub(super) fn find(story: &Story, found: &super::Symbols<'_>, words: &[Word]) ->
                 if flag != 0 {
                     write!(syntax, " (FIND FLAG{flag})").unwrap();
                 }
-                if mask != 0 && mask != 240 {
+                if mask != 0 {
                     syntax.push_str(" (");
                     let options: Vec<_> = SEARCH
                         .iter()
@@ -127,36 +256,42 @@ pub(super) fn find(story: &Story, found: &super::Symbols<'_>, words: &[Word]) ->
             }
             for start in [actions, before] {
                 let n = memory.word(start + offset).ok()?;
-                if n == 0 && start == before {
+                if n == 0 {
+                    if start == before {
+                        syntax.push_str(" <>");
+                    } else {
+                        null_action = true;
+                        syntax.push_str(" NULL-ACTION");
+                    }
                     continue;
                 }
                 let name = symbol(story, found, n)?;
                 if !name.starts_with('R') {
                     return None;
                 }
-                if start == actions {
-                    let next = seen.len();
-                    let id = *seen.entry(n).or_insert(next);
-                    if id == next {
-                        old.push(action);
-                    }
-                    if old[id] != action {
-                        return None;
-                    }
-                }
                 write!(syntax, " {name}").unwrap();
             }
-            syntax.push_str(">\n");
+            if !std::mem::replace(&mut seen[usize::from(action)], true) {
+                old.push(action);
+            }
+            // Several actions may share the same implementation.
+            writeln!(syntax, " ACT{action}>").unwrap();
         }
+    }
+    if null_action {
+        syntax.push_str("<ROUTINE NULL-ACTION () <RFALSE>>\n");
     }
     let mut dispatch = Vec::new();
     if old.iter().enumerate().any(|(i, &n)| i != usize::from(n)) {
         // The dispatcher saves its action argument in the same global that
         // the parser sets from the last byte of an eight-byte syntax record.
-        let action = u8::try_from(base + 17).ok()?;
+        let action = match base {
+            Some(n) => Operand::Variable(u8::try_from(n + 17).ok()?),
+            None => Operand::Large(u16::try_from(actions).ok()?),
+        };
         for r in found.code {
             for l in &r.code {
-                if let (Op::Loadw, [Operand::Variable(v), index]) = (l.insn.op, l.insn.operands())
+                if let (Op::Loadw, [v, index]) = (l.insn.op, l.insn.operands())
                     && *v == action
                 {
                     for line in &r.code {
@@ -185,8 +320,30 @@ pub(super) fn find(story: &Story, found: &super::Symbols<'_>, words: &[Word]) ->
     }
     Some(Grammar {
         base,
+        addresses: [prep, actions, before, table],
+        action_offset: if packed { 1 } else { 7 },
         syntax,
-        compact,
         dispatch,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_lines;
+
+    #[test]
+    fn compact_record_boundaries() {
+        let bytes = [0, 5, 65, 6, 31, 16, 130, 7, 4, 8, 63, 9, 2];
+        assert_eq!(
+            compact_lines(&bytes, 3).unwrap(),
+            [
+                [0, 0, 0, 0, 0, 0, 0, 5],
+                [1, 193, 0, 31, 0, 16, 0, 6],
+                [2, 194, 255, 4, 9, 8, 2, 7],
+            ]
+        );
+        assert!(compact_lines(&bytes[..12], 3).is_none());
+        assert!(compact_lines(&bytes, 2).is_none());
+        assert!(compact_lines(&[192, 0], 1).is_none());
+    }
 }

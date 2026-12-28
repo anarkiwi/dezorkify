@@ -64,6 +64,19 @@ fn candidates_bring_the_routines_that_they_call() {
     assert_eq!(found.routines.last().unwrap().locals, [0]);
 }
 
+#[test]
+fn a_called_candidate_owns_the_gap_under_its_jump() {
+    let parts: [(usize, &[u8]); 2] = [
+        (0x410, &[0, 0x8f, 0x01, 0x0c, 0xb0]),
+        (0x430, &[0, 0x8c, 0, 6, 0, 0xb1, 0, 0, 0xb0]),
+    ];
+    let found = sweep(story(5, 0x500, &parts));
+    assert_eq!(candidates(&found), [0x410, 0x430]);
+    let code = &found.routines.last().unwrap().code;
+    assert_eq!(code[0].successors, [0x438]);
+    assert_eq!(code[1].insn.pc, 0x438);
+}
+
 /// Each operand 0 of the many `inc sp` is also a header, and the path that they share ends in an
 /// instruction that overlaps another.
 #[test]
@@ -205,6 +218,15 @@ fn dictionary_words_without_an_end() {
         assert_eq!(texts, ["abcdef", "defabc"], "version {version}");
         assert!(words.iter().all(|w| w.data == [0x18, 0xe8]));
         assert!(Info::new(&story).unwrap().errors.is_empty());
+    }
+}
+
+#[test]
+fn embedded_tabs_in_early_text() {
+    let text = [0x14, 0xc0, 0x24, 0xa6, 0x80, 0xa5];
+    for version in [3, 4] {
+        let story = Story::new(story(version, 0x500, &[(0x480, &text)])).unwrap();
+        assert_eq!(story.text(0x480).unwrap(), ("\t\u{fffd}".into(), 0x486));
     }
 }
 

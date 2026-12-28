@@ -145,6 +145,11 @@ impl Text<'_> {
                         Pending::Nothing
                     }
                     (Pending::High, high) => Pending::Low(high << 5),
+                    // Infocom embedded tabs in early texts before V6 defined tab output.
+                    (Pending::Low(0), 9) if self.layout.version <= 4 => {
+                        out.push('\t');
+                        Pending::Nothing
+                    }
                     (Pending::Low(high), low) => {
                         self.push(high | low, out)?;
                         Pending::Nothing
