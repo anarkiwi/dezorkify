@@ -94,10 +94,10 @@ fn analysis_finds_what_can_be() {
         ("analysis", "GLOBALS", "globals=true"),
         ("ends", "CHECK", ""),
         ("ends", "WITHOUT", others),
-        ("basis", "CHECK", "basis=true closed=true"),
+        ("basis", "CHECK", "basis=true"),
     ] {
         for reverse in [false, true] {
-            let options = format!("{options} reverse={reverse}");
+            let options = format!("{options} reverse={reverse} closed=true");
             let passes = format!("--pass-pipeline=builtin.module(z-analyze{{{options}}})");
             let options = ["--split-input-file", &passes];
             check(&format!("mlir/tests/{file}.mlir"), prefix, &options);
@@ -543,10 +543,22 @@ fn hold(
     steps: u64,
     lines: &[&str],
 ) -> (u64, BTreeSet<u32>) {
+    hold_with(name, story, sweep, steps, lines, "")
+}
+
+/// The same with some more options.
+fn hold_with(
+    name: &str,
+    story: &Story,
+    sweep: bool,
+    steps: u64,
+    lines: &[&str],
+    more: &str,
+) -> (u64, BTreeSet<u32>) {
     let (mut roots, mut open) = (Vec::new(), BTreeSet::new());
     loop {
         let mut module = Module::new(story, &roots, sweep);
-        let options = without(&open);
+        let options = format!("{} {more}", without(&open));
         let facts = match open.is_empty() {
             true => analyze_twice(name, story, &module.text, &options).0,
             false => analyze(story, &module.text, &options),
@@ -587,8 +599,14 @@ fn facts_do_not_depend_on_the_order_of_visits() {
     made().into_par_iter().progress().for_each(|(name, bytes)| {
         let story = Story::new(bytes).unwrap();
         let text = Module::new(&story, &[], true).text;
-        let [one, other] = ["false", "true"]
-            .map(|reverse| run(&text, &format!("globals=true reverse={reverse}"), false).1);
+        let [one, other] = ["false", "true"].map(|reverse| {
+            run(
+                &text,
+                &format!("globals=true reverse={reverse} closed=true"),
+                false,
+            )
+            .1
+        });
         assert!(one == other, "{name}");
     });
 }
@@ -600,6 +618,24 @@ fn facts_hold_in_fixtures_and_random_stories() {
         let (held, open) = hold(&name, &story, true, 100_000, &LINES);
         println!("{name}: {held} facts held, nothing assumed of {open:?}");
         held
+    });
+    let held: u64 = all.sum();
+    assert!(held > 5_000_000, "{held}");
+}
+
+/// Globals that calls, throws and unknown addresses share. Nothing is found by another visit, and
+/// play agrees, also if no write is assumed to miss.
+#[test]
+fn facts_hold_where_routines_share_globals() {
+    let all: Vec<_> = (0..120u64).collect();
+    let all = all.into_par_iter().progress().map(|seed| {
+        let version = 4 + (seed % 5) as u8;
+        let story = Story::new(make::sharing_story(version, seed)).unwrap();
+        let of = |assume: &str| {
+            let more = format!("closed=true reverse={} {assume}", seed % 2 == 0);
+            hold_with(&format!("{seed}"), &story, true, 10_000, &LINES, &more).0
+        };
+        of("") + of("assume=TABLES,REFERRED,FOUND,NEXT,INTERRUPT")
     });
     let held: u64 = all.sum();
     assert!(held > 5_000_000, "{held}");
@@ -1175,7 +1211,15 @@ fn needs_are_what_goes_without_the_assumption() {
             make::tables(version, seed, seed < 6).0,
         )
     });
-    let all: Vec<_> = fixtures.chain(random).chain(tables).collect();
+    let sharing = (0..60u64).map(|seed| {
+        let version = 4 + (seed % 5) as u8;
+        (
+            format!("sharing {seed} {version}"),
+            make::sharing_story(version, seed),
+        )
+    });
+    let all = fixtures.chain(random).chain(tables).chain(sharing);
+    let all: Vec<_> = all.collect();
     let all = all.into_par_iter().progress().map(|(name, bytes)| {
         let found = needs_hold(&name, &Story::new(bytes).unwrap(), "globals=true", None);
         println!("{name}: {found:?}");

@@ -613,6 +613,24 @@ CHANGES = [
         "if (false)",
     ),
     (
+        "callers do not hear that a routine writes anything",
+        ANALYSIS,
+        "change(own.result, grow(own.looseOut, left));",
+        "grow(own.looseOut, left);",
+    ),
+    (
+        "callers do not hear that a gate writes anything",
+        ANALYSIS,
+        "change(gate->result, grow(gate->looseOut, to.looseOut));",
+        "grow(gate->looseOut, to.looseOut);",
+    ),
+    (
+        "callers do not hear that a routine can leave a global as it was",
+        ANALYSIS,
+        "(look(to.exit[n]), to.exit[n]->kept)",
+        "to.exit[n]->kept",
+    ),
+    (
         "an effect is applied only the first time",
         ANALYSIS,
         "  bool known = from && from != sets.anywhere;\n",

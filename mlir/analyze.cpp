@@ -1090,9 +1090,11 @@ bool Analyzer::isClosed() {
   SmallVector<unsigned> places;
   visitAll([&](unsigned place) { places.push_back(place); });
   ways.clear();
-  spread.clear();
   llvm::SaveAndRestore all(settled, true);
-  llvm::for_each(places, [&](unsigned place) { visit(place); });
+  for (unsigned place : places) {
+    spread.clear();
+    visit(place);
+  }
   bool closed = knows(before);
   restore(before);
   return closed;
