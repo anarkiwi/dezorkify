@@ -1902,6 +1902,10 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       note(origins, op, which, from);
     return made;
   }
+  // A null base alone has no table. Other incoming addresses may supply one.
+  if (variable && base->contains(0) && limits && !limits->of(op).empty() &&
+      defer())
+    return nullptr;
   each(sets, base, index, [&](Any base, Any index) {
     Any table = origin(base, from);
     // A number wraps, and a range that does can go anywhere.

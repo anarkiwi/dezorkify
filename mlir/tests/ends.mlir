@@ -452,3 +452,27 @@ func.func @start() -> i16 {
   return %zero : i16
 }
 }
+
+// -----
+
+// A predecessor supplies the only nonzero table base.
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %two = arith.constant 2 : i16
+  %a = arith.constant 1000 : i16
+  %b = arith.constant 1010 : i16
+  %any = z.loadw %zero[%zero]
+  %coin = z.random %two
+  %branch = arith.cmpi eq, %coin, %two : i16
+  cf.cond_br %branch, ^read(%zero : i16), ^table
+^read(%base: i16):
+  // CHECK: z.loadw{{.*}}z.in = [#z.numbers<0, 1000>, unit], z.out = [#z.numbers<0>]
+  %r = z.loadw %base[%any]
+  return %r : i16
+^table:
+  %end = z.loadw %b[%zero]
+  cf.br ^read(%a : i16)
+}
+}
