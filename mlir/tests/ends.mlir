@@ -476,3 +476,28 @@ func.func @start() -> i16 {
   cf.br ^read(%a : i16)
 }
 }
+
+// -----
+
+// Bounding the pointer vector reveals the base of the second indexed load.
+// Its two cells are known only after finding the end of that newly reached table.
+// CHECK: module attributes {z.assumes = ["LEGAL", "NEXT"],
+module attributes {z.version = 3 : i32, z.entry = @start, z.dynamic_end = 64 : i32,
+    z.bytes = dense<"0x030000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000048004800000000002A002F0000"> : tensor<78xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %pointers = arith.constant 64 : i16
+  %afterPointers = arith.constant 68 : i16
+  %afterValues = arith.constant 76 : i16
+  %i = z.loadw %zero[%zero]
+  %j = z.loadw %zero[%one]
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<next 64 to 68, 68 to 256>]{{.*}}z.out = [#z.numbers<72>]
+  %base = z.loadw %pointers[%i]
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<next 72 to 76, 76 to 256>]{{.*}}z.out = [#z.numbers<42, 47>]
+  %value = z.loadw %base[%j]
+  %a = z.loadw %afterPointers[%zero]
+  %b = z.loadw %afterValues[%zero]
+  return %value : i16
+}
+}

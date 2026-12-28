@@ -3545,6 +3545,17 @@ void Analyzer::collect(const z::Ends &tables, Solution &solution) {
 // The pass
 //===----------------------------------------------------------------------===//
 
+struct Slots {
+  explicit Slots(ModuleOp module) {
+    auto slots = module.walk([](PromotableAllocationOpInterface op) {
+      return op.getPromotableSlots().empty() ? WalkResult::advance()
+                                             : WalkResult::interrupt();
+    });
+    promotable = slots.wasInterrupted();
+  }
+  bool promotable;
+};
+
 /// Keep the standalone pass and the recovery pipeline on the same options.
 template <class Base> struct Settings : Base {
   Settings() = default;
@@ -3652,21 +3663,16 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
                      << " rollbacks=" << rollbacks << " visits=" << visits
                      << "\n";
     });
-    // More bases make tables shorter, so the ends come from a completed run,
-    // and stay in the next.
-    std::optional<z::Ends> ends;
-    // Then no table has an end.
-    if (!options.assumed.contains(Next))
-      ends.emplace();
-    // The ends that hold in a run, and what the one before them found.
-    const z::Ends *limits = nullptr;
+    z::Ends ends, previous;
+    bool refine = options.assumed.contains(Next);
+
     Strays without;
     llvm::DenseSet<Operation *> whole;
     for (;;) {
       // What the run before this one had is in pieces that few others fit in.
       malloc_trim(0);
       ++solves;
-      Analyzer analyzer(module, options, strays, limits, structure);
+      Analyzer analyzer(module, options, strays, &ends, structure);
       auto count = llvm::scope_exit([&] { visits += analyzer.visits; });
       if (failed(analyzer.solve()))
         return failure();
@@ -3675,44 +3681,47 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
         strays = analyzer.found();
         continue;
       }
-      if (!ends) {
-        ends.emplace(analyzer.ends());
-        if (!ends->empty()) {
+      // A newly resolved base can expose a write to a dispatch table.
+      // Replay the last accepted bounds without retaining a second solver.
+      if (refine && refinements &&
+          (analyzer.isLost() ||
+           llvm::any_of(analyzer.dispatches(true),
+                        [&](auto *op) { return whole.contains(op); }))) {
+        ++rollbacks;
+        std::swap(ends, previous);
+        strays = std::move(without);
+        refine = false;
+        continue;
+      }
+      if (refine && !analyzer.isLost()) {
+        auto next = analyzer.ends();
+        if (next.refines(ends)) {
           ++refinements;
-          limits = &*ends;
+          previous = std::move(ends);
+          ends = std::move(next);
           without = strays;
           whole.insert_range(analyzer.dispatches(false));
           continue;
         }
       }
-      // With an end a base can be known, and then its writes count that were
-      // assumed to miss. If that opens a dispatch, the run without ends says
-      // more. It is made again, as few stories need it and it takes much
-      // memory.
-      if (limits && (analyzer.isLost() ||
-                     llvm::any_of(analyzer.dispatches(true), [&](auto *op) {
-                       return whole.contains(op);
-                     }))) {
-        ++rollbacks;
-        limits = nullptr;
-        strays = std::move(without);
-        continue;
-      }
+      // Keep the independently inferred bounds as diagnostics even when
+      // applying the first set would lose a dispatch.
+      const auto &tables = rollbacks && refinements == 1 ? previous : ends;
       if (!leaveOut.empty()) {
         if (failed(goOn(analyzer, assumedWithout(options, leaveOut))))
           return failure();
         analyzer.collect(leaveOut == "ALL" || leaveOut == Next ? z::Ends()
-                                                               : *ends,
+                                                               : tables,
                          solution);
         return success();
       }
       if (!basis) {
-        analyzer.collect(*ends, solution);
+        analyzer.collect(tables, solution);
         return check(analyzer);
       }
       const State state = analyzer.state();
-      analyzer.collect(*ends, solution);
-      return findNeeds(module, options, analyzer, state, *ends, solution);
+      analyzer.collect(tables, solution);
+      return findNeeds(module, options, analyzer, state, tables, solution);
     }
   }
 
@@ -3807,7 +3816,7 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
       }
       fresh.key = std::move(key);
       getAnalysis<Solution>() = std::move(fresh);
-      markAnalysesPreserved<DominanceInfo, Structure, Solution>();
+      markAnalysesPreserved<DominanceInfo, Structure, Slots, Solution>();
     }
     if (!deferExport && failed(emit(module, getAnalysis<Solution>())))
       signalPassFailure();
@@ -3826,11 +3835,7 @@ struct Prepare : PassWrapper<Prepare, OperationPass<ModuleOp>> {
   }
 
   void runOnOperation() override {
-    auto slots = getOperation().walk([](PromotableAllocationOpInterface op) {
-      return op.getPromotableSlots().empty() ? WalkResult::advance()
-                                             : WalkResult::interrupt();
-    });
-    if (!slots.wasInterrupted())
+    if (!getAnalysis<Slots>().promotable)
       markAllAnalysesPreserved();
     else if (failed(runPipeline(pipeline, getOperation())))
       signalPassFailure();

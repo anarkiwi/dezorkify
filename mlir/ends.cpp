@@ -471,3 +471,18 @@ Ends::Ends(const Story &story,
     if (auto all = finder.of(user); !all.empty())
       ends[user.op] = std::move(all);
 }
+
+bool Ends::refines(const Ends &previous) const {
+  bool improved = ends.size() > previous.ends.size();
+  for (const auto &[op, old] : previous.ends) {
+    auto next = of(op);
+    if (next.size() != old.size())
+      return false;
+    for (auto [before, after] : llvm::zip(old, next)) {
+      if (before.start != after.start || before.end < after.end)
+        return false;
+      improved |= after.end < before.end;
+    }
+  }
+  return improved;
+}
