@@ -1267,3 +1267,46 @@ fn needs_are_what_goes_without_the_assumption_in_published_stories() {
         println!("{id}: {:?}", needs_hold(id, &story, "", Some(n)));
     });
 }
+
+#[test]
+fn facts_for_faulting_targets() {
+    for seed in [775, 1099, 1205] {
+        let story = Story::new(make::random_story(3 + (seed % 6) as u8, seed)).unwrap();
+        let text = Module::new(&story, &[], true).text;
+        let file = run(&text, "globals=true", false).1;
+        dezorkify::Facts::read(&file, &story).unwrap();
+    }
+}
+
+#[test]
+fn versions_through_a_deep_dominator_tree() {
+    let mut program = String::from(
+        "module attributes {z.version = 3 : i32, z.entry = @start,
+          z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+         func.func @start() -> i16 {
+           %x0 = arith.constant 7 : i16
+           z.set 16, %x0\n",
+    );
+    let blocks = 8000;
+    for i in 1..=blocks {
+        program.push_str(&format!(
+            "cf.br ^b{i}(%x{} : i16)\n^b{i}(%x{i}: i16):\n",
+            i - 1
+        ));
+    }
+    program.push_str(&format!(
+        "%g = z.get 16\n%r = arith.addi %x{blocks}, %g : i16\nreturn %r : i16\n}}\n}}\n"
+    ));
+    let mut file = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    file.write_all(program.as_bytes()).unwrap();
+    let result = output(
+        mlir_opt()
+            .arg(file.path())
+            .arg("--pass-pipeline=builtin.module(z-analyze{globals=true})"),
+    );
+    let text = String::from_utf8(result).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("return") && line.contains("z.in = [#z.numbers<14>]"))
+    );
+}

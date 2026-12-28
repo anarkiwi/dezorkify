@@ -145,7 +145,12 @@ impl<'a> Lifter<'a> {
         let mut reached = BTreeSet::new();
         while let Some(pc) = paths.pop() {
             if reached.insert(pc) {
-                paths.extend(code.get(&pc).into_iter().flat_map(Insn::successors));
+                paths.extend(
+                    code.get(&pc)
+                        .into_iter()
+                        .flat_map(Insn::successors)
+                        .filter(|&to| to < layout.length),
+                );
             }
         }
         let mut lifter = Lifter {
@@ -179,6 +184,11 @@ impl<'a> Lifter<'a> {
             end: End::Leave("z.stop fault".into()),
         });
         self.blocks.len() - 1
+    }
+
+    fn destination(&mut self, pc: u32) -> usize {
+        // A fault outside the image belongs to the instruction taking the edge.
+        self.starts.get(&pc).copied().unwrap_or_else(|| self.part())
     }
 
     /// A block for more of the instruction.
@@ -596,7 +606,7 @@ impl<'a> Lifter<'a> {
             Jump => {
                 let end = match (a, insn.successors().next()) {
                     (Const(_), Some(to)) => End::Go(Edge {
-                        to: self.starts[&to],
+                        to: self.destination(to),
                         argument: None,
                     }),
                     _ => End::Leave(format!("z.jump {}[%{}]", insn.next - 2, self.value(a))),
@@ -620,12 +630,12 @@ impl<'a> Lifter<'a> {
         if let (Some(variable), Some(value)) = (insn.store, result) {
             self.store(variable, value);
         }
-        let next = self.starts[&insn.next];
+        let next = self.destination(insn.next);
         let (Some(branch), Some(test)) = (insn.branch, test) else {
             return self.go(next, None);
         };
         let to = match branch.to {
-            Target::Address(to) => self.starts[&to],
+            Target::Address(to) => self.destination(to),
             Target::Return(value) => {
                 let (at, to) = (self.at, self.part());
                 self.at = to;

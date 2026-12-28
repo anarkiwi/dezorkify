@@ -710,6 +710,8 @@ private:
   void findEffects();
   std::pair<Variables, Variables> effectsOf(Operation *op);
   void makeVersions(func::FuncOp function);
+  void walkVersions(unsigned function,
+                    function_ref<void(Block *, Versions &)> act);
   Version *make(unsigned variable) { return &versions.emplace_back(variable); }
   void join(Version *version, Any value, Any written, bool kept,
             Version *same = nullptr);
@@ -2371,10 +2373,7 @@ void Analyzer::makeVersions(func::FuncOp function) {
       if (all[n] && callee.entry[n])
         merges[block].push_back(make(n));
 
-  std::function<void(Block *, Versions)> name = [&](Block *block,
-                                                    Versions now) {
-    for (Version *version : merges.lookup(block))
-      now[version->variable] = version;
+  walkVersions(numbers[function], [&](Block *block, Versions &now) {
     for (Operation &op : *block) {
       auto [touched, written] = effectsOf(&op);
       bool leaves = isa<func::ReturnOp>(op);
@@ -2408,11 +2407,7 @@ void Analyzer::makeVersions(func::FuncOp function) {
         links[end].push_back(
             {Edge::Along, uint8_t(n), now[version->variable], version, nullptr,
              asked.lookup(block)[version->variable] ? end : nullptr});
-    if (!body.hasOneBlock())
-      for (DominanceInfoNode *child : dominance.getNode(block)->children())
-        name(child->getBlock(), now);
-  };
-  name(&body.front(), callee.entry);
+  });
 }
 
 void Analyzer::join(Version *version, Any value, Any written, bool kept,
@@ -2530,23 +2525,34 @@ void Analyzer::pass(Operation &op, Versions &now) {
         now[link.to->variable] = link.to;
 }
 
-/// Go to the reached blocks of a routine with the versions where they start.
-void Analyzer::eachStart(unsigned function,
-                         function_ref<void(Block &, const Versions &)> act) {
+/// Propagate each block's outgoing versions to its immediate dominator
+/// children.
+void Analyzer::walkVersions(unsigned function,
+                            function_ref<void(Block *, Versions &)> act) {
   Region &body = functions[function].getBody();
-  std::function<void(Block *, Versions)> go = [&](Block *block, Versions now) {
+  SmallVector<std::pair<Block *, Versions>, 0> work;
+  work.emplace_back(&body.front(), callees[function].entry);
+  while (!work.empty()) {
+    auto [block, now] = work.pop_back_val();
     if (auto found = merges.find(block); found != merges.end())
       for (Version *version : found->second)
         now[version->variable] = version;
+    act(block, now);
+    if (!body.hasOneBlock())
+      for (auto *child : llvm::reverse(dominance.getNode(block)->children()))
+        work.emplace_back(child->getBlock(), now);
+  }
+}
+
+/// Go to the reached blocks of a routine with the versions where they start.
+void Analyzer::eachStart(unsigned function,
+                         function_ref<void(Block &, const Versions &)> act) {
+  walkVersions(function, [&](Block *block, Versions &now) {
     if (reached.contains(block))
       act(*block, now);
     for (Operation &op : block->without_terminator())
       pass(op, now);
-    if (!body.hasOneBlock())
-      for (DominanceInfoNode *child : dominance.getNode(block)->children())
-        go(child->getBlock(), now);
-  };
-  go(&body.front(), callees[function].entry);
+  });
 }
 
 /// Find the globals that routines do not touch, which are as in their callers.
