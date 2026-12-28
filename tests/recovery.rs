@@ -1,0 +1,153 @@
+//! Frame-sharing jumps and address-sensitive Inform runtime operations.
+#[path = "common/make.rs"]
+mod make;
+#[path = "common/world.rs"]
+mod world;
+#[path = "common/zap.rs"]
+mod zap;
+use dezorkify::{Story, disassemble, zil};
+use std::fs;
+
+fn game(code: &str) -> world::World<'static> {
+    world::World {
+        version: 5,
+        code: code.into(),
+        texts: vec![],
+        objects: vec![(0, vec![])],
+        words: vec![("key", vec![0; 3])],
+    }
+}
+
+fn recover(bytes: Vec<u8>) -> String {
+    let story = Story::new(bytes).unwrap();
+    zil(&story, &disassemble(&story, &[], true)).unwrap()
+}
+
+fn rebuild(source: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("test.zil"), source).unwrap();
+    zap::tool("zilf", &["test.zil"], dir.path());
+    fs::read(dir.path().join("test.z5")).unwrap()
+}
+
+#[test]
+fn jump_keeps_the_callers_frame() {
+    let story = game(
+        "go(0)
+        call_2s @left 17 -> sp
+        print_num sp
+        call_2s @right 49 -> sp
+        print_num sp
+        quit
+        left(1)
+        tail:
+        add l1 1 -> sp
+        ret_popped
+        right(1)
+        jump left.tail",
+    );
+    let original = story.story();
+    let expected = zap::play(&original, "");
+    assert_eq!(expected, "1850");
+    let source = recover(original);
+    assert_eq!(zap::play(&rebuild(&source), ""), expected);
+}
+
+#[test]
+fn invalid_unexecuted_target_is_not_a_routine() {
+    let mut bytes = game(
+        "go(0)
+        jz g16 ?done
+        call_2n 320 17
+        done:
+        quit",
+    )
+    .story();
+    bytes[1280] = 0;
+    bytes[1281] = 0xbe;
+    bytes[1282] = 0xff;
+    let source = recover(bytes);
+    assert!(source.contains("<APPLY 320 17>"));
+    assert!(!source.contains("<ROUTINE R500"));
+    assert_eq!(zap::play(&rebuild(&source), ""), "");
+}
+
+#[test]
+fn region_uses_relocated_pool_start() {
+    let mut story = game(
+        "go(0)
+        call_2s @region @second -> sp
+        print_num sp
+        call_2s @region @first -> sp
+        print_num sp
+        quit
+        region(1)
+        call_vs @compare l1 @first -> sp
+        jl sp 0 ?lower
+        ret 3
+        lower:
+        call_vs @compare l1 @go -> sp
+        jl sp 0 ?rfalse
+        ret 2
+        compare(2)
+        sub l1 l2 -> sp
+        ret_popped",
+    );
+    story.texts = vec![("first", "zebra"), ("second", "apple")];
+    let original = story.story();
+    assert_eq!(zap::play(&original, ""), "33");
+    let source = recover(original);
+    assert!(source.contains(".L1 \"\""), "{source}");
+    assert_eq!(zap::play(&rebuild(&source), ""), "33");
+}
+
+#[test]
+fn entry_can_be_called_with_surplus_arguments() {
+    let original = game(
+        "go(0)
+        jz g16 ?start
+        print_num g16
+        rtrue
+        start:
+        add 4 5 -> g16
+        call_2n @go 17
+        quit",
+    )
+    .story();
+    assert_eq!(zap::play(&original, ""), "9");
+    let source = recover(original);
+    assert_eq!(zap::play(&rebuild(&source), ""), "9");
+}
+
+#[test]
+fn branch_on_a_table_backed_global() {
+    let mut world = game(
+        "go(0)
+        get_child 1 -> g255 ?child
+        quit
+        child:
+        print_num g255
+        quit",
+    );
+    world.objects.push((1, vec![]));
+    let original = world.story();
+    assert_eq!(zap::play(&original, ""), "2");
+    assert_eq!(zap::play(&rebuild(&recover(original)), ""), "2");
+}
+
+#[test]
+fn omitted_input_device_and_cursor_column() {
+    let world = game(&format!(
+        "go(0)\njz g16 ?done\ninput:\n{}done:\nquit",
+        "rtrue\n".repeat(11)
+    ));
+    let mut bytes = world.story();
+    let start = world.address("go.input") as usize;
+    // READ_CHAR -> G0, SET_CURSOR 2, ERASE_WINDOW 1 2 3.
+    bytes[start..start + 11].copy_from_slice(&[0xf6, 0xff, 16, 0xef, 0x7f, 2, 0xed, 0x57, 1, 2, 3]);
+    let source = recover(bytes);
+    assert!(source.contains("<INPUT 1>"));
+    assert!(source.contains("<CURSET 2 0>"));
+    assert!(source.contains("<CLEAR 1>"));
+    assert_eq!(zap::play(&rebuild(&source), ""), "");
+}

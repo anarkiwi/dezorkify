@@ -5,7 +5,7 @@ The JSON report has a `routines` array keyed by `entry` (the byte address of the
 | Field | Count |
 | --- | --- |
 | `operands`, `unnamed`, `unnamed_per_100` | Operand count, indirect calls and large table operands left numeric, and their combined count per hundred operands |
-| `unresolved_calls` | Calls and callback addresses supplied by variables |
+| `unresolved_calls` | Calls and callback addresses supplied by variables, plus direct calls outside recovered code |
 | `variables`, `added_variables`, `added_per_variable` | Original local slots, new local slots and their ratio. Named exits do not require variable slots |
 | `instructions` | Original instructions reachable from the routine entry, including jumps and instructions folded into expressions |
 | `branches` | Original conditional branch instructions, including branches that return |
@@ -39,7 +39,7 @@ The report does not identify mutual or indirect recursion. Counts describe the g
 
 `excluded_candidates` counts omitted sweep candidates. Each entry in `exclusions` gives the candidate's byte range, instruction count and supporting data spans. A candidate counts toward `data_instructions` only when recovered read-only tables or referenced packed strings cover its entire range, header included. A string must be in the pool after the code, decode successfully and have a reference from a typed text operand, an accessed global variable or a word in a recovered table or property. Each span gives its start, exclusive end and, for a string, the reference address and kind.
 
-`code_share` divides emitted instructions by decoded instructions minus those explained as data. `unresolved` counts remaining unrepresented instructions. The data classification is an interpretation of the compiler layout. Neither ratio detects code that was never decoded.
+`shared_instructions` counts instructions copied into callers for jumps across routine boundaries. Coverage excludes those extra copies. `code_share` divides emitted instructions by decoded instructions minus those explained as data. `unresolved` counts remaining unrepresented instructions. The data classification is an interpretation of the compiler layout. Neither ratio detects code that was never decoded.
 
 With `--built`, `comparison` reports the number and share of matching routines and lists the entry addresses left unmatched in each file. Matching consumes one occurrence at a time. The comparison uses the decoded instructions, local initializers, stores, literal text, branch senses and instruction indices. Direct calls use routine indices. Recognized dictionary words and packed strings use their text. Changed routine ordering, compiler optimizations, ambiguous addresses, alternate control flow and new initialization code can all affect the comparison. A match is a structural check. Replay is a separate check.
 

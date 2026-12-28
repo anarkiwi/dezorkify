@@ -525,3 +525,76 @@ fn indirect_counted_tables() {
     assert_eq!(zap::play(&bytes, ""), "blue\nwhite\n");
     assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "blue\nwhite\n");
 }
+
+#[test]
+fn extra_call_arguments_preserve_side_effects_and_count() {
+    let bytes = world::World {
+        version: 5,
+        code: "go(0)
+            call_vs @bump -> sp
+            call_vs @check 2 sp -> g16
+            print_num g16
+            print_num g17
+            call_vs @check 2 -> g16
+            print_num g16
+            call_vs @dynamic 2 9 -> g16
+            print_num g16
+            call_vs @dynamic 65535 9 -> g16
+            print_num g16
+            quit
+            bump(0)
+            inc 17
+            ret 7
+            check(1)
+            check_arg_count 2 ?rtrue
+            rfalse
+            dynamic(1)
+            check_arg_count l1 ?rtrue
+            rfalse"
+            .into(),
+        texts: vec![],
+        objects: vec![(0, vec![])],
+        words: vec![("test", vec![0; 3])],
+    }
+    .story();
+    assert_eq!(zap::play(&bytes, ""), "11010");
+    assert_eq!(zap::play(&rebuild(&bytes, 5), ""), "11010");
+}
+
+#[test]
+fn stack_temporaries_respect_live_locals_across_branches() {
+    let bytes = world::World {
+        version: 3,
+        code: "go(0)
+            call @run 9 8 -> g16
+            print_num g16
+            quit
+            run(15)
+            get_prop 1 5 -> sp
+            get_prop 2 5 -> sp
+            jg sp sp ?~rfalse
+            call @bump -> sp
+            call @bump -> sp
+            jg sp sp ?right
+            ret l1
+            right:
+            push 41
+            jz g16 ?join
+            rfalse
+            join:
+            push l2
+            sub sp sp -> l3
+            add l2 l3 -> l4
+            ret l4
+            bump(0)
+            inc 17
+            ret g17"
+            .into(),
+        texts: vec![],
+        objects: vec![(0, vec![(5, "=4".into())]), (0, vec![(5, "=8".into())])],
+        words: vec![("test", vec![0; 3])],
+    }
+    .story();
+    assert_eq!(zap::play(&bytes, ""), "-25");
+    assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "-25");
+}

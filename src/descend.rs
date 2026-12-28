@@ -41,7 +41,7 @@ pub struct Disassembly {
     pub(crate) start: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Routine {
     /// The header. The code at the initial PC needs none (S 5.5), and has one if it is called or named.
     pub address: Option<u32>,
@@ -55,7 +55,7 @@ pub struct Routine {
 }
 
 /// An instruction and what it refers to.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Line {
     #[serde(flatten)]
     pub insn: Insn,

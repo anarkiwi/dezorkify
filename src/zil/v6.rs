@@ -17,7 +17,7 @@ pub(super) fn string_pool(layout: &Layout, code: &[Routine]) -> Option<(usize, u
 }
 
 /// A constant added to an index is a table base if the result is dereferenced.
-pub(super) fn computed_bases(code: &[Routine]) -> BTreeSet<u32> {
+pub(super) fn computed_bases(code: &[Routine], checked: &BTreeMap<u32, Op>) -> BTreeSet<u32> {
     let mut bases = BTreeSet::new();
     for r in code {
         let mut values = [None; 16];
@@ -25,7 +25,8 @@ pub(super) fn computed_bases(code: &[Routine]) -> BTreeSet<u32> {
             let ins = line.insn;
             for (i, &op) in ins.operands().iter().enumerate() {
                 if let Operand::Variable(v @ 0..=15) = op
-                    && super::data::address_operand(ins.op, i)
+                    && (super::data::address_operand(ins.op, i)
+                        || i == 1 && line.call.is_some_and(|at| checked.contains_key(&at)))
                     && let Some(base) = values[usize::from(v)]
                 {
                     bases.insert(base);
@@ -441,7 +442,10 @@ mod tests {
             string_pool(story.layout(), &found.routines),
             Some((2, 0x418))
         );
-        assert_eq!(computed_bases(&found.routines), [0x300].into());
+        assert_eq!(
+            computed_bases(&found.routines, &BTreeMap::new()),
+            [0x300].into()
+        );
         let p = parser(&story, &found.routines, &story.dictionary().unwrap()).unwrap();
         assert_eq!(arguments(&found.routines)[&(0x410, 1)], Argument::Object);
         assert!(p.source.contains("<LEXEME \"A\" 1 VERB-200>"));
