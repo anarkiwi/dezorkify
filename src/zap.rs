@@ -1,5 +1,5 @@
 //! A story of version 3 as assembly for ZAPF, the assembler of ZILF (docs/zap.md).
-mod names;
+pub(crate) mod names;
 mod shown;
 
 use crate::{

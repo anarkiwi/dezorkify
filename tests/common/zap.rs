@@ -10,7 +10,7 @@ use std::{
 pub const LAMP: &str = include_str!("../fixtures/lamp.in");
 
 /// Run a program of ZILF, which has to succeed.
-fn tool(name: &str, arguments: &[&str], dir: &Path) -> String {
+pub fn tool(name: &str, arguments: &[&str], dir: &Path) -> String {
     let run = Command::new(name)
         .args(arguments)
         .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")

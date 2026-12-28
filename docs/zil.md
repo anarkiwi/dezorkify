@@ -1,0 +1,28 @@
+# Recovering ZIL
+
+```sh
+dezorkify zil original.z3 --metrics=quality.json > recovered.zil
+zilf recovered.zil
+dezorkify zil original.z3 --metrics=comparison.json --built=recovered.z3 > /dev/null
+dezorkify run original.z3 --inputs=commands.txt --seed=1 > before
+dezorkify run recovered.z3 --inputs=commands.txt --seed=1 > after
+diff -u before after
+```
+
+ZILF 1.10 invokes ZAPF. If a game prints its serial, use `zilf recovered.zil --asm-options=-s,YYMMDD` with the six characters reported by `dezorkify info`. By default ZAPF supplies the build date. Keep the source separate from the original story so that rebuilding cannot overwrite it.
+
+The library entry point is `zil(&story, &disassembly)`. Versions 3, 4, 5 and 8 are accepted. Use `--routine=HEX` for additional entry points. With `--no-sweep`, routines reached only through data can be missing. Inform, Glulx and version 6 are outside the target.
+
+## What is recovered
+
+* The code interval spans decoded roots and adjacent aligned routines from the sweep. Packed strings can precede and follow it. A candidate outside that interval contributes to the excluded count in the [metrics](zil-metrics.md).
+* Object names use the object number and short name. Declarations preserve numbering. Moves at the beginning of GO restore sibling order where definition order cannot express it. Direction words name exit properties. The writer recognizes direct, message, routine, conditional and door exits. A room with no recognizable exits can be written as an object.
+* The old parser has four consecutive globals for prepositions, actions, preactions and verbs. The writer recognizes both the compact Infocom tables and the ZILF layout with 255 verb slots. Eight-byte syntax records give object counts, prepositions, flags, search options and actions. ZILF prepends lines and numbers actions in declaration order. When those numbers change, translation tables connect recognized parser loads and dispatches to the original action numbers.
+* A dominator tree structures forward joins with named PROG exits and backward edges with REPEAT and AGAIN. The algorithm follows [Beyond Relooper](https://www.cs.tufts.edu/~nr/pubs/relooper.pdf). MLIR's lift-cf-to-scf pass can introduce dispatch variables for multiple exits. ZIL's named exits allow the writer to use the decoded graph directly. Computed jumps and irreducible loops produce errors.
+* Adjacent stack producers are nested in their consumers within a block. Multiple producers are folded together when independent. Explicit PUSH and POP preserve other stack uses. Calls through variables use APPLY. The story does not record which locals were arguments, so locals are optional parameters.
+
+## Verification and limits
+
+Treat the result as a reconstruction. Recompilation alone does not establish equivalence. Packed routine and text addresses, dictionary entries, raw table addresses and integers can have the same bits. The writer infers table boundaries from globals, instructions and word tables. It cannot reliably distinguish all mixed tables, restore missing indirect targets, or identify every use of renumbered verbs and actions. Other parser formats and arbitrary computed control transfers are unsupported. Use [ZAP](zap.md) for a version 3 assembly round trip.
+
+`tests/zil.rs` compiles original games, invokes the command, recompiles its output and compares play. Lamp checks output, the object tree, attributes and scalar globals after recorded and seeded random commands. The grammar test also moves the generated parser tables into compact order. Tests use only project fixtures. Keep external games, source archives, generated files and transcripts local.

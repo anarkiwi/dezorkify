@@ -1,0 +1,648 @@
+//! Declarations for the object tree, dictionary and global data.
+use super::{quote, symbol};
+use crate::{Error, Object, Op, Operand, Story, Word};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+pub(super) fn object_name(object: &Object) -> String {
+    let mut name = format!("O{}", object.id);
+    for part in object
+        .name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+    {
+        name.push('-');
+        name.push_str(&part.to_ascii_uppercase());
+    }
+    name
+}
+
+pub(super) fn word_name(word: &Word) -> Option<String> {
+    let text = &word.text;
+    (text.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '$' | '#'))
+        && text
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'$' | b'#')))
+    .then(|| format!("W?{}", text.to_ascii_uppercase()))
+}
+
+// The low bits of an old-parser entry select the role stored first (ZILF Guide, VOC).
+pub(super) fn role(word: &Word, bit: u8) -> Option<u8> {
+    let &[bits, first, second] = word.data.as_slice() else {
+        return None;
+    };
+    let primary = match bits & 3 {
+        1 => 64,
+        2 => 32,
+        3 => 16,
+        _ if bits & 8 != 0 => 8,
+        _ if bits & 4 != 0 => 4,
+        _ => 128,
+    };
+    (bits & bit != 0).then_some(if primary == bit { first } else { second })
+}
+
+fn vocabulary(out: &mut String, words: &[Word], names: &mut [String], reverse_verbs: bool) {
+    let mut defined = BTreeSet::new();
+    for word in words {
+        if role(word, 128).is_some() && word.data[0] & 3 == 0 {
+            writeln!(out, "<VOC {} NOUN>", quote(&word.text.to_ascii_uppercase())).unwrap();
+            defined.insert(word.address);
+        }
+    }
+    for (bit, kind) in [
+        (32, "ADJ"),
+        (16, "DIR"),
+        (64, "VERB"),
+        (8, "PREP"),
+        (4, "BUZZ"),
+    ] {
+        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for word in words {
+            if let Some(id) = role(word, bit)
+                && (bit == 4 || word_name(word).is_some())
+            {
+                groups.entry(usize::from(id)).or_default().push(word);
+            }
+        }
+        if matches!(bit, 16 | 32) {
+            for group in groups.values_mut() {
+                group.sort_by_key(|w| std::cmp::Reverse(w.text.len()));
+            }
+        }
+        if bit == 16 {
+            let mut list = Vec::new();
+            for id in (1..names.len()).rev() {
+                let Some(group) = groups.get(&id) else {
+                    break;
+                };
+                names[id] = group[0].text.to_ascii_uppercase();
+                list.push(names[id].clone());
+            }
+            if !list.is_empty() {
+                writeln!(out, "<DIRECTIONS {}>", list.join(" ")).unwrap();
+            }
+        }
+        // An adjective defined before it becomes a synonym leaves its old number
+        // vacant. Reserve those slots so the adjective bytes in properties still match.
+        let mut aliases: Vec<&str> = Vec::new();
+        let mut previous = 256;
+        let mut synonyms = String::new();
+        let mut groups = groups.into_iter();
+        while let Some((id, group)) = if bit == 64 && reverse_verbs {
+            groups.next()
+        } else {
+            groups.next_back()
+        } {
+            if bit == 32 {
+                for _ in id + 1..previous {
+                    let Some(alias) = aliases.pop() else { break };
+                    writeln!(out, "<VOC {} ADJ>", quote(&alias.to_ascii_uppercase())).unwrap();
+                }
+                previous = id;
+                aliases.extend(group[1..].iter().map(|w| w.text.as_str()));
+            }
+            let main = group[0].text.to_ascii_uppercase();
+            if bit == 16 {
+                if names.get(id) != Some(&main) {
+                    continue;
+                }
+            } else {
+                writeln!(out, "<VOC {} {kind}>", quote(&main)).unwrap();
+            }
+            defined.insert(group[0].address);
+            for synonym in &group[1..] {
+                if kind == "BUZZ" || id == 0 {
+                    writeln!(
+                        out,
+                        "<VOC {} {kind}>",
+                        quote(&synonym.text.to_ascii_uppercase())
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        synonyms,
+                        "<{kind}-SYNONYM {main} {}>",
+                        synonym.text.to_ascii_uppercase()
+                    )
+                    .unwrap();
+                }
+                defined.insert(synonym.address);
+            }
+        }
+        out.push_str(&synonyms);
+    }
+    for word in words {
+        if matches!(word.text.as_str(), "" | "." | "," | "'" | "\"") {
+            continue;
+        }
+        if role(word, 128).is_some() && word.data[0] & 3 != 0 {
+            writeln!(out, "<VOC {} NOUN>", quote(&word.text.to_ascii_uppercase())).unwrap();
+        } else if !defined.contains(&word.address) {
+            writeln!(out, "<VOC {}>", quote(&word.text.to_ascii_uppercase())).unwrap();
+        }
+    }
+}
+
+fn number(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+fn words_in(data: &[u8]) -> impl Iterator<Item = u16> {
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_be_bytes)
+}
+
+fn used(found: &super::Symbols<'_>, limit: Option<u32>, required: u32) -> u32 {
+    let used = found
+        .found
+        .xrefs
+        .globals
+        .keys()
+        .next_back()
+        .map_or(0, |&n| u32::from(n) - 15)
+        .max(required);
+    used.min(limit.unwrap_or(used))
+}
+
+pub(super) fn address_operand(op: Op, i: usize) -> bool {
+    matches!(
+        (op, i),
+        (
+            Op::Loadw | Op::Loadb | Op::Storew | Op::Storeb | Op::PrintTable,
+            0
+        ) | (Op::CopyTable | Op::Sread | Op::Aread | Op::Tokenise, 0 | 1)
+            | (Op::ScanTable, 1)
+    )
+}
+
+pub(super) fn tables(
+    story: &Story,
+    found: &super::Symbols<'_>,
+    objects: &[Object],
+    limit: Option<u32>,
+) -> Result<(BTreeSet<u32>, BTreeSet<u32>), Error> {
+    let used = used(found, limit, 0);
+    let layout = story.layout();
+    let memory = story.memory();
+    let values = memory.slice(layout.globals, used * 2)?;
+    let table = story.object_table(objects)?;
+    let start = table
+        .properties
+        .iter()
+        .map(|&(_, end)| end)
+        .max()
+        .unwrap_or(table.entries.1)
+        .max(layout.globals + used * 2);
+    let dynamic = start..layout.static_base;
+    let first = &found.code[0];
+    let pure = layout.high..first.address.unwrap_or(first.entry.saturating_sub(1));
+    let in_data = |at: &u32| dynamic.contains(at) || pure.contains(at);
+    let mut bounds: BTreeSet<_> = words_in(values).map(u32::from).filter(in_data).collect();
+    let mut words = BTreeSet::new();
+    // A table used at routine entry also types the corresponding call argument.
+    let mut parameters = BTreeSet::new();
+    for routine in found.code {
+        let (Some(at), Some(first)) = (routine.address, routine.code.first()) else {
+            continue;
+        };
+        for (i, arg) in first.insn.operands().iter().enumerate() {
+            if let Operand::Variable(v @ 1..=15) = arg
+                && address_operand(first.insn.op, i)
+            {
+                parameters.insert((at, usize::from(*v)));
+            }
+        }
+    }
+    for line in found.code.iter().flat_map(|r| &r.code) {
+        let ins = line.insn;
+        for (i, &op) in ins.operands().iter().enumerate() {
+            if !address_operand(ins.op, i)
+                && !line.call.is_some_and(|at| parameters.contains(&(at, i)))
+            {
+                continue;
+            }
+            let at = match op {
+                Operand::Variable(v) if v >= 16 && u32::from(v) - 16 < used => {
+                    memory.word(layout.globals + 2 * (u32::from(v) - 16))?
+                }
+                Operand::Large(n) => n,
+                _ => continue,
+            };
+            let at = u32::from(at);
+            if in_data(&at) {
+                bounds.insert(at);
+                if ins.op == Op::Loadw {
+                    words.insert(at);
+                }
+            }
+        }
+    }
+    // Word tables can hold byte addresses of buffers or other tables.
+    // Tables are emitted before the vectors naming them. A vector
+    // establishes boundaries for earlier, otherwise anonymous, data.
+    let mut pointers = BTreeSet::new();
+    for at in words.into_iter().rev() {
+        let end = if pure.contains(&at) {
+            pure.end
+        } else {
+            dynamic.end
+        };
+        let end = bounds.range(at + 1..).next().map_or(end, |&n| n.min(end));
+        for (i, n) in words_in(memory.slice(at, end - at)?).enumerate() {
+            if in_data(&u32::from(n)) {
+                pointers.insert(at + 2 * i as u32);
+                bounds.insert(u32::from(n));
+            }
+        }
+    }
+    Ok((bounds, pointers))
+}
+
+fn globals(
+    out: &mut String,
+    story: &Story,
+    found: &super::Symbols<'_>,
+    limit: Option<u32>,
+    required: u32,
+) -> Result<(), Error> {
+    let used = used(found, limit, required);
+    let bounds = &found.tables;
+    let dictionary: BTreeMap<_, _> = story
+        .dictionary()?
+        .into_iter()
+        .map(|w| (w.address, w.text))
+        .collect();
+    let layout = story.layout();
+    let memory = story.memory();
+    let values = memory.slice(layout.globals, used * 2)?;
+    for (i, n) in words_in(values).enumerate() {
+        let value = if bounds.contains(&u32::from(n)) {
+            format!("T{n:X}")
+        } else {
+            symbol(story, found, n).unwrap_or_else(|| n.to_string())
+        };
+        writeln!(out, "<GLOBAL G{i} {value}>").unwrap();
+    }
+    let first = &found.code[0];
+    for &from in bounds {
+        let pure = from >= layout.high;
+        let stop = if pure {
+            first.address.unwrap_or(first.entry.saturating_sub(1))
+        } else {
+            layout.static_base
+        };
+        let end = bounds
+            .range(from + 1..)
+            .next()
+            .map_or(stop, |&n| n.min(stop));
+        let bytes = memory.slice(from, end - from)?;
+        write!(out, "<CONSTANT T{from:X} ").unwrap();
+        if !pure
+            && bytes[0] != 0
+            && bytes.len() == usize::from(bytes[0]) * 2 + 1
+            && bytes[1..].iter().all(|&n| n == 0)
+        {
+            write!(out, "<ITABLE BYTE {}", bytes[0]).unwrap();
+        } else if bytes.len() == 1
+            || (bytes[0] as usize + 1 == bytes.len() && bytes[1..].is_ascii())
+        {
+            out.push_str(if pure {
+                "<TABLE (PURE BYTE)"
+            } else {
+                "<TABLE (BYTE)"
+            });
+            for n in bytes {
+                write!(out, " {n}").unwrap();
+            }
+        } else {
+            out.push_str(if pure { "<TABLE (PURE)" } else { "<TABLE" });
+            for (i, n) in words_in(bytes).enumerate() {
+                let item = if let Some(word) = dictionary.get(&u32::from(n)) {
+                    format!("<VOC {}>", quote(&word.to_ascii_uppercase()))
+                } else if found.pointers.contains(&(from + 2 * i as u32)) {
+                    format!("T{n:X}")
+                } else {
+                    symbol(story, found, n).unwrap_or_else(|| n.to_string())
+                };
+                write!(out, " {item}").unwrap();
+            }
+            if let [last] = bytes.as_chunks::<2>().1 {
+                write!(out, " <BYTE {last}>").unwrap();
+            }
+        }
+        out.push_str(">>\n");
+    }
+    Ok(())
+}
+
+/// The five standard DIRECTIONS records (ZILF Reference Guide, ROOM).
+fn exit(
+    story: &Story,
+    found: &super::Symbols<'_>,
+    objects: &[Object],
+    data: &[u8],
+    required: &mut u32,
+) -> Option<String> {
+    let object = |id: u16| {
+        objects
+            .get(usize::from(id.checked_sub(1)?))
+            .map(object_name)
+    };
+    let string = |n| {
+        story
+            .text(story.layout().string(n))
+            .ok()
+            .map(|(s, _)| quote(&s))
+    };
+    let zip = found.found.version == 3;
+    let width = if zip { 1 } else { 2 };
+    let id = |b: &[u8]| if zip { u16::from(b[0]) } else { number(b) };
+    let len = data.len().checked_sub(width)?;
+    if len == 1 && (zip || data[2] == 0) {
+        return string(number(data));
+    }
+    if len == 2 && data[2..].iter().all(|&b| b == 0) {
+        let routine = symbol(story, found, number(data))?;
+        return routine.starts_with('R').then(|| format!("PER {routine}"));
+    }
+    let mut out = format!("TO {}", object(id(data))?);
+    let message = match len {
+        0 => return Some(out),
+        3 => {
+            let n = if zip { data[1] } else { data[4] }.checked_sub(16)?;
+            *required = (*required).max(u32::from(n) + 1);
+            write!(out, " IF G{n}").unwrap();
+            number(&data[2..])
+        }
+        4 if !zip || data[4] == 0 => {
+            write!(out, " IF {} IS OPEN", object(id(&data[width..]))?).unwrap();
+            number(&data[2 * width..])
+        }
+        _ => return None,
+    };
+    if message != 0 {
+        write!(out, " ELSE {}", string(message)?).unwrap();
+    }
+    Some(out)
+}
+
+pub(super) fn emit(
+    story: &Story,
+    found: &super::Symbols<'_>,
+    limit: Option<u32>,
+    reverse_verbs: bool,
+) -> Result<String, Error> {
+    let objects = story.objects()?;
+    let words = story.dictionary()?;
+    let dictionary: BTreeMap<_, _> = words
+        .iter()
+        .filter_map(|w| Some((u16::try_from(w.address).ok()?, w.text.to_ascii_uppercase())))
+        .collect();
+    let mut out = String::new();
+
+    let (flags, properties) = if story.layout().version == 3 {
+        (32, 31)
+    } else {
+        (48, 63)
+    };
+    let mut names: Vec<_> = (0..=properties).map(|i| format!("PROP{i}")).collect();
+    vocabulary(&mut out, &words, &mut names, reverse_verbs);
+    out.push_str("<ORDER-OBJECTS? DEFINED>\n<ORDER-TREE? REVERSE-DEFINED>\n<ORDER-FLAGS? LAST");
+    for id in (1..flags).rev() {
+        write!(out, " FLAG{id}").unwrap();
+    }
+    out.push_str(">\n");
+    if !objects.iter().any(|o| o.attributes.contains(&0)) {
+        out.push_str("<CONSTANT FLAG0 0>\n");
+    }
+    let mut exits = BTreeMap::new();
+    let mut required = 0;
+    let mut bytes = vec![false; properties + 1];
+    let mut directions: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| name != &format!("PROP{i}"))
+        .collect();
+    for prop in objects.iter().flat_map(|o| &o.properties) {
+        let id = usize::from(prop.id);
+        if directions[id] {
+            if let Some(value) = exit(story, found, &objects, &prop.data, &mut required) {
+                exits.insert(prop.address, value);
+            } else {
+                directions[id] = false;
+            }
+        }
+        bytes[id] |= prop.data.len() % 2 != 0;
+    }
+    globals(&mut out, story, found, limit, required)?;
+    for id in (1..=properties).rev() {
+        let n = story
+            .memory()
+            .word(story.layout().objects + 2 * (id as u32 - 1))?;
+        let default = symbol(story, found, n).unwrap_or_else(|| n.to_string());
+        let name = &names[id];
+        if name != &format!("PROP{id}") {
+            bytes[id] = true;
+            writeln!(out, "<CONSTANT P?PROP{id} {id}>").unwrap();
+            if directions[id] && n == 0 {
+                continue;
+            }
+            directions[id] = false;
+        }
+        write!(out, "<PROPDEF {name} {default}").unwrap();
+        if bytes[id] {
+            write!(out, " ({name} \"MANY\" B:FIX = \"MANY\" <BYTE .B>)").unwrap();
+        }
+        out.push_str(">\n");
+    }
+    for o in &objects {
+        let room = o.parent != 0 && o.properties.iter().any(|p| directions[usize::from(p.id)]);
+        let kind = if room { "ROOM" } else { "OBJECT" };
+        write!(out, "<{kind} {}", object_name(o)).unwrap();
+        if let Some(p) = o
+            .parent
+            .checked_sub(1)
+            .and_then(|i| objects.get(usize::from(i)))
+        {
+            write!(out, " (IN {})", object_name(p)).unwrap();
+        }
+        if !o.name.is_empty() {
+            write!(out, " (DESC {})", quote(&o.name)).unwrap();
+        }
+        if !o.attributes.is_empty() {
+            out.push_str(" (FLAGS");
+            for id in &o.attributes {
+                write!(out, " FLAG{id}").unwrap();
+            }
+            out.push(')');
+        }
+        for p in &o.properties {
+            write!(out, "\n  ({}", names[usize::from(p.id)]).unwrap();
+            if directions[usize::from(p.id)] {
+                write!(out, " {}", exits[&p.address]).unwrap();
+            } else if bytes[usize::from(p.id)] {
+                for n in &p.data {
+                    write!(out, " {n}").unwrap();
+                }
+            } else {
+                for n in words_in(&p.data) {
+                    if let Some(word) = dictionary.get(&n) {
+                        write!(out, " <VOC {}>", quote(word)).unwrap();
+                    } else {
+                        let value = symbol(story, found, n).unwrap_or_else(|| n.to_string());
+                        write!(out, " {value}").unwrap();
+                    }
+                }
+            }
+            out.push(')');
+        }
+        out.push_str(">\n");
+    }
+    Ok(out)
+}
+
+/// MOVE prepends a child. Keep the longest suffix already in reverse definition order.
+pub(super) fn reorder(objects: &[Object]) -> String {
+    let mut out = String::new();
+    let mut children = Vec::new();
+    for parent in objects {
+        children.clear();
+        let mut next = parent.child;
+        let mut prefix = 0;
+        while let Some(child) = next
+            .checked_sub(1)
+            .and_then(|i| objects.get(usize::from(i)))
+        {
+            if child.parent != parent.id || children.len() >= objects.len() {
+                break;
+            }
+            children.push(child);
+            if child.sibling >= child.id {
+                prefix = children.len();
+            }
+            next = child.sibling;
+        }
+        if next == 0 {
+            for child in children[..prefix].iter().rev() {
+                writeln!(
+                    out,
+                    "  <MOVE ,{} ,{}>",
+                    object_name(child),
+                    object_name(parent)
+                )
+                .unwrap();
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_records() {
+        let objects = [Object {
+            id: 1,
+            name: "vault".into(),
+            parent: 0,
+            sibling: 0,
+            child: 0,
+            attributes: vec![],
+            properties: vec![],
+        }];
+        for (version, scale) in [(3, 2), (4, 4), (5, 4), (8, 8)] {
+            let mut bytes = vec![0; 256];
+            bytes[0] = version;
+            bytes[7] = 64;
+            bytes[64] = 0xba;
+            bytes[97] = 0xb0;
+            bytes[128..130].copy_from_slice(&[0x98, 0xe8]);
+            let story = Story::new(bytes).unwrap();
+            let found = crate::disassemble(&story, &[96], false);
+            let found = super::super::Symbols::new(&story, &found).unwrap();
+            let mut required = 0;
+            let mut form = |v3: &[u8], later: &[u8]| {
+                exit(
+                    &story,
+                    &found,
+                    &objects,
+                    if version == 3 { v3 } else { later },
+                    &mut required,
+                )
+            };
+            let (text, f) = (128 / scale, 96 / scale);
+            assert_eq!(form(&[1], &[0, 1]).as_deref(), Some("TO O1-VAULT"));
+            assert_eq!(form(&[0, text], &[0, text, 0]).as_deref(), Some("\"abc\""));
+            assert_eq!(form(&[0, f, 0], &[0, f, 0, 0]).as_deref(), Some("PER R60"));
+            assert_eq!(
+                form(&[1, 21, 0, text], &[0, 1, 0, text, 21]).as_deref(),
+                Some("TO O1-VAULT IF G5 ELSE \"abc\"")
+            );
+            assert_eq!(
+                form(&[1, 1, 0, 0, 0], &[0, 1, 0, 1, 0, 0]).as_deref(),
+                Some("TO O1-VAULT IF O1-VAULT IS OPEN")
+            );
+            assert_eq!(form(&[0], &[0, 0]), None);
+            assert_eq!(required, 6);
+        }
+    }
+
+    #[test]
+    fn direction_synonyms_can_be_adjectives_too() {
+        let word = |address, text: &str, data: [u8; 3]| Word {
+            address,
+            text: text.into(),
+            data: data.to_vec(),
+        };
+        let words = [
+            word(10, "n", [50, 255, 31]),
+            word(17, "north", [50, 255, 31]),
+            word(18, "red", [34, 253, 0]),
+            word(24, "grab", [65, 246, 0]),
+            word(31, "take", [65, 246, 0]),
+            word(38, "go", [65, 247, 0]),
+            word(45, "coin", [128, 1, 0]),
+            word(52, "inside", [24, 249, 30]),
+        ];
+        let mut names = vec![String::new(); 32];
+        let mut out = String::new();
+        vocabulary(&mut out, &words, &mut names, false);
+        assert_eq!(&names[30..], ["INSIDE", "NORTH"]);
+        assert!(out.contains("<DIRECTIONS NORTH INSIDE>"));
+        assert!(out.contains("<DIR-SYNONYM NORTH N>"));
+        assert!(out.contains("<ADJ-SYNONYM NORTH N>"));
+        assert!(out.contains("<VOC \"N\" ADJ>\n<VOC \"RED\" ADJ>"));
+        assert!(out.contains("<VERB-SYNONYM GRAB TAKE>"));
+        assert!(out.contains("<VOC \"COIN\" NOUN>"));
+    }
+
+    #[test]
+    fn moves_only_the_disordered_prefix() {
+        let object = |id, parent, sibling, child, name: &str| Object {
+            id,
+            name: name.into(),
+            parent,
+            sibling,
+            child,
+            attributes: vec![],
+            properties: vec![],
+        };
+        let mut objects = [
+            object(1, 0, 0, 2, "hall!"),
+            object(2, 1, 4, 0, "red key"),
+            object(3, 1, 0, 0, "red key"),
+            object(4, 1, 3, 0, ""),
+        ];
+        assert_eq!(reorder(&objects), "  <MOVE ,O2-RED-KEY ,O1-HALL>\n");
+        objects[2].sibling = 2;
+        assert!(reorder(&objects).is_empty());
+    }
+}
