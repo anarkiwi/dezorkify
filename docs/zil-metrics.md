@@ -1,6 +1,6 @@
 # ZIL routine metrics
 
-The JSON report has a `routines` array keyed by `entry` (the byte address of the first instruction), and `distributions` for the story. Each distribution lists the median, 90th percentile and maximum (`worst`). The percentiles use the nearest rank, position ceil(p × count) starting from 1, with one observation per routine. Undefined ratios are null and left out of the distributions.
+The JSON report has a `routines` array keyed by `entry` (the byte address of the first instruction), and `distributions` for the story. Each distribution lists the median, 90th, 95th and 99th percentiles and maximum (`worst`). The percentiles use the nearest rank, position ceil(p × count) starting from 1, with one observation per routine. Undefined ratios are null and left out of the distributions.
 
 | Field | Count |
 | --- | --- |
@@ -24,7 +24,7 @@ The rules adapt [Cognitive Complexity, version 1.7](https://assets-eu-01.kc-user
 | Construct | Increment | Nesting for contents |
 | --- | --- | --- |
 | COND | 1 plus enclosing depth | +1 in both arms |
-| Default arm (T ...) | 1 | Same as the first arm |
+| Each additional arm, including (T ...) | 1 | Same as the first arm |
 | REPEAT | 1 plus enclosing depth | +1 |
 | AND, OR | 1 for each same-operator chain | Unchanged |
 | AGAIN to a loop label, RETURN to a forward join | 1 per transfer | Unchanged |
@@ -38,3 +38,11 @@ The report does not identify mutual or indirect recursion. Counts describe the g
 `coverage` counts decoded instructions, those represented in ZIL (including folded expressions and structured edges), their ratio and the number of excluded sweep candidates. A value of 1 means that every decoded instruction was represented. It says nothing about unidentified code.
 
 With `--built`, `comparison` reports the number and share of matching routines and lists the entry addresses left unmatched in each file. Matching consumes one occurrence at a time. The comparison uses the decoded instructions, local initializers, stores, literal text, branch senses and instruction indices. Direct calls use routine indices. Recognized dictionary words and packed strings use their text. Changed routine ordering, compiler optimizations, ambiguous addresses, alternate control flow and new initialization code can all affect the comparison. A match is a structural check. Replay is a separate check.
+
+## Source comparison
+
+Each recovered build in [roundtrip](roundtrip.md) has a `source.json` file. The same scanner measures literal ROUTINE definitions across the source directory and in recovered ZIL. It skips strings and commented forms when counting control constructs. It does not evaluate macros, select conditional includes or establish which source revision built the archive. Incomplete definitions are omitted.
+
+`original` and `recovered` contain distributions for all definitions on each side. `pairs` lists candidates with the same nonempty multiset of literal TELL messages, unique on each side after whitespace normalization. The main report gives the count. These pairs favor routines that print text. A match is useful for inspection and does not certify routine identity or equivalence.
+
+For each pair, `before` and `after` count control depth, cognitive complexity, COND forms and arms, REPEAT loops, explicit AGAIN transfers, generated JOIN blocks, logical chains, decimal integer tokens and nested forms. Source counts include local initializers. Names beginning with `.LOOP-` or `.JOIN-` identify generated named transfers for the cognitive count. Decimal integers include intentional constants.

@@ -4,7 +4,9 @@ mod flow;
 mod grammar;
 mod lalr;
 pub(crate) mod metrics;
+mod types;
 mod v6;
+use types::Kind;
 
 use crate::{Disassembly, Line, Op, Operand, Routine, Story, Target, opcode::flag};
 use std::{
@@ -31,6 +33,7 @@ struct Symbols<'a> {
     args: BTreeMap<(u32, usize), v6::Argument>,
     lalr: Option<[u32; 2]>,
     properties: data::PropertyUses,
+    types: types::Types,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
 }
@@ -105,6 +108,7 @@ impl<'a> Symbols<'a> {
             },
             lalr: None,
             properties: data::property_uses(code),
+            types: types::infer(code),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
         })
@@ -238,6 +242,29 @@ impl Writer<'_> {
         (n as i16).to_string()
     }
 
+    fn literal(&self, line: &Line, i: usize, x: Operand) -> Option<String> {
+        let n = x.constant()?;
+        let kind = self.found.types.literals.get(&(line.insn.pc, i))?;
+        let v3 = self.story.layout().version == 3;
+        match kind {
+            Kind::Object => self
+                .objects
+                .get(usize::from(n.checked_sub(1)?))
+                .map(|s| format!(",{s}")),
+            Kind::Property if n > 0 && n <= if v3 { 31 } else { 63 } => Some(format!(",P?PROP{n}")),
+            Kind::Attribute if n < if v3 { 32 } else { 48 } => Some(format!(",FLAG{n}")),
+            Kind::Text if n != 0 && self.found.strings.contains(&n) => self
+                .story
+                .text(self.story.layout().string(n))
+                .ok()
+                .map(|(s, _)| quote(&s)),
+            Kind::Routine if n != 0 => symbol(self.story, self.found, n)
+                .filter(|s| !s.starts_with('"'))
+                .map(|s| format!(",{s}")),
+            _ => None,
+        }
+    }
+
     fn form(&self, line: &Line, mut stack: Vec<String>) -> Result<String, String> {
         use Op::*;
         let ins = line.insn;
@@ -259,6 +286,8 @@ impl Writer<'_> {
             .map(|(i, &x)| {
                 if x == Operand::Variable(0) {
                     pop()
+                } else if let Some(s) = self.literal(line, i, x) {
+                    s
                 } else if let Operand::Large(n) = x
                     && let Some(callee) = line.call
                     && let Some(kind) = self.found.args.get(&(callee, i))
@@ -605,6 +634,14 @@ pub(crate) fn write(
         out.push_str(">\n");
     }
     let mut report = metrics::report(&rows);
+    let mut counts = BTreeMap::<_, usize>::new();
+    for kind in symbols.types.literals.values() {
+        *counts.entry(*kind).or_default() += 1;
+    }
+    report["types"] = serde_json::json!({
+        "literals":counts.into_iter().map(|(k,v)|(format!("{k:?}"),v)).collect::<BTreeMap<_,_>>(),
+        "object_vectors":symbols.types.vectors.values().filter(|&&kind|kind==Kind::Object).count(),
+    });
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
     let decoded: usize = found.routines.iter().map(|r| r.code.len()).sum();
     report["coverage"] = serde_json::json!({"emitted":instructions,"decoded":decoded,"excluded_candidates":found.routines.len()-symbols.code.len(),"share":instructions as f64/decoded as f64});

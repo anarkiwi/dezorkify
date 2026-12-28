@@ -9,6 +9,7 @@ struct Node {
     joins: Vec<usize>,
     repeat: bool,
     named: bool,
+    continues: usize,
     terminates: bool,
 }
 
@@ -100,11 +101,16 @@ impl Graph {
                 nodes[parent[i]].joins.push(i);
             }
         }
-        // A subtree that cannot reach a forward join needs no ELSE.
+        // A subtree terminates if every reachable forward join belongs to it.
+        // The earliest join owner lies on the path to the subtree root or below.
+        let mut owner = vec![nodes.len(); nodes.len()];
         for i in (0..nodes.len()).rev() {
-            nodes[i].terminates = edges[i]
-                .iter()
-                .all(|&j| j <= i || (nodes[j].incoming.len() == 1 && nodes[j].terminates));
+            for &j in &edges[i] {
+                if j > i {
+                    owner[i] = owner[i].min(parent[j]).min(owner[j]);
+                }
+            }
+            nodes[i].terminates = owner[i] >= i;
         }
         Ok(Self {
             nodes,
@@ -139,7 +145,7 @@ impl Graph {
     fn terminates(&self, step: &Step) -> bool {
         match step {
             Step::Tree(i, _) => self.nodes[*i].terminates,
-            Step::Form(_) => true,
+            Step::Form(_) | Step::Again(_) => true,
             _ => false,
         }
     }
@@ -147,7 +153,8 @@ impl Graph {
     fn branch(&mut self, from: usize, to: usize, next: usize) -> Step {
         if to <= from {
             if self.dispatch.is_empty() {
-                Step::Form(format!("<AGAIN .LOOP-{to}>"))
+                self.nodes[to].continues += 1;
+                Step::Again(to)
             } else {
                 let selector = self.dispatch.binary_search(&to).unwrap() as i16;
                 let set = if self.stack_selector {
@@ -171,21 +178,41 @@ impl Graph {
 enum Step {
     Tree(usize, usize),
     Form(String),
-    CloseJoin(usize),
-    Else,
-    End(&'static str),
+    Again(usize),
+    Resume(usize),
     Skip,
 }
 
+enum Stmt<'a> {
+    Form(String),
+    Return(&'a str),
+    Again(usize),
+    Loop(usize, &'static str, usize),
+    Join(usize, usize),
+    Cond {
+        tests: Vec<(bool, String)>,
+        invert: bool,
+        yes: usize,
+        no: Option<usize>,
+    },
+}
+
+// Index blocks to keep both traversal and destruction off the call stack.
+#[derive(Default)]
+struct Tree<'a> {
+    blocks: Vec<Vec<Stmt<'a>>>,
+}
+
 enum Line {
+    Block(usize),
+    Join(usize, bool),
     Open(String),
     Form(String),
     Close(&'static str),
-    Else,
-    Join(usize, bool),
+    Arm(String),
 }
 
-fn predicate(tests: Vec<(bool, &String)>, invert: bool) -> String {
+fn predicate(tests: Vec<(bool, String)>, invert: bool) -> String {
     let many = tests.len() > 1;
     let mut out = String::new();
     if many {
@@ -197,16 +224,146 @@ fn predicate(tests: Vec<(bool, &String)>, invert: bool) -> String {
         }
         if when == invert {
             out.push_str("<NOT ");
-            out.push_str(form);
+            out.push_str(&form);
             out.push('>');
         } else {
-            out.push_str(form);
+            out.push_str(&form);
         }
     }
     if many {
         out.push('>');
     }
     out
+}
+
+impl<'a> Tree<'a> {
+    fn block(&mut self) -> usize {
+        self.blocks.push(Vec::new());
+        self.blocks.len() - 1
+    }
+
+    fn single_cond(&self, id: usize) -> bool {
+        matches!(self.blocks[id].as_slice(), [Stmt::Cond { .. }])
+    }
+
+    // Emit a chain in source order. A nested true arm can become the
+    // fallback by reversing the predicate and swapping the two successors.
+    fn ladder(&mut self, mut stmt: Stmt<'a>, lines: &mut Vec<Line>, m: &mut Metrics) {
+        let start = lines.len();
+        while let Stmt::Cond {
+            tests,
+            mut invert,
+            mut yes,
+            mut no,
+        } = stmt
+        {
+            if let Some(other) = &mut no
+                && self.single_cond(yes)
+                && !self.single_cond(*other)
+            {
+                std::mem::swap(&mut yes, other);
+                invert = !invert;
+            }
+            let mut test = predicate(tests, invert);
+            if no.is_none() {
+                // With no fallback both failed tests have the same continuation.
+                let mut chain = String::new();
+                while let [Stmt::Cond { no: None, .. }] = self.blocks[yes].as_slice() {
+                    let Some(Stmt::Cond {
+                        tests,
+                        invert,
+                        yes: inner,
+                        ..
+                    }) = self.blocks[yes].pop()
+                    else {
+                        unreachable!()
+                    };
+                    chain.push(' ');
+                    chain.push_str(&predicate(tests, invert));
+                    yes = inner;
+                }
+                if !chain.is_empty() {
+                    test = format!("<AND {test}{chain}>");
+                    m.cognitive += 1;
+                }
+            }
+            lines.push(if lines.len() == start {
+                Line::Open(format!("<COND ({test}"))
+            } else {
+                Line::Arm(format!(") ({test}"))
+            });
+            lines.push(Line::Block(yes));
+            let Some(other) = no else { break };
+            if !self.single_cond(other) {
+                lines.push(Line::Arm(") (T".into()));
+                lines.push(Line::Block(other));
+                break;
+            }
+            stmt = self.blocks[other].pop().unwrap();
+        }
+        lines.push(Line::Close(")>"));
+        lines[start..].reverse();
+    }
+
+    // If the only back edge ends a guarded body, the remaining statements
+    // cannot reach this loop again. Move them after its exit.
+    fn guarded_loop(&mut self, id: usize, header: usize) -> Option<usize> {
+        let guard = self.blocks[id].iter().position(|stmt| {
+            matches!(stmt, Stmt::Cond { yes, no: None, .. }
+                if matches!(self.blocks[*yes].last(), Some(Stmt::Again(j)) if *j == header))
+        })?;
+        let suffix = self.blocks[id].split_off(guard + 1);
+        let Stmt::Cond { invert, yes, .. } = &mut self.blocks[id][guard] else {
+            unreachable!()
+        };
+        *invert = !*invert;
+        let then = *yes;
+        let body = std::mem::replace(&mut self.blocks[then], vec![Stmt::Form("<RETURN>".into())]);
+        self.blocks[id].extend(body);
+        self.blocks.push(suffix);
+        Some(self.blocks.len() - 1)
+    }
+
+    fn expand(&mut self, id: usize, lines: &mut Vec<Line>, g: &Graph, exit: bool, m: &mut Metrics) {
+        for stmt in std::mem::take(&mut self.blocks[id]).into_iter().rev() {
+            match stmt {
+                Stmt::Form(text) => lines.push(Line::Form(text)),
+                Stmt::Return(text) if exit => {
+                    lines.push(Line::Form(format!("{} .DONE>", &text[..text.len() - 1])))
+                }
+                Stmt::Return(text) => lines.push(Line::Form(text.into())),
+                Stmt::Again(i) => lines.push(Line::Form(format!("<AGAIN .LOOP-{i}>"))),
+                Stmt::Join(i, body) if g.nodes[i].named => {
+                    lines.push(Line::Join(i, false));
+                    lines.push(Line::Block(body));
+                    lines.push(Line::Join(i, true));
+                }
+                Stmt::Join(_, body) => lines.push(Line::Block(body)),
+                Stmt::Loop(i, bindings, body) => {
+                    if g.nodes[i].continues == 1
+                        && let Some(after) = self.guarded_loop(body, i)
+                    {
+                        lines.push(Line::Block(after));
+                    }
+                    let inner = &mut self.blocks[body];
+                    let implicit =
+                        inner.len() > 1 && matches!(inner.last(), Some(Stmt::Again(j)) if *j == i);
+                    if implicit {
+                        inner.pop();
+                    }
+                    let label = if implicit && g.nodes[i].continues == 1 {
+                        String::new()
+                    } else {
+                        format!(" LOOP-{i}")
+                    };
+                    lines.push(Line::Close(">"));
+                    lines.push(Line::Block(body));
+                    lines.push(Line::Open(format!("<REPEAT{label} {bindings}")));
+                }
+                Stmt::Cond { .. } => self.ladder(stmt, lines, m),
+            }
+        }
+    }
 }
 
 pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics), String> {
@@ -225,28 +382,25 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
         ..Default::default()
     };
     let mut steps = vec![Step::Tree(0, g.order.len())];
-    let mut lines = Vec::new();
+    let mut tree = Tree::default();
+    let mut block = tree.block();
     let mut exit = false;
     while let Some(step) = steps.pop() {
         let (i, mut next) = match step {
             Step::Tree(i, next) => (i, next),
             Step::Skip => continue,
+            Step::Resume(parent) => {
+                block = parent;
+                continue;
+            }
+            Step::Again(j) => {
+                tree.blocks[block].push(Stmt::Again(j));
+                continue;
+            }
             Step::Form(s) => {
                 if !s.is_empty() {
-                    lines.push(Line::Form(s));
+                    tree.blocks[block].push(Stmt::Form(s));
                 }
-                continue;
-            }
-            Step::CloseJoin(j) => {
-                lines.push(Line::Join(j, false));
-                continue;
-            }
-            Step::End(s) => {
-                lines.push(Line::Close(s));
-                continue;
-            }
-            Step::Else => {
-                lines.push(Line::Else);
                 continue;
             }
         };
@@ -255,7 +409,7 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
         let form = &forms[line];
         if g.nodes[i].repeat {
             let bindings = if g.stack_selector {
-                lines.push(Line::Form("<PUSH 0>".into()));
+                tree.blocks[block].push(Stmt::Form("<PUSH 0>".into()));
                 "()"
             } else if !g.dispatch.is_empty() {
                 m.added_variables += 1;
@@ -263,16 +417,18 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
             } else {
                 "()"
             };
-            lines.push(Line::Open(format!("<REPEAT LOOP-{i} {bindings}")));
-            steps.push(Step::End(">"));
+            let body = tree.block();
+            tree.blocks[block].push(Stmt::Loop(i, bindings, body));
+            steps.push(Step::Resume(block));
+            block = body;
             next = i;
         }
         for &j in g.nodes[i].joins.iter().rev() {
+            let body = tree.block();
+            tree.blocks[block].push(Stmt::Join(j, body));
             steps.push(Step::Tree(j, next));
-            steps.push(Step::CloseJoin(j));
-            // An exit is needed if an edge bypasses another join or loop.
-            // Defer the opening form until the branch destinations are known.
-            lines.push(Line::Join(j, true));
+            steps.push(Step::Resume(block));
+            block = body;
             next = j;
         }
         if i == 0 {
@@ -283,16 +439,18 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
                     (true, false) => "<VALUE 0>",
                     (true, true) => "<POP>",
                 };
-                lines.push(Line::Open(format!(
-                    "<COND (<EQUAL? {selector} {}>",
-                    id as i16
-                )));
+                let yes = tree.block();
+                tree.blocks[block].push(Stmt::Cond {
+                    tests: vec![(true, format!("<EQUAL? {selector} {}>", id as i16))],
+                    invert: false,
+                    yes,
+                    no: None,
+                });
                 if g.stack_selector && !last {
                     // ZILF elides an unused POP unless CLEAN-STACK? is set.
-                    lines.push(Line::Form("<ZERO? <POP>>".into()));
+                    tree.blocks[yes].push(Stmt::Form("<ZERO? <POP>>".into()));
                 }
-                lines.push(Line::Form(format!("<RETURN 0 .JOIN-{j}>")));
-                lines.push(Line::Close(")>"));
+                tree.blocks[yes].push(Stmt::Form(format!("<RETURN 0 .JOIN-{j}>")));
                 m.decisions += 1;
             }
         }
@@ -308,7 +466,7 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
                 }
                 Target::Address(_) => g.branch(i, targets[1], next),
             };
-            let mut tests = vec![(b.when, form)];
+            let mut tests = vec![(b.when, form.clone())];
             let mut last = i;
             let mut fall = g.edges[i][0];
             // Tests with a common exit short-circuit in evaluation order.
@@ -324,7 +482,7 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
                 if branch.to != b.to || b.to == Target::Address(r.code[at].insn.next) {
                     break;
                 }
-                tests.push((branch.when, &forms[at]));
+                tests.push((branch.when, forms[at].clone()));
                 last = fall;
                 fall = g.edges[last][0];
             }
@@ -338,16 +496,25 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
             }
             m.decisions += tests.len();
             m.cognitive += usize::from(tests.len() > 1);
-            let test = predicate(tests, invert);
-            lines.push(Line::Open(format!("<COND ({test}")));
-            if g.terminates(&taken) || matches!(other, Step::Skip) {
+            let yes = tree.block();
+            let no = if g.terminates(&taken) || matches!(other, Step::Skip) {
                 steps.push(other);
-                steps.push(Step::End(")>"));
+                steps.push(Step::Resume(block));
+                None
             } else {
-                steps.push(Step::End(")>"));
+                let no = tree.block();
+                steps.push(Step::Resume(block));
                 steps.push(other);
-                steps.push(Step::Else);
-            }
+                steps.push(Step::Resume(no));
+                Some(no)
+            };
+            tree.blocks[block].push(Stmt::Cond {
+                tests,
+                invert,
+                yes,
+                no,
+            });
+            block = yes;
             steps.push(taken);
         } else {
             if let Some(&j) = targets.first() {
@@ -355,12 +522,13 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
             }
             if form.starts_with("<RETURN ") && form.ends_with('>') {
                 exit = true;
-                steps.push(Step::Form(format!("{} .DONE>", &form[..form.len() - 1])));
+                tree.blocks[block].push(Stmt::Return(form));
             } else {
                 steps.push(Step::Form(form.clone()));
             }
         }
     }
+    exit &= g.nodes.iter().any(|n| n.repeat || n.named);
     let mut output = String::new();
     let mut depth = usize::from(exit);
     let mut nesting = 0;
@@ -368,14 +536,19 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
     if exit {
         output.push_str("<PROG DONE ()");
     }
-    for line in lines {
+    let mut lines = vec![Line::Block(0)];
+    while let Some(line) = lines.pop() {
+        if let Line::Block(id) = line {
+            tree.expand(id, &mut lines, &g, exit, &mut m);
+            continue;
+        }
         match &line {
             Line::Open(_) => {
                 nesting += 1;
                 m.depth = m.depth.max(nesting);
                 m.cognitive += nesting;
             }
-            Line::Else => m.cognitive += 1,
+            Line::Arm(_) => m.cognitive += 1,
             Line::Close(_) => nesting -= 1,
             Line::Form(s)
                 if s.starts_with("<AGAIN ")
@@ -387,8 +560,7 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
             _ => (),
         }
         let line = match line {
-            Line::Join(j, _) if !g.nodes[j].named => continue,
-            Line::Join(j, true) => Line::Open(format!("<PROG JOIN-{j} ()")),
+            Line::Join(i, true) => Line::Open(format!("<PROG JOIN-{i} ()")),
             Line::Join(_, false) => Line::Close(">"),
             line => line,
         };
@@ -400,7 +572,7 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
         if !output.is_empty() {
             output.push('\n');
         }
-        let indent = depth - usize::from(matches!(line, Line::Else));
+        let indent = depth - usize::from(matches!(line, Line::Arm(_)));
         // Bound whitespace for deeply nested conditionals.
         let indent = indent.min(32);
         output.push_str(&"  ".repeat(indent));
@@ -410,11 +582,10 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
                 output.push_str(&s);
                 depth += 1;
             }
-            Line::Form(s) => {
+            Line::Form(s) | Line::Arm(s) => {
                 m.leaf(&s);
                 output.push_str(&s);
             }
-            Line::Else => output.push_str(") (T"),
             _ => unreachable!(),
         }
     }
@@ -484,7 +655,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result,
-            "<PROG DONE ()\n  <REPEAT LOOP-0 ()\n    <COND (<ZERO? .X>\n      <AGAIN .LOOP-0>)>\n    <RETURN 4 .DONE>>>"
+            "<PROG DONE ()\n  <REPEAT ()\n    <COND (<NOT <ZERO? .X>>\n      <RETURN>)>>\n  <RETURN 4 .DONE>>"
         );
     }
 
@@ -530,6 +701,22 @@ mod tests {
     }
 
     #[test]
+    fn mixed_predicates() {
+        let (text, m) = measured(
+            &[
+                0x90, 0, 0x4b, 0x90, 0, 0xc1, 0x90, 0, 0x41, 0x8c, 0, 2, 0xb1,
+            ],
+            &["<A>", "<B>", "<C>", "", "<RFALSE>"],
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "<COND (<AND <A> <OR <B> <NOT <C>>>>\n  <RTRUE>)>\n<RFALSE>"
+        );
+        assert_eq!((m.depth, m.cognitive, m.decisions), (1, 3, 3));
+    }
+
+    #[test]
     fn costs() {
         let (_, m) = measured(
             &[0x90, 0, 0xc1, 0x90, 0, 0x41, 0xb1],
@@ -548,7 +735,62 @@ mod tests {
         .unwrap();
         assert_eq!(
             (m.cognitive, m.depth, m.forms, m.instructions),
-            (4, 2, 6, 3)
+            (3, 2, 7, 3)
+        );
+    }
+
+    #[test]
+    fn ladders() {
+        for (branch, first) in [(0x46, "<A>"), (0xc6, "<NOT <A>>")] {
+            let (result, m) = measured(
+                &[
+                    0x90, 0, branch, 0xbb, 0x8c, 0, 10, 0x90, 0, 0x46, 0xbb, 0x8c, 0, 3, 0xbb, 0xb0,
+                ],
+                &["<A>", "<X>", "", "<B>", "<Y>", "", "<Z>", "<RTRUE>"],
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                format!("<COND ({first}\n  <X>\n) (<NOT <B>>\n  <Z>\n) (T\n  <Y>)>\n<RTRUE>")
+            );
+            assert_eq!((m.depth, m.cognitive, m.decisions), (1, 3, 2));
+        }
+    }
+
+    #[test]
+    fn internal_joins_terminate() {
+        let text = body(
+            &[
+                0x90, 0, 0xc7, 0x90, 0, 0xc3, 0xbb, 0xb0, 0x90, 0, 0xc3, 0xbb, 0xb1,
+            ],
+            &["<A>", "<B>", "<P>", "<RTRUE>", "<C>", "<Q>", "<RFALSE>"],
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "<COND (<A>\n  <COND (<NOT <C>>\n    <Q>)>\n  <RFALSE>)>\n<COND (<NOT <B>>\n  <P>)>\n<RTRUE>"
+        );
+    }
+
+    #[test]
+    fn guarded_body() {
+        let text = body(
+            &[0x90, 0, 0x46, 0xbb, 0x8c, 0xff, 0xfb, 0xbb, 0xb0],
+            &["<TEST>", "<BODY>", "", "<AFTER>", "<RTRUE>"],
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "<REPEAT ()\n  <COND (<NOT <TEST>>\n    <RETURN>)>\n  <BODY>>\n<AFTER>\n<RTRUE>"
+        );
+    }
+
+    #[test]
+    fn simple_exits() {
+        assert_eq!(body(&[0x9b, 4], &["<RETURN 4>"]).unwrap(), "<RETURN 4>");
+        assert_eq!(
+            body(&[0xbb, 0x8c, 0xff, 0xfe], &["<CRLF>", ""]).unwrap(),
+            "<REPEAT ()\n  <CRLF>>"
         );
     }
 

@@ -1,5 +1,5 @@
 //! Declarations for the object tree, dictionary and global data.
-use super::{quote, symbol};
+use super::{Kind, quote, symbol};
 use crate::{Error, Object, Op, Operand, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -507,6 +507,10 @@ fn scalar_fields(
     Ok(fields)
 }
 
+fn object_ref(objects: &[Object], n: u16) -> Option<String> {
+    objects.get(usize::from(n.checked_sub(1)?)).map(object_name)
+}
+
 fn globals(
     out: &mut String,
     story: &Story,
@@ -568,7 +572,11 @@ fn globals(
         if found.properties.object_tables.contains(&((i + 16) as u8)) {
             object_tables.insert(u32::from(n));
         }
-        let value = if numeric.contains(&((i + 16) as u8)) {
+        let value = if found.types.globals[i + 16] == Kind::Object
+            && let Some(name) = object_ref(objects, n)
+        {
+            name
+        } else if numeric.contains(&((i + 16) as u8)) {
             n.to_string()
         } else if bounds.contains(&u32::from(n))
             || found
@@ -620,7 +628,12 @@ fn globals(
         } else {
             out.push_str(if pure { "<TABLE (PURE)" } else { "<TABLE" });
             for (i, n) in words_in(bytes).enumerate() {
-                let item = if object_vector
+                let field = found.types.field(from, i);
+                let item = if (field == Kind::Object || object_vector && field == Kind::Unknown)
+                    && let Some(name) = object_ref(objects, n)
+                {
+                    name
+                } else if object_vector
                     || fields.contains(&(from + 2 * i as u32))
                     || (layout.version == 6 && i == 0 && 2 + 2 * usize::from(n) == bytes.len())
                 {
@@ -752,6 +765,29 @@ pub(super) fn emit(
         }
         bytes[id] |= prop.data.len() % 2 != 0;
     }
+    let object_vectors: BTreeSet<_> = (1..=properties)
+        .filter(|&id| {
+            let byte = bytes[id];
+            (story.layout().version == 3 || !byte)
+                && names[id] == format!("PROP{id}")
+                && !directions[id]
+                && (found.types.vectors.get(&(id as u16, byte)) == Some(&Kind::Object)
+                    || found.types.properties.get(&(id as u16)) == Some(&Kind::Object))
+                && objects
+                    .iter()
+                    .flat_map(|o| &o.properties)
+                    .filter(|p| usize::from(p.id) == id)
+                    .all(|p| {
+                        let valid = |n: u16| (1..=objects.len()).contains(&usize::from(n));
+                        !found.pointers.contains(&p.address)
+                            && if byte {
+                                p.data.iter().all(|&n| valid(u16::from(n)))
+                            } else {
+                                words_in(&p.data).all(valid)
+                            }
+                    })
+        })
+        .collect();
     if used(found, limit, required) > 236 {
         out.push_str("<FUNNY-GLOBALS?>\n");
     }
@@ -784,6 +820,8 @@ pub(super) fn emit(
    <OBJECT .R> <OBJECT .D> <STRING .S>)"#
             )
             .unwrap();
+        } else if bytes[id] && object_vectors.contains(&id) {
+            write!(out, " ({name} \"MANY\" B:OBJECT = \"MANY\" <OBJECT .B>)").unwrap();
         } else if bytes[id] {
             write!(out, " ({name} \"MANY\" B:FIX = \"MANY\" <BYTE .B>)").unwrap();
         }
@@ -814,6 +852,13 @@ pub(super) fn emit(
             write!(out, "\n  ({}", names[usize::from(p.id)]).unwrap();
             if directions[usize::from(p.id)] {
                 write!(out, " {}", exits[&p.address]).unwrap();
+            } else if object_vectors.contains(&usize::from(p.id)) {
+                let item = |n| write!(out, " {}", object_ref(&objects, n).unwrap()).unwrap();
+                if bytes[usize::from(p.id)] {
+                    p.data.iter().map(|&n| u16::from(n)).for_each(item);
+                } else {
+                    words_in(&p.data).for_each(item);
+                }
             } else if !bytes[usize::from(p.id)] && found.pointers.contains(&p.address) {
                 for n in words_in(&p.data) {
                     write!(out, " T{n:X}").unwrap();

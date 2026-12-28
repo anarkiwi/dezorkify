@@ -57,6 +57,11 @@ impl Metrics {
 
 pub(super) fn report(rows: &[Metrics]) -> Value {
     let rows = json!(rows);
+    let distributions = distributions(&rows);
+    json!({"routines":rows,"distributions":distributions})
+}
+
+pub(crate) fn distributions(rows: &Value) -> Value {
     let mut distributions = json!({});
     if let Some(first) = rows[0].as_object() {
         for field in first.keys().filter(|f| *f != "entry") {
@@ -75,11 +80,13 @@ pub(super) fn report(rows: &[Metrics]) -> Value {
             distributions[field] = json!({
                 "median":values[(n-1)/2],
                 "p90":values[n-1-n/10],
+                "p95":values[n-1-n/20],
+                "p99":values[n-1-n/100],
                 "worst":values[n-1],
             });
         }
     }
-    json!({"routines":rows,"distributions":distributions})
+    distributions
 }
 
 /// Canonical instruction sequence with instruction and routine indices for targets.
@@ -218,7 +225,7 @@ mod tests {
         let out = report(&rows);
         assert_eq!(
             out["distributions"]["depth"],
-            json!({"median":5,"p90":9,"worst":10})
+            json!({"median":5,"p90":9,"p95":10,"p99":10,"worst":10})
         );
         assert_eq!(out["routines"][0]["depth"], 10);
         assert_eq!(report(&[])["distributions"], json!({}));

@@ -27,3 +27,11 @@ The library entry point is `zil(&story, &disassembly)`. Versions 3, 4, 5, 6 and 
 Treat the result as a reconstruction. Recompilation alone does not establish equivalence. Packed routine and text addresses, dictionary entries, raw table addresses and integers can have the same bits. The writer infers table boundaries from globals, instructions and word tables. It cannot reliably distinguish all mixed tables, restore missing indirect targets, or identify every use of renumbered verbs and actions. Other parser formats and arbitrary computed control transfers are unsupported. Use [ZAP](zap.md) for a version 3 assembly round trip.
 
 `tests/zil.rs` compiles original games, invokes the command, recompiles its output and compares play. Lamp checks output, the object tree, attributes and scalar globals after recorded and seeded random commands. The grammar test also moves the generated parser tables into compact order. Tests use only project fixtures. Keep external games, source archives, generated files and transcripts local.
+
+## Inferred references and control forms
+
+A worklist propagates operand requirements through local definitions, control-flow joins, the top stack value at block boundaries, globals, direct calls, returns and equality comparisons. Callers can learn a parameter's requirements without imposing their own argument types on unrelated calls. A conflicting demand leaves the existing opcode-specific rendering in place. Object-valued global initializers, table words and property vectors use object names when the encoding permits it. A dynamic table index contributes to each statically addressed field of the same table.
+
+The metrics report's `types.literals` histogram counts operand roles, including unknowns and conflicts. `types.object_vectors` counts inferred property and width combinations before validating their contents. These counts describe inference and do not measure how many operands changed spelling.
+
+The control tree combines conditional ladders into multi-arm COND forms and nests short-circuit predicates in evaluation order. A loop with a single guarded back edge can use a RETURN guard and implicit iteration. Named exits remain where a return crosses a block or loop.

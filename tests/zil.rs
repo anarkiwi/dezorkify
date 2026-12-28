@@ -398,3 +398,57 @@ fn print_table_preserves_bytes_that_encode_a_routine() {
         zap::play(story.bytes(), "")
     );
 }
+
+#[test]
+fn short_circuit_order_and_loop_returns() {
+    for version in [3, 5] {
+        let bytes = compile(
+            &format!(
+                r#"<VERSION {version}>
+<GLOBAL COUNT 0>
+<ROUTINE GO ()
+    <REPEAT ()
+        <SETG COUNT <+ ,COUNT 1>>
+        <COND (<G? ,COUNT 4> <QUIT>)>
+        <TELL N <CHOOSE ,COUNT> CR>>>
+<ROUTINE TRACE (X) <TELL N .X> <RETURN .X>>
+<ROUTINE CHOOSE (X)
+    <COND (<AND <G? <TRACE .X> 1> <OR <EQUAL? .X 2> <L? <TRACE .X> 4>>> <RETURN 9>)
+          (<EQUAL? .X 1> <RETURN 7>)
+          (T <RETURN 8>)>>"#
+            ),
+            version,
+        );
+        let expected = "17\n29\n339\n448\n";
+        assert_eq!(zap::play(&bytes, ""), expected);
+        let story = Story::new(bytes).unwrap();
+        let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+        assert!(source.contains("<REPEAT ()"), "{source}");
+        assert!(source.contains("<RETURN .L1>"), "{source}");
+        assert_eq!(zap::play(&compile(&source, version), ""), expected);
+    }
+}
+
+#[test]
+fn property_bytes_used_as_objects() {
+    let story = Story::new(
+        world::World {
+            version: 3,
+            code: "go(0)
+            get_prop_addr 1 5 -> sp
+            loadb sp 1 -> sp
+            print_obj sp
+            quit"
+                .into(),
+            texts: vec![],
+            objects: vec![(0, vec![(5, "2 1 2".into())]), (0, vec![])],
+            words: vec![("test", vec![0; 3])],
+        }
+        .story(),
+    )
+    .unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("(PROP5 O2 O1 O2)"), "{source}");
+    let rebuilt = Story::new(compile(&source, 3)).unwrap();
+    assert_eq!(rebuilt.objects().unwrap()[0].properties[0].data, [2, 1, 2]);
+}
