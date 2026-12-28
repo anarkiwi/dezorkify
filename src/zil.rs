@@ -145,6 +145,19 @@ impl Writer<'_> {
             Operand::Large(n) => n,
         };
         match (op, i) {
+            // Lengths, indices and masks may coincide with packed addresses.
+            (CopyTable, 2)
+            | (ScanTable, 2..)
+            | (Loadb | Loadw | Storeb | Storew, 1)
+            | (PrintTable, 1..)
+            | (
+                Test | And | Or | Mul | Div | Mod | Not | Jl | Jg | IncChk | DecChk | PrintNum
+                | PrintChar | Random,
+                _,
+            ) => return (n as i16).to_string(),
+            _ if data::address_operand(op, i) && u32::from(n) == self.story.layout().dictionary => {
+                return "<GET 0 4>".into();
+            }
             (GetProp | GetPropAddr | PutProp | GetNextProp, 1) if n != 0 => {
                 return format!(",P?PROP{n}");
             }

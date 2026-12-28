@@ -207,3 +207,27 @@ fn preserves_sentence_spacing() {
     assert_eq!(text, "Start\n  Indented\n");
     assert_eq!(zap::play(&rebuild(&bytes, 5), ""), text);
 }
+
+#[test]
+fn a_length_that_equals_a_string_address() {
+    let mut bytes = compile(
+        r#"<VERSION 5>
+<GLOBAL BUF <ITABLE BYTE 250>>
+<GLOBAL MSG "done">
+<ROUTINE GO () <COPYT ,BUF 0 300> <TELL ,MSG> <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(bytes.clone()).unwrap();
+    let globals = story.layout().globals as usize;
+    let packed = u16::from_be_bytes([bytes[globals + 2], bytes[globals + 3]]);
+    assert_eq!(story.text(story.layout().string(packed)).unwrap().0, "done");
+    let pc = story.layout().initial_pc;
+    let ins = story.decode(pc).unwrap();
+    assert_eq!(ins.op, dezorkify::Op::CopyTable);
+    let end = ins.next as usize;
+    bytes[end - 2..end].copy_from_slice(&packed.to_be_bytes());
+    let original = Story::new(bytes).unwrap();
+    let source = zil(&original, &disassemble(&original, &[], true)).unwrap();
+    assert!(source.contains(&format!("<COPYT ,G0 0 {packed}>")));
+    assert_eq!(zap::play(&compile(&source, 5), ""), "done");
+}
