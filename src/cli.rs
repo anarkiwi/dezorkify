@@ -2,6 +2,7 @@
 mod facts;
 mod idioms;
 mod play;
+mod roundtrip;
 mod zap;
 
 use crate::{Conflict, Disassembly, Info, Story, audit_with, disassemble_with, lift};
@@ -24,6 +25,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Compare archived stories with ZILF builds of trusted source and recovered ZIL.
+    Roundtrip(roundtrip::Options),
     /// Print the header, memory map, objects, dictionary and abbreviations.
     Info {
         story: PathBuf,
@@ -130,6 +133,7 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
     let mut good = true;
     let mut out = BufWriter::new(io::stdout().lock());
     match command {
+        Command::Roundtrip(options) => return roundtrip::run(options),
         Command::Info { story, json } => {
             let info = Info::new(&open(story)?)?;
             match json {

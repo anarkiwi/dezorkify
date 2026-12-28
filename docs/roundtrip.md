@@ -1,0 +1,50 @@
+# ZIL round-trip regression tests
+
+Use the Rust CLI, GNU coreutils and ZILF 1.10 with ZAPF on PATH. Run only trusted sources. ZILF evaluates compile-time code. Keep the corpus, compiler output, reports and transcripts local. The repository's Docker `test` stage runs a small fixture without downloading the Infocom corpus.
+
+## Run
+
+```sh
+bash tools/infocom.sh out/infocom
+dezorkify roundtrip out/infocom out/before --jobs 2
+# After rebuilding the CLI with the changes under test
+dezorkify roundtrip out/infocom out/after --jobs 2 --baseline out/before/report.json
+```
+
+The setup script needs Git, tar and GNU sed. It fetches nine pinned revisions from historicalsource on GitHub and caches them in `.fixturecache/infocom`. Set `INFOCOM_CACHE` to use existing repositories named by game. The source and compiled story in a repository can represent different revisions. Sorcerer and Wishbringer have conflicting build records. Treat these source builds as provisional controls.
+
+Each run needs a new output directory outside the corpus. Workers process independent games. The default is one worker. Each ZILF invocation has a five-minute timeout. Use the same version of ZILF, input files, seeds and per-prompt budget for both runs.
+
+## Read the results
+
+`report.json` contains a corpus fingerprint, settings, per-game results, four summary scores and regressions. For example, to inspect the first parser difference for Zork I, read `games.zork1.assisted_recovered.runs["commands:1"]` and compare the indicated stops in `zork1/archive/commands:1.jsonl` and `zork1/assisted_recovered/commands:1.jsonl`. Stop zero is startup. Stop one follows the first input line, which may answer a key prompt.
+
+| Result | Meaning |
+| --- | --- |
+| control | Compile the archived source with the story's release and serial |
+| recovered | Decompile the story with the default sweep and compile the result |
+| assisted_control | Use a separate compatibility copy if the source build fails |
+| assisted_recovered | Retry failed recovery with an explicit routine or text repair |
+| runs | Compare each build with the archive |
+| versus_control | Compare recovered output with the successful source build, including a fallback if used |
+
+Only attempted builds have per-game records. Assisted summary scores use the automatic build whenever it succeeds. A score is 100 times the exact passes divided by all game, script and seed combinations. Failed builds receive zero passes. The two scripts exercise movement and a parser clarification, each with seeds 1, 2 and 3. They do not establish full gameplay equivalence.
+
+Each replay compares the sequence of stops, output text, upper window, window events, input room and typed length, timer interval and errors. It ignores relocated PCs, timer routine addresses and instruction counts. A fault or budget stop in the archive invalidates the run. Either in a rebuild fails the replay. The report lists all differing stop indices, the matching prefix and the fields that first differ where both stops exist. Differences include spelling, whitespace and inventory order.
+
+With `--baseline`, a lost emission or build, changed archive transcript, newly different stop, shorter matching prefix, lost pass or new fault or budget stop fails the command. An automatic success replacing a fallback is checked against the earlier fallback as well. Without a baseline the command records discrepancies and exits successfully if measurement completes. Invalid inputs and incompatible baselines are errors.
+
+### Diagnostics
+
+* `comparison` contains [structural routine matches](zil-metrics.md) against the archived story for both builds. Compiler transformations can change instruction sequences even for unchanged source.
+* `objects` compares the initial multiset of nonempty short names and the multiset of (name, parent name) pairs. Each occurrence matches at most once. F1 is twice the matched count divided by the sum of both counts, or null for two empty sets. Objects with duplicate names can still be ambiguous.
+* Recovered builds report emitted ROOM, OBJECT and SYNTAX counts, routine count, instruction coverage and complexity distributions. Per-routine data is in `metrics.json`. Coverage depends on which routines were discovered.
+* Each build directory retains the source, `build.log`, assembly and any story produced. Structural and object scores are diagnostic. They do not gate a replay.
+
+## Custom corpus
+
+Put one or more plain-text `*.txt` scripts at the corpus root, one input per line. Each immediate subdirectory is a game. Include one `input.z3` (or another supported story version), a flat `source/` directory of ZIL files and a `root` file with the entry filename. The runner uses every script for every game. Set `--seeds 1,2` and `--budget 1000000` to control replay.
+
+Optional files apply only on failure. An `assisted/` directory supplies an alternative source tree. A `routine` file supplies one hexadecimal routine header address. A `restore-tabs` marker replaces Unicode replacement characters with tabs in the generated ZIL. Use it only for verified tab corruption.
+
+The pinned corpus uses routine hints for Enchanter and Planetfall and restored tabs for Zork I. Source compatibility copies repair Zork II's misplaced COND delimiter, Planetfall's truncated object and missing MOVES declaration, Sorcerer's malformed predicate and Trinity's escaped space in a routine name.

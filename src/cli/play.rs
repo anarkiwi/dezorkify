@@ -33,6 +33,18 @@ pub struct Run {
     json: bool,
 }
 
+impl Run {
+    pub(super) fn replay(inputs: PathBuf, seed: u32, budget: u64) -> Self {
+        Self {
+            story: PathBuf::new(),
+            inputs: Some(inputs),
+            seed,
+            budget,
+            json: true,
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct Repeat {
     pub story: PathBuf,
