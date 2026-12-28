@@ -1330,3 +1330,146 @@ fn versions_through_a_deep_dominator_tree() {
             .any(|line| line.contains("return") && line.contains("z.in = [#z.numbers<14>]"))
     );
 }
+
+#[test]
+fn counted_records_from_property_tables() {
+    let mut bytes = vec![0u8; 512];
+    (bytes[0], bytes[11]) = (3, 64);
+    bytes[12..14].copy_from_slice(&416u16.to_be_bytes());
+    bytes[14..16].copy_from_slice(&512u16.to_be_bytes());
+    let mut values = Vec::new();
+    for i in 0..20 {
+        let field = 126 + i * 9 + 7;
+        let properties = 126 + 20 * 9 + i * 5;
+        bytes[field..field + 2].copy_from_slice(&(properties as u16).to_be_bytes());
+        if i == 9 {
+            bytes[properties + 1] = 38;
+            continue;
+        }
+        let base = bytes.len() as u16;
+        bytes[properties + 1] = 37;
+        bytes[properties + 2..properties + 4].copy_from_slice(&base.to_be_bytes());
+        let count = 1 + i as u16;
+        bytes.extend(count.to_be_bytes());
+        for _ in 0..count {
+            let value = 3 * values.len() as u16 + 1;
+            values.push(value.to_string());
+            bytes.extend([0, 0]);
+            bytes.extend(value.to_be_bytes());
+        }
+    }
+    let text = format!(
+        "module attributes {{z.entry = @start, z.version = 3 : i32,
+          z.dynamic_end = 512 : i32,
+          z.bytes = dense<{bytes:?}> : tensor<{}xi8>}} {{
+         func.func @start() -> i16 {{
+           %zero = arith.constant 0 : i16
+           %target = arith.constant 10 : i16
+           %action = arith.constant 6 : i16
+           %frame = arith.constant 450 : i16
+           %five = arith.constant 5 : i16
+           %n = arith.constant 20 : i16
+           %object = z.random %n
+           %probe = z.prop %object[%five]
+           %has = arith.cmpi ne, %probe, %zero : i16
+           cf.cond_br %has, ^begin, ^missing
+         ^begin:
+           %direct = func.call @walk(%object, %frame) : (i16, i16) -> i16
+           cf.br ^missing
+         ^missing:
+           %other = func.call @walk(%target, %zero) : (i16, i16) -> i16
+           %result = z.prop %target[%action]
+           return %result : i16
+         }}
+         func.func @walk(%object: i16, %frame: i16) -> i16 {{
+           %zero = arith.constant 0 : i16
+           %one = arith.constant 1 : i16
+           %two = arith.constant 2 : i16
+           %four = arith.constant 4 : i16
+           %five = arith.constant 5 : i16
+           %action = arith.constant 6 : i16
+           %offset = arith.constant 7 : i16
+           %target = arith.constant 10 : i16
+           %base = z.prop %object[%five]
+           %size = z.loadw %base[%zero]
+           %first = arith.addi %base, %two : i16
+           cf.br ^head(%size, %first : i16, i16)
+         ^head(%left: i16, %ptr: i16):
+           %mode = z.loadw %frame[%offset]
+           %change = arith.cmpi eq, %mode, %zero : i16
+           cf.cond_br %change, ^write, ^same
+         ^same:
+           %previous = z.get 16
+           %sameObject = arith.cmpi eq, %previous, %object : i16
+           cf.cond_br %sameObject, ^compare, ^step
+         ^compare:
+           %old = z.prop %target[%action]
+           %candidate = z.loadw %ptr[%one]
+           %equal = arith.cmpi eq, %old, %candidate : i16
+           cf.cond_br %equal, ^write, ^step
+         ^write:
+           z.set 16, %object
+           %value = z.loadw %ptr[%one]
+           z.setprop %target[%action], %value
+           cf.br ^step
+         ^step:
+           %advance = arith.addi %ptr, %four : i16
+           %decr = arith.subi %left, %one : i16
+           %more = arith.cmpi sgt, %decr, %zero : i16
+           cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end
+         ^end:
+           return %zero : i16
+         }}
+         }}",
+        bytes.len()
+    );
+    let expected = format!("z.in = [#z.numbers<0, {}>]", values.join(", "));
+    let check = |source: &str, reverse, guarded| {
+        let mut file = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        file.write_all(source.as_bytes()).unwrap();
+        let pass =
+            format!("--pass-pipeline=builtin.module(z-analyze{{reverse={reverse} closed=true}})");
+        let result = output(mlir_opt().arg(file.path()).arg(pass));
+        let text = String::from_utf8(result).unwrap();
+        let last = text.lines().find(|line| line.contains("return")).unwrap();
+        if guarded {
+            assert!(last.contains(&expected), "{last}");
+        } else {
+            assert!(!last.contains("z.in"), "{last}");
+        }
+    };
+    check(&text, false, true);
+    check(&text, true, true);
+    let bridge = text.replace(
+        "cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end",
+        "cf.cond_br %more, ^again, ^end\n^again:\ncf.br ^head(%decr, %advance : i16, i16)",
+    );
+    check(&bridge, false, true);
+    let direct = text
+        .replace(
+            "%other = func.call @walk(%target, %zero) : (i16, i16) -> i16",
+            "",
+        )
+        .replace("z.set 16, %object", "z.set 16, %zero");
+    check(&direct, false, true);
+    check(
+        &text.replace("z.set 16, %object", "z.set 16, %zero"),
+        false,
+        false,
+    );
+    check(
+        &text.replace("@walk(%target, %zero)", "@walk(%target, %frame)"),
+        false,
+        false,
+    );
+    check(
+        &text.replace("eq, %old, %candidate", "ne, %old, %candidate"),
+        false,
+        false,
+    );
+    check(
+        &text.replace("cf.cond_br %has, ^begin, ^missing", "cf.br ^begin"),
+        false,
+        false,
+    );
+}

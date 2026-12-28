@@ -1,9 +1,8 @@
 //===- any.h - What a value can be ------------------------------*- C++ -*-===//
 //
 // Sets of 16-bit numbers as docs/pcode.md describes them: a few numbers, a
-// range with a stride, or many numbers that are addresses in the file but for a
-// few. Each set exists once, so that equal sets are the same pointer.
-// The null pointer is the empty set.
+// range with a stride, or many numbers from the file. Each set exists once, so
+// that equal sets are the same pointer. The null pointer is the empty set.
 //
 //===----------------------------------------------------------------------===//
 
@@ -46,8 +45,7 @@ constexpr int Least = INT16_MIN, Most = INT16_MAX, DataOf = 1 << 16;
 
 class Sets {
 public:
-  /// A set with more numbers than this is a range, unless all others are
-  /// addresses that are known.
+  /// Arithmetic enumerates up to this many numbers per operand.
   static constexpr size_t Few = 16;
 
   Sets()
@@ -59,7 +57,9 @@ public:
   void addAddress(int number) { addresses.insert(number); }
   /// Numbers that are addresses themselves, if they can be.
   Any of(llvm::ArrayRef<int> numbers);
-  Any of(llvm::ArrayRef<int> numbers, Any from);
+  Any of(llvm::ArrayRef<int> numbers, Any from, bool exact = false);
+  /// Preserve a finite list obtained from the story file.
+  Any listed(llvm::ArrayRef<int> numbers);
   Any range(int low, int high, int stride, Any from = nullptr);
   /// The same numbers, computed from other addresses.
   Any with(Any a, Any from);
@@ -81,6 +81,7 @@ public:
 
 private:
   Any unique(Numbers numbers);
+  Any origins(llvm::ArrayRef<int> numbers);
 
   llvm::DenseSet<int> addresses;
   llvm::BumpPtrAllocator memory;

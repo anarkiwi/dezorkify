@@ -119,6 +119,80 @@ Loop::Loop(Block *header, DominanceInfo &dominance)
     starts.push_back(Value());
 }
 
+/// An induction step with a constant difference.
+static int step(Value next, Value current) {
+  Operation *op = next.getDefiningOp();
+  APInt by;
+  if (!isa_and_present<arith::AddIOp, arith::SubIOp>(op) ||
+      op->getOperand(0) != current ||
+      !matchPattern(op->getOperand(1), m_ConstantInt(&by)))
+    return 0;
+  return (isa<arith::AddIOp>(op) ? 1 : -1) * by.getSExtValue();
+}
+
+std::optional<std::pair<unsigned, Any>>
+Loop::records(Sets &sets, const Facts &facts) const {
+  if (in.size() != 1 || back.size() != 1)
+    return {};
+  Edge latch = back.front();
+  Edge guard = latch;
+  while (guard.first != header && guard.first->getSinglePredecessor() &&
+         isa<cf::BranchOp>(guard.first->getTerminator()))
+    guard = edgesTo(guard.first).front();
+  auto branch = dyn_cast<cf::CondBranchOp>(guard.first->getTerminator());
+  if (!branch)
+    return {};
+  auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp)
+    return {};
+  auto test = cmp.getPredicate();
+  if (guard.second)
+    test = arith::invertPredicate(test);
+  APInt bound;
+  using Is = arith::CmpIPredicate;
+  if (!matchPattern(cmp.getRhs(), m_ConstantInt(&bound)) ||
+      !((test == Is::sge && bound == 1) || (test == Is::sgt && bound == 0)))
+    return {};
+  // The back edge carries the decremented count only when it stays positive.
+  for (auto [n, count] : llvm::enumerate(header->getArguments())) {
+    if (givenBy(latch, n) != cmp.getLhs() || step(cmp.getLhs(), count) != -1)
+      continue;
+    Operation *load = givenBy(in.front(), n).getDefiningOp();
+    if (!isa_and_present<Loadb, Loadw>(load) ||
+        !matchPattern(load->getOperand(1), m_Zero()))
+      continue;
+    Value base = load->getOperand(0);
+    Any roots = facts.known(base);
+    if (!roots || roots->all().empty())
+      return {};
+    for (auto [i, ptr] : llvm::enumerate(header->getArguments())) {
+      int first = step(givenBy(in.front(), i), base);
+      int stride = step(givenBy(latch, i), ptr);
+      if (first <= 0 || stride <= 0)
+        continue;
+      // Starts are sorted. For overlapping tables, emit each progression
+      // only beyond its previous end, even when the counts are large.
+      SmallVector<int> records;
+      SmallVector<int> ends(stride, INT16_MIN);
+      for (int root : roots->all()) {
+        Any size = facts.compute(load, {sets.of(root), sets.of(0)});
+        if (!size || size->low != size->high || size->low <= 0)
+          return {};
+        int start = root + first;
+        int end = start + stride * size->low;
+        if (end > (root < 0 ? 0 : 1 << 16))
+          return {};
+        int &previous = ends[(start - INT16_MIN) % stride];
+        for (int at = std::max(start, previous); at < end; at += stride)
+          records.push_back(int16_t(at));
+        previous = std::max(previous, end);
+      }
+      return std::make_pair(i, sets.of(records, roots->from, true));
+    }
+  }
+  return {};
+}
+
 SmallVector<Loop::Tuple> Loop::run(Value root, Sets &sets, const Facts &facts,
                                    llvm::BitVector &open) const {
   SmallVector<Tuple> found;
