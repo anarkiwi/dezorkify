@@ -65,7 +65,7 @@ An operation that can fault has no effect of its own for that: p-code is about r
 
 ## Analysis
 
-All facts come from **one run with one worklist**, whose places are the blocks. The rules of each lattice read the others while they grow, so that a range can make a branch dead, a dead branch can narrow what a call goes to, and that can bound a table. No fact goes back into the text for a next round. There are only two causes to start again. If a run finds that an operation writes some value to a global where the text does not say it, the next one takes from it which operations write which variables. And the ends of tables need a completed run, so another one has them as assumptions ([bounds](#bounds)).
+All facts come from **one run with one worklist**, whose places are the blocks. It is gone through in sweeps in the order of the text, until nothing waits. The rules of each lattice read the others while they grow, so that a range can make a branch dead, a dead branch can narrow what a call goes to, and that can bound a table. No fact goes back into the text for a next round. There are only two causes to start again. If a run finds that an operation writes some value to a global where the text does not say it, the next one takes from it which operations write which variables. And the ends of tables need a completed run, so another one has them as assumptions ([bounds](#bounds)).
 
 | Lattice | At | Holds |
 | --- | --- | --- |

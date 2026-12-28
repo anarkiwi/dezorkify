@@ -632,6 +632,7 @@ CHANGES = [
         "        ;",
     ),
     ("assumptions after the last fact of a block are lost", ANALYSIS, " && !told.live)", ")"),
+    ("a run ends after one sweep", ANALYSIS, "if (waiting.any())\n      continue;", ""),
     ("no gate is left", ANALYSIS, "again(gate->enters + 1);", ";"),
     ("a test that is known goes both ways", ANALYSIS, "if (only && to != only)", "if (false)"),
     ("an end holds for the header", ANALYSIS, " || z::canBeHeader(base)", ""),

@@ -1044,17 +1044,24 @@ LogicalResult Analyzer::solve() {
 }
 
 void Analyzer::run() {
+  // In sweeps, so that a visit takes in what all that waited before it found.
+  auto start = [&] { return options.reverse ? int(waiting.size()) : -1; };
+  int place = start();
   while (!isLost()) {
-    int place = options.reverse ? waiting.find_last() : waiting.find_first();
+    place =
+        options.reverse ? waiting.find_prev(place) : waiting.find_next(place);
     if (place >= 0) {
       waiting.reset(place);
       visit(place);
-    } else if (!late.empty()) {
-      llvm::SaveAndRestore all(settled, true);
-      llvm::for_each(late.takeVector(), [&](unsigned place) { visit(place); });
-    } else {
-      break;
+      continue;
     }
+    place = start();
+    if (waiting.any())
+      continue;
+    if (late.empty())
+      break;
+    llvm::SaveAndRestore all(settled, true);
+    llvm::for_each(late.takeVector(), [&](unsigned place) { visit(place); });
   }
 }
 
