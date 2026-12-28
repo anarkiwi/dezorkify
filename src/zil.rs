@@ -643,8 +643,7 @@ pub(crate) fn write(
         "object_vectors":symbols.types.vectors.values().filter(|&&kind|kind==Kind::Object).count(),
     });
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
-    let decoded: usize = found.routines.iter().map(|r| r.code.len()).sum();
-    report["coverage"] = serde_json::json!({"emitted":instructions,"decoded":decoded,"excluded_candidates":found.routines.len()-symbols.code.len(),"share":instructions as f64/decoded as f64});
+    report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions);
     Ok((out, report))
 }
 
