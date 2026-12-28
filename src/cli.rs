@@ -41,6 +41,17 @@ enum Command {
     Idioms(idioms::Name),
     /// Write a story of version 3 as assembly for ZAPF, the assembler of ZILF.
     Zap(zap::Write),
+    /// Write editable ZIL for ZILF.
+    Zil {
+        #[command(flatten)]
+        code: Code,
+        /// Write per-routine quality measures and distributions as JSON.
+        #[arg(long, value_name = "FILE")]
+        metrics: Option<PathBuf>,
+        /// Compare normalized routines with the rebuilt story.
+        #[arg(long, value_name = "FILE", requires = "metrics")]
+        built: Option<PathBuf>,
+    },
     /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
     /// code that is reached from the start.
     Audit {
@@ -141,6 +152,21 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
         Command::Facts(options) => facts::show(options, &open(&options.story)?, &mut out)?,
         Command::Idioms(options) => idioms::name(options, &open(&options.story)?, &mut out)?,
         Command::Zap(options) => zap::write(options, &open(&options.story)?, &mut out)?,
+        Command::Zil {
+            code,
+            metrics,
+            built,
+        } => {
+            let (story, found) = code.find()?;
+            let (text, mut report) = crate::zil::write(&story, &found)?;
+            if let Some(path) = built {
+                report["comparison"] = crate::zil::metrics::compare(&story, &found, &open(path)?)?;
+            }
+            if let Some(path) = metrics {
+                std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+            }
+            out.write_all(text.as_bytes())?;
+        }
         Command::Audit { story, json } => {
             let story = open(story)?;
             let found = show_progress(|step| audit_with(&story, step))?;
