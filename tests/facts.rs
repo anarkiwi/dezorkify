@@ -401,3 +401,20 @@ r840 841.1 func.return
     let (good, _, errors) = run(&with("/story/sha256", json!("")), &[]);
     assert!(!good && errors.contains("another story"));
 }
+
+#[test]
+fn attempted_fetch_outside_the_image_must_be_a_single_stop() {
+    let mut file = EXAMPLE.clone();
+    let facts = file["facts"].as_array_mut().unwrap();
+    let stop = facts.len();
+    facts.push(json!({"name":"z.stop"}));
+    let pc = STORY.bytes().len();
+    let code = file["routines"][0]["code"].as_array_mut().unwrap();
+    let row = code.len();
+    code.push(json!([pc, stop]));
+    read(&file).unwrap();
+    for invalid in [json!([pc, 0]), json!([pc, stop, 0]), json!([pc, stop + 1])] {
+        file["routines"][0]["code"][row] = invalid;
+        assert!(read(&file).is_err());
+    }
+}

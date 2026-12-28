@@ -452,3 +452,24 @@ fn property_bytes_used_as_objects() {
     let rebuilt = Story::new(compile(&source, 3)).unwrap();
     assert_eq!(rebuilt.objects().unwrap()[0].properties[0].data, [2, 1, 2]);
 }
+
+#[test]
+fn recovered_kinds_match_zapf_debug_symbols() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("game.zil"), include_str!("fixtures/kinds.zil")).unwrap();
+    zap::tool("zilf", &["game.zil", "-d", "--asm-options=-X"], path);
+    let story = Story::new(fs::read(path.join("game.z3")).unwrap()).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    let output = path.join("recovered.zil");
+    fs::write(&output, source).unwrap();
+    assert!(
+        Command::new("python3")
+            .arg("tests/fixtures/kinds.py")
+            .arg(path.join("game.dbg.xml"))
+            .stdin(fs::File::open(output).unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
