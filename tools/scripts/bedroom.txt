@@ -1,0 +1,10 @@
+turn on light
+get up
+take gown
+wear gown
+look in pocket
+take analgesic
+take screwdriver
+i
+examine window
+south

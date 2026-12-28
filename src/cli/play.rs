@@ -179,6 +179,16 @@ fn open(path: &Path) -> Result<BufReader<File>, Box<dyn Error>> {
 }
 
 pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    observed(options, story, out, &mut (), |_| {})
+}
+
+pub(super) fn observed(
+    options: &Run,
+    story: Story,
+    out: &mut impl Write,
+    observer: &mut impl Observer,
+    mut stopped: impl FnMut(&Machine),
+) -> Result<(), Box<dyn Error>> {
     let echo = options.inputs.is_some() || !io::stdin().is_terminal();
     let mut inputs: Box<dyn BufRead> = match &options.inputs {
         Some(path) => Box::new(open(path)?),
@@ -191,7 +201,8 @@ pub fn run(options: &Run, story: Story, out: &mut impl Write) -> Result<(), Box<
     };
     let mut machine = Machine::new(program.clone(), config);
     loop {
-        let stop = machine.run(&mut (), options.budget);
+        let stop = machine.run(observer, options.budget);
+        stopped(&machine);
         let output = machine.take_output();
         let timer = match stop {
             Stop::Line { timer, .. } | Stop::Key { timer } => timer,

@@ -85,6 +85,38 @@ fn irreducible_loop_preserves_stack() {
 }
 
 #[test]
+fn tell_runs_respect_branch_targets_and_calls() {
+    let bytes = world::World {
+        version: 3,
+        code: "go(0)
+            jz g16 ?shared
+            print_char 88
+            shared:
+            print_paddr @count
+            print_num g16
+            new_line
+            call @change -> sp
+            print_num sp
+            print_char 58
+            print_num g16
+            quit
+            change(0)
+            print_char 65
+            store 16 4
+            ret 7"
+            .into(),
+        texts: vec![("count", "count ")],
+        objects: vec![(0, vec![])],
+        words: vec![("test", vec![0; 3])],
+    }
+    .story();
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains(r#"<TELL "count " N ,G0 CR>"#), "{source}");
+    assert_eq!(zap::play(&compile(&source, 3), ""), "count 0\nA7:4");
+}
+
+#[test]
 fn call_completes_before_global_read() {
     let bytes = world::World {
         version: 3,
@@ -472,4 +504,24 @@ fn recovered_kinds_match_zapf_debug_symbols() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn indirect_counted_tables() {
+    let mut bytes = compile(
+        r#"<VERSION 3>
+<OBJECT BOX (DESC "box") (SYNONYM BOX)>
+<GLOBAL A <TABLE (PURE) <LTABLE (PURE) <LTABLE (PURE) "red"> <LTABLE (PURE) "green" "blue">>>>
+<GLOBAL B <TABLE (PURE) <LTABLE (PURE) <LTABLE (PURE) "white">>>>
+<GLOBAL ROWS <LTABLE <TABLE 17 A> <TABLE 23 B>>>
+<ROUTINE GO ()
+    <TELL <GET <GET <GET <GET <GET ,ROWS 1> 1> 0> 2> 2> CR>
+    <TELL <GET <GET <GET <GET <GET ,ROWS 2> 1> 0> 1> 1> CR>
+    <QUIT>>"#,
+        3,
+    );
+    // Infocom includes read-only tables in high memory.
+    bytes.copy_within(14..16, 4);
+    assert_eq!(zap::play(&bytes, ""), "blue\nwhite\n");
+    assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "blue\nwhite\n");
 }

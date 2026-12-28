@@ -1,4 +1,5 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
+mod coverage;
 mod source;
 use super::{hexadecimal, open, play};
 use crate::{Disassembly, Object, Story, disassemble, zil};
@@ -70,8 +71,20 @@ fn fingerprint(dir: &Path) -> Result<String> {
     Ok(hex(&hash.finalize()))
 }
 
-fn replay(story: &Story, dir: &Path, scripts: &[PathBuf], options: &Options) -> Result<Traces> {
-    let mut traces = BTreeMap::new();
+#[derive(Default)]
+struct Replay {
+    traces: Traces,
+    states: BTreeMap<String, Vec<coverage::State>>,
+}
+
+fn replay(
+    story: &Story,
+    dir: &Path,
+    scripts: &[PathBuf],
+    options: &Options,
+    observer: &mut impl crate::Observer,
+) -> Result<Replay> {
+    let mut replay = Replay::default();
     for path in scripts {
         for &seed in &options.seeds {
             let name = format!(
@@ -83,7 +96,15 @@ fn replay(story: &Story, dir: &Path, scripts: &[PathBuf], options: &Options) -> 
             );
             let args = play::Run::replay(path.clone(), seed, options.budget);
             let mut bytes = Vec::new();
-            let result = play::run(&args, Story::new(story.bytes().to_vec())?, &mut bytes);
+            let mut states = Vec::new();
+            let result = play::observed(
+                &args,
+                Story::new(story.bytes().to_vec())?,
+                &mut bytes,
+                observer,
+                |machine| states.push(coverage::state(machine)),
+            );
+            replay.states.insert(name.clone(), states);
             fs::write(dir.join(format!("{name}.jsonl")), &bytes)?;
             let mut stops = Vec::new();
             for line in std::str::from_utf8(&bytes)?.lines() {
@@ -101,10 +122,10 @@ fn replay(story: &Story, dir: &Path, scripts: &[PathBuf], options: &Options) -> 
             {
                 return Err(e);
             }
-            traces.insert(name, stops);
+            replay.traces.insert(name, stops);
         }
     }
-    Ok(traces)
+    Ok(replay)
 }
 
 fn compare(expected: &[Value], actual: &[Value]) -> Value {
@@ -179,7 +200,8 @@ struct Game<'a> {
     story: Story,
     scripts: &'a [PathBuf],
     options: &'a Options,
-    original: Traces,
+    original: Replay,
+    paths: coverage::Paths,
 }
 
 impl Game<'_> {
@@ -232,6 +254,22 @@ impl Game<'_> {
                 dir.join("source.json"),
                 serde_json::to_vec_pretty(&comparison)?,
             )?;
+            if let Some(baseline) = &self.options.baseline {
+                let previous = baseline
+                    .with_file_name(self.path.file_name().unwrap())
+                    .join(arm)
+                    .join("source.json");
+                if previous.try_exists()? {
+                    let old = serde_json::from_slice(&fs::read(previous)?)?;
+                    let mut delta = source::quality_delta(&old, &comparison);
+                    if !delta.is_null() {
+                        fs::write(dir.join("quality.json"), serde_json::to_vec_pretty(&delta)?)?;
+                        let changes = delta["changes"].as_array().unwrap().len();
+                        delta["changes"] = json!(changes);
+                        report["quality"] = delta;
+                    }
+                }
+            }
             comparison["pairs"] = json!(comparison["pairs"].as_array().unwrap().len());
             report["source"] = comparison;
             report["types"] = metrics["types"].clone();
@@ -280,8 +318,11 @@ impl Game<'_> {
             Ok(metrics) => report["comparison"] = metrics,
             Err(e) => report["comparison_error"] = json!(e),
         }
-        for (name, trace) in replay(&built, &dir, self.scripts, self.options)? {
-            report["runs"][&name] = compare(&self.original[&name], &trace);
+        let built_replay = replay(&built, &dir, self.scripts, self.options, &mut ())?;
+        for (name, trace) in built_replay.traces {
+            report["runs"][&name] = compare(&self.original.traces[&name], &trace);
+            report["runs"][&name]["objects"] =
+                coverage::differences(&self.original.states[&name], &built_replay.states[&name]);
             if source.is_some() {
                 control.insert(name, trace);
             } else if let Some(reference) = control.get(&name) {
@@ -296,6 +337,7 @@ impl Game<'_> {
         let mut control = Traces::new();
         let header = self.story.bytes();
         let mut game = json!({"sha256":found.sha256, "version":header[0], "release":u16::from_be_bytes([header[2],header[3]]), "serial":std::str::from_utf8(&header[18..24])?});
+        game["execution"] = self.paths.report(&found);
         game["control"] = self.build("control", Some("source"), &found, false, &mut control)?;
         if game["control"]["built"] == false && self.path.join("assisted").exists() {
             game["assisted_control"] = self.build(
@@ -370,16 +412,19 @@ fn regressions(old: &Value, new: &Value) -> Vec<String> {
             if let Some(runs) = a["runs"].as_object() {
                 for (key, run) in runs {
                     let now = &b["runs"][key];
-                    let additional = run["mismatches"]
-                        .as_array()
-                        .zip(now["mismatches"].as_array())
-                        .is_some_and(|(was, is)| {
-                            is.iter().any(|index| {
-                                was.binary_search_by_key(&index.as_u64(), Value::as_u64)
-                                    .is_err()
+                    let additional = |run: &Value, now: &Value| {
+                        run["mismatches"]
+                            .as_array()
+                            .zip(now["mismatches"].as_array())
+                            .is_some_and(|(was, is)| {
+                                is.iter().any(|index| {
+                                    was.binary_search_by_key(&index.as_u64(), Value::as_u64)
+                                        .is_err()
+                                })
                             })
-                        });
-                    if additional
+                    };
+                    if additional(run, now)
+                        || additional(&run["objects"], &now["objects"])
                         || (run["pass"] == true && now["pass"] != true)
                         || now["prefix"].as_u64() < run["prefix"].as_u64()
                         || (!failed(run) && failed(now))
@@ -408,6 +453,7 @@ fn summary(games: &Value, total: usize) -> Value {
         let mut built = 0;
         let mut faults = 0;
         let mut passed = 0;
+        let mut state_passed = 0;
         for game in games.as_object().unwrap().values() {
             let arm = if game[key].is_null() {
                 &game[key.trim_start_matches("assisted_")]
@@ -417,15 +463,43 @@ fn summary(games: &Value, total: usize) -> Value {
             built += usize::from(arm["built"] == true);
             if let Some(runs) = arm["runs"].as_object() {
                 faults += runs.values().filter(|r| failed(r)).count();
+                state_passed += runs
+                    .values()
+                    .filter(|r| {
+                        r["objects"]["mismatches"]
+                            .as_array()
+                            .is_some_and(Vec::is_empty)
+                    })
+                    .count();
                 passed += runs.values().filter(|r| r["pass"] == true).count();
             }
         }
-        scores[key] = json!({"built":built,"faults_or_timeouts":faults,"passed":passed,"total":total,"score":100.*passed as f64/total as f64});
+        scores[key] = json!({"built":built,"faults_or_timeouts":faults,"passed":passed,"object_state_passed":state_passed,"total":total,"score":100.*passed as f64/total as f64});
     }
     scores
 }
 
-fn measure(name: &str, path: &Path, scripts: &[PathBuf], options: &Options) -> Result<Value> {
+fn scripts_in(path: &Path) -> Result<Vec<PathBuf>> {
+    Ok(files(path)?
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "txt") && p.is_file())
+        .collect())
+}
+
+fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Result<Value> {
+    let mut scripts = common.to_vec();
+    let local = path.join("scripts");
+    if local.is_dir() {
+        for script in scripts_in(&local)? {
+            if common.iter().any(|p| p.file_name() == script.file_name()) {
+                return Err(format!("duplicate script {}", script.display()).into());
+            }
+            scripts.push(script);
+        }
+    }
+    if scripts.is_empty() {
+        return Err("no replay scripts".into());
+    }
     let out = options.output.join(name);
     let archive = out.join("archive");
     fs::create_dir_all(&archive)?;
@@ -437,22 +511,25 @@ fn measure(name: &str, path: &Path, scripts: &[PathBuf], options: &Options) -> R
         return Err(format!("{name}: expected one input story").into());
     };
     let story = open(input)?;
-    let original = replay(&story, &archive, scripts, options)?;
-    for (key, trace) in &original {
+    let mut paths = coverage::Paths::default();
+    let original = replay(&story, &archive, &scripts, options, &mut paths)?;
+    for (key, trace) in &original.traces {
         if trace.is_empty() || trace.iter().any(failed) {
             return Err(format!("{name}: invalid archive replay {key}").into());
         }
     }
-    let reference = hex(&Sha256::digest(serde_json::to_vec(&original)?));
+    let reference = hex(&Sha256::digest(serde_json::to_vec(&original.traces)?));
     let game = Game {
         path,
         out,
         story,
-        scripts,
+        scripts: &scripts,
         options,
         original,
+        paths,
     };
     let mut result = game.measure()?;
+    result["replays"] = json!(scripts.len() * options.seeds.len());
     result["reference"] = json!(reference);
     Ok(result)
 }
@@ -467,13 +544,9 @@ pub fn run(options: &Options) -> Result<bool> {
         return Err("duplicate seed".into());
     }
     let paths = files(&options.corpus)?;
-    let scripts: Vec<_> = paths
-        .iter()
-        .filter(|p| p.extension().is_some_and(|x| x == "txt") && p.is_file())
-        .cloned()
-        .collect();
+    let scripts = scripts_in(&options.corpus)?;
     let dirs: Vec<_> = paths.iter().filter(|p| p.is_dir()).collect();
-    if scripts.is_empty() || dirs.is_empty() {
+    if dirs.is_empty() {
         return Err("need input scripts and games".into());
     }
     let compiler = Command::new("timeout")
@@ -525,7 +598,13 @@ pub fn run(options: &Options) -> Result<bool> {
     })?;
     let games = Value::Object(games.into_iter().collect());
     let lost = regressions(&old, &games);
-    let scores = summary(&games, dirs.len() * scripts.len() * options.seeds.len());
+    let total = games
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|game| game["replays"].as_u64().unwrap() as usize)
+        .sum();
+    let scores = summary(&games, total);
     let report = json!({"config":config,"games":games,"summary":scores,"regressions":lost});
     fs::write(
         options.output.join("report.json"),
