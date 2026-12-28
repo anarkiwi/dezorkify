@@ -22,7 +22,7 @@ for operation in facts.at(0x4b8c) {
 
 ## Choices
 
-* **The pass writes the file**, from the attributes that it has set, with the JSON writer of LLVM. A command that reads the text would have to follow how MLIR prints, and to read text of which nearly all is repeated.
+* **The pass writes the file**, from the cached solver result, with the JSON writer of LLVM. A command that reads the text would have to follow how MLIR prints, and to read text of which nearly all is repeated.
 * **JSON**, as what the other commands print. LLVM and `serde_json` have it, so neither side has a parser or a writer of its own. What makes it compact is that nothing is there twice: equal needs, values and facts have one entry in a table, and a global has an entry only where it changes.
 * **The reader** takes memory in proportion to the file. It checks each number that names something before it is used.
 

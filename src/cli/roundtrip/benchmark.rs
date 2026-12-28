@@ -24,8 +24,8 @@ pub(super) fn errors(log: &str) -> BTreeMap<&str, usize> {
     counts
 }
 
-fn exact(game: &Value) -> bool {
-    let r = &game["recovered"];
+fn exact(game: &Value, arm: &str) -> bool {
+    let r = &game[arm];
     r["built"] == true
         && r["runs"].as_object().is_some_and(|runs| {
             !runs.is_empty()
@@ -74,7 +74,7 @@ struct Totals {
     exact: usize,
 }
 
-pub(super) fn report(games: &Value, baseline: &Value) -> Value {
+pub(super) fn report(games: &Value, baseline: &Value, arm: &str) -> Value {
     let mut total = Totals::default();
     let mut versions = BTreeMap::<String, Totals>::new();
     let mut compilers = BTreeMap::<&str, Totals>::new();
@@ -83,8 +83,8 @@ pub(super) fn report(games: &Value, baseline: &Value) -> Value {
     let mut gained = vec![];
     let mut lost = vec![];
     for (name, game) in games.as_object().unwrap() {
-        let r = &game["recovered"];
-        let success = exact(game);
+        let r = &game[arm];
+        let success = exact(game, arm);
         let version = game["version"]
             .as_u64()
             .map_or_else(|| "unknown".to_string(), |v| v.to_string());
@@ -109,7 +109,7 @@ pub(super) fn report(games: &Value, baseline: &Value) -> Value {
                 *causes.entry(cause).or_default() += 1;
             }
         }
-        if !baseline[name].is_null() && exact(&baseline[name]) != success {
+        if !baseline[name].is_null() && exact(&baseline[name], "recovered") != success {
             if success {
                 gained.push(name);
             } else {
@@ -132,10 +132,10 @@ mod tests {
         bad["recovered"]["runs"]["a"]["objects"]["mismatches"] = json!([1]);
         let mut partial = good.clone();
         partial["replays"] = json!(2);
-        assert!(!exact(&partial));
+        assert!(!exact(&partial, "recovered"));
         let old = json!({"a":good,"b":bad});
         let new = json!({"a":bad,"b":good,"c":{"recovered":{"diagnostics":errors("[error MDL0440] twice\n[error MDL0440] more")}}});
-        let result = report(&new, &old);
+        let result = report(&new, &old, "recovered");
         assert_eq!(result["gained"], json!(["b"]));
         assert_eq!(result["lost"], json!(["a"]));
         assert_eq!(result["versions"]["5"]["exact"], 1);

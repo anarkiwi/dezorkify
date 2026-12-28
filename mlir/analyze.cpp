@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "access.h"
 #include "any.h"
 #include "basis.h"
 #include "ends.h"
@@ -29,6 +30,7 @@
 #include "mlir/Transforms/Passes.h"
 #include "objects.h"
 #include "roles.h"
+#include "solution.h"
 #include "z.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -47,6 +49,7 @@
 
 using namespace mlir;
 using z::Any;
+using z::Solution;
 
 namespace {
 
@@ -136,14 +139,7 @@ struct Known : Tracked {
   Any value() const { return run.value_or(any); }
 };
 
-/// Addresses that an access goes to. `step` is the distance between them, and
-/// each has `width` bytes.
-struct Span {
-  int low, high, step, width;
-  int last() const { return high + width - 1; }
-  using Key = std::tuple<int, int, int, int>;
-  Key key() const { return {low, high, step, width}; }
-};
+using z::Span;
 
 /// The cells of dynamic memory that reached code reads.
 struct Cells : Tracked {
@@ -660,8 +656,8 @@ public:
   /// returns whether it has to see the rest of a block that no run goes on in.
   void tell(const z::Ends &tables,
             function_ref<bool(Operation &, const z::Facts &)> act);
-  /// Write that to the operations.
-  void annotate(const z::Ends &tables);
+  /// Preserve final facts for dependent analyses.
+  void collect(const z::Ends &tables, Solution &solution);
   /// The assumptions of what was told.
   ArrayAttr assumptions();
   const Strays &found() const { return strays; }
@@ -781,6 +777,7 @@ private:
   /// that, the variable is loose if it can be anything. Else all that read it
   /// can read the value.
   void assign(Operation *op, unsigned variable, Any value, bool sure = false) {
+    blockGlobal(variable);
     Version *to = nullptr;
     for (const Edge &link : links[op])
       if (link.to && link.to->variable == variable)
@@ -890,6 +887,7 @@ private:
   }
   /// Something writes anywhere.
   void forget(Operation *op) {
+    unknownMemory(true);
     clobber(op);
     set(&Program::shapeless);
     loseTables();
@@ -994,6 +992,26 @@ private:
   /// The bytes of globals that the text names by their numbers.
   llvm::BitVector named{MemoryBytes};
   bool writing = false;
+  z::Accesses *record = nullptr;
+  void observe(Operation *op, const Span &where) {
+    if (!record)
+      return;
+    if (where.width == 2 && isa<z::Loadw, z::Prop, z::Get>(op))
+      record->words.emplace_back(op, where);
+    else
+      where.mark(record->blocked);
+  }
+  void blockGlobal(unsigned variable) {
+    if (record && variable >= FirstGlobal) {
+      unsigned at = globals + 2 * (variable - FirstGlobal);
+      if (at + 2 <= MemoryBytes)
+        record->blocked.set(at, at + 2);
+    }
+  }
+  void unknownMemory(bool write) {
+    if (record)
+      record->blocked.set(0, write ? dynamicEnd : MemoryBytes);
+  }
   DenseMap<Any, Attribute> facts;
   llvm::SmallSetVector<StringRef, 8> used;
   /// What is told of an operation.
@@ -1903,14 +1921,21 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
            defer();
   };
   if (!base->many.empty() && index->low == index->high)
-    if (Any exact = fixedWords(base, index->low, width))
+    if (Any exact = fixedWords(base, index->low, width)) {
+      if (record)
+        for (int start : base->all()) {
+          int at = uint16_t(start + width * index->low);
+          observe(op, {at, at, 0, width});
+        }
       return exact;
+    }
   if (auto inside = inTables(op, base, index, width)) {
     if (llvm::any_of(inside->parts, [&](const Part &part) {
           return deferRead(part.span, part.from);
         }))
       return nullptr;
     for (const Part &part : inside->parts) {
+      observe(op, part.span);
       Any found = content(op, part.span, part.from);
       made = sets.join(made, found ? found : other);
     }
@@ -1930,6 +1955,7 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       int address = uint16_t(base->low + width * index->low);
       int from = address - globals;
       if (width == 2 && from % 2 == 0 && isGlobal(address)) {
+        observe(op, {address, address, 0, 2});
         made = sets.join(made, valueOf(op, FirstGlobal + from / 2));
         return;
       }
@@ -1941,6 +1967,10 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       waits = true;
       return;
     }
+    if (where)
+      observe(op, *where);
+    else
+      unknownMemory(false);
     Any found = where ? content(op, *where, table) : nullptr;
     rests |= found && where->low < dynamicEnd;
     made = sets.join(made, found ? found : other);
@@ -2254,8 +2284,7 @@ Any Analyzer::table(Operation *op, const Span &span, Any from) {
   bool changed = isNew || owners != place->second;
   place->second = owners;
   if (isNew)
-    for (int at = span.low; at <= span.high; at += std::max(span.step, 1))
-      cells.bytes.set(at, at + span.width);
+    span.mark(cells.bytes);
   if (changed)
     spread.clear();
   change(cells, changed);
@@ -2264,6 +2293,8 @@ Any Analyzer::table(Operation *op, const Span &span, Any from) {
 
 /// Write to some cells of a span.
 void Analyzer::write(const Span &span, Any value) {
+  if (record)
+    span.mark(record->blocked);
   read(cells);
   if (cells.bytes.find_first_in(span.low, span.last() + 1) < 0)
     return;
@@ -2292,6 +2323,14 @@ void Analyzer::write(const Span &span, Any value) {
 /// Write to any cell that is read through an address that a base comes from.
 /// All others are assumed to be apart.
 void Analyzer::writeFrom(Operation *op, Any from) {
+  if (record) {
+    if (!from || from->low < z::DataOf || !*objects)
+      unknownMemory(true);
+    else
+      for (int n : from->few)
+        for (auto part : objects->data(n - z::DataOf))
+          record->blocked.set(part.address, part.address + part.size);
+  }
   bool known = from && from != sets.anywhere;
   if (!assume(op, known ? Bounds : Named))
     return write({0, UINT16_MAX, 1, 1}, sets.all);
@@ -2316,8 +2355,8 @@ void Analyzer::writeFrom(Operation *op, Any from) {
   llvm::BitVector bytes(MemoryBytes);
   for (auto &[key, owners] : cells.spans) {
     auto [low, high, step, width] = key;
-    for (int at = low; at <= high && shares(owners); at += std::max(step, 1))
-      bytes.set(at, at + width);
+    if (shares(owners))
+      Span{low, high, step, width}.mark(bytes);
   }
   for (auto &[key, owners] : cells.spans) {
     auto [low, high, step, width] = key;
@@ -2971,6 +3010,7 @@ void Analyzer::system(z::Sys op) {
            [&](Any base, Any) { toMemory |= !staysApart(op, base); });
     if (toMemory) {
       set(&Program::printsToMemory);
+      unknownMemory(true);
       loseTables();
     } else if (operand(0)->contains(3)) {
       note(written, op, 1, operand(1)->from);
@@ -3026,6 +3066,15 @@ bool Analyzer::act(Operation *op) {
     in.push_back(at(operand));
   if (llvm::is_contained(in, nullptr))
     return false;
+  if (record && isa<z::Prop, z::Setprop>(op)) {
+    if (!*objects || program.shapeless)
+      unknownMemory(true);
+    else
+      for (auto cell : objects->within(0, MemoryBytes - 1))
+        if (in[1]->contains(cell.number) &&
+            (!cell.object || in[0]->contains(cell.object)))
+          observe(op, {cell.address, cell.address, 0, cell.size});
+  }
   auto other = [&] {
     for (Value value : op->getResults()) {
       Any any = anyOf(value.getType());
@@ -3050,6 +3099,9 @@ bool Analyzer::act(Operation *op) {
         return true;
       })
       .Case([&](z::Get op) {
+        int at = globals + 2 * (op.getVariable() - FirstGlobal);
+        if (at >= 0 && at + 1 < MemoryBytes)
+          observe(op, {at, at, 0, 2});
         name(&Program::variables, int(op.getVariable()));
         Version *version = links[op].front().from;
         for (Version *from : {version, stray[op.getVariable()]}) {
@@ -3068,10 +3120,14 @@ bool Analyzer::act(Operation *op) {
         return true;
       })
       .Case([&](z::Getvar op) {
+        if (record && in[0]->few.empty())
+          record->blocked.set(globals,
+                              std::min(globals + GlobalBytes, MemoryBytes));
         name(&Program::variables, in[0]->few);
         Any made = in[0]->few.empty() ? sets.all : nullptr;
         for (int number : in[0]->few) {
           unsigned n = uint8_t(number);
+          blockGlobal(n);
           made = sets.join(made, n ? valueOf(op, n) : sets.all);
         }
         give(op.getValue(), made);
@@ -3111,6 +3167,19 @@ bool Analyzer::act(Operation *op) {
         if (!known || most >= 0)
           accesses[op] = {in[1], known ? sets.range(0, most, 1) : sets.all,
                           isOpen(op)};
+        if (record && (!known || in[2]->high)) {
+          int width = (in[3]->high & 128) ? 2 : 1;
+          int stride = in[3]->high & 127;
+          auto area =
+              known ? span(in[1],
+                           sets.range(0, (in[2]->high - 1) * stride, stride), 1)
+                    : std::nullopt;
+          if (area && area->high + width <= MemoryBytes) {
+            area->width = width;
+            area->mark(record->blocked);
+          } else
+            unknownMemory(false);
+        }
         other();
         return true;
       })
@@ -3137,6 +3206,8 @@ bool Analyzer::act(Operation *op) {
         Any to = sets.without(in[1], 0);
         if (in[1]->contains(0))
           write(0, in[0], !to);
+        if (to && open)
+          unknownMemory(false);
         if (to)
           write(1, to, to == in[1]);
         return true;
@@ -3432,62 +3503,47 @@ ArrayAttr Analyzer::assumptions() {
   return ArrayAttr::get(module.getContext(), all);
 }
 
-void Analyzer::annotate(const z::Ends &tables) {
+void Analyzer::collect(const z::Ends &tables, Solution &solution) {
+  record = &solution.memory;
   Builder builder(module.getContext());
   if (!program.lost)
     tell(tables, [&](Operation &op, const z::Facts &told) {
+      NamedAttrList attrs;
       if (!told.globals.empty())
-        op.setAttr("z.globals", builder.getArrayAttr(told.globals));
+        attrs.append("z.globals", builder.getArrayAttr(told.globals));
       if (!told.live) {
-        op.setAttr("z.never", builder.getUnitAttr());
+        attrs.append("z.never", builder.getUnitAttr());
+        solution.put(&op, attrs);
         return false;
       }
       auto write = [&](StringRef name, ArrayRef<Attribute> all) {
         if (!llvm::all_of(all, llvm::IsaPred<UnitAttr>))
-          op.setAttr(name, builder.getArrayAttr(all));
+          attrs.append(name, builder.getArrayAttr(all));
       };
       if (!isa<arith::ConstantOp>(op)) {
         write("z.in", told.in);
         write("z.out", told.out);
       }
-      if (auto dispatch = dyn_cast<z::Dispatch>(op)) {
-        dispatch.setTargetsAttr(builder.getArrayAttr(told.targets));
-        dispatch.setComplete(told.complete);
-      }
+      if (told.complete)
+        attrs.append("targets", builder.getArrayAttr(told.targets));
       for (auto [name, all] : {std::pair("z.ends", &within),
                                {"z.assumes", &reasons},
                                {"z.from", &origins},
                                {"z.apart", &written}})
         if (!all->empty())
-          op.setAttr(name, builder.getArrayAttr(*all));
+          attrs.append(name, builder.getArrayAttr(*all));
+      solution.put(&op, attrs);
       return true;
     });
-  module->setAttr("z.assumes", assumptions());
+  record = nullptr;
+  NamedAttrList attrs;
+  attrs.append("z.assumes", assumptions());
+  solution.put(module, attrs);
 }
 
 //===----------------------------------------------------------------------===//
 // The pass
 //===----------------------------------------------------------------------===//
-
-/// Remove facts before comparing operations or solving under new assumptions.
-/// Unreachable instructions and unconstrained results receive no annotation.
-static void clearFacts(ModuleOp module) {
-  auto empty = ArrayAttr::get(module.getContext(), {});
-  module.walk([&](Operation *op) {
-    for (NamedAttribute attr : op->getDiscardableAttrDictionary()) {
-      StringRef key = attr.getName().getValue();
-      if (llvm::is_contained({"z.in", "z.out", "z.globals", "z.never", "z.from",
-                              "z.apart", "z.ends", "z.assumes", "z.needs",
-                              "z.needs_globals", "z.without"},
-                             key))
-        op->removeDiscardableAttr(attr.getName());
-    }
-    if (auto dispatch = dyn_cast<z::Dispatch>(op)) {
-      dispatch.setTargetsAttr(empty);
-      dispatch.setComplete(false);
-    }
-  });
-}
 
 /// Keep the standalone pass and the recovery pipeline on the same options.
 template <class Base> struct Settings : Base {
@@ -3503,7 +3559,13 @@ template <class Base> struct Settings : Base {
     leaveOut = options.leaveOut.getValue();
     trace = options.trace.getValue();
   }
-  LogicalResult writeFacts(ModuleOp module, const z::Roles *roles = nullptr) {
+  LogicalResult emit(ModuleOp module, const Solution &solution,
+                     const z::Roles *roles = nullptr) {
+    unsigned changed = solution.annotate(module);
+    if (trace)
+      llvm::errs() << "z-analyze changed=" << changed << "\n";
+    if (facts.empty())
+      return success();
     z::Told told{{},
                  {open.begin(), open.end()},
                  globals,
@@ -3514,7 +3576,7 @@ template <class Base> struct Settings : Base {
         told.assumed.push_back(name);
     llvm::sort(told.assumed);
     llvm::sort(told.open);
-    return z::writeFacts(module, facts, told);
+    return z::writeFacts(module, facts, told, solution);
   }
 
   typename Base::template ListOption<std::string> assumed{
@@ -3558,29 +3620,24 @@ struct Recovery : Settings<PassPipelineOptions<Recovery>> {
   }
 };
 
-/// The result lives on the module. A preserved key certifies which inputs
-/// produced it. A pass that changes the program invalidates this analysis.
-struct Solution {
-  explicit Solution(ModuleOp) {}
-  using Key = std::tuple<SmallVector<std::string>, SmallVector<unsigned>, bool,
-                         bool, bool, bool, std::string>;
-  Key key;
-};
-
 struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Analyze)
 
   Analyze() = default;
-  using Settings::Settings;
-  Analyze(const Analyze &other) : Settings(other) {}
+  explicit Analyze(const Recovery &options)
+      : Settings(options), deferExport(true) {}
+  Analyze(const Analyze &other)
+      : Settings(other), deferExport(other.deferExport) {}
+  bool deferExport = false;
 
   StringRef getArgument() const final { return "z-analyze"; }
   StringRef getDescription() const final {
     return "Find what the values and globals of a story can be";
   }
 
-  /// Write the facts to a module, and what each needs.
-  LogicalResult analyze(ModuleOp module, const Options &options) {
+  /// Solve the coupled worklist and compute the basis on the completed run.
+  LogicalResult analyze(ModuleOp module, const Options &options,
+                        Solution &solution) {
     // A write that only the analysis finds has no place in the order of the
     // run that finds it, so the next one has the places.
     Strays strays;
@@ -3644,17 +3701,18 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
       if (!leaveOut.empty()) {
         if (failed(goOn(analyzer, assumedWithout(options, leaveOut))))
           return failure();
-        analyzer.annotate(leaveOut == "ALL" || leaveOut == Next ? z::Ends()
-                                                                : *ends);
+        analyzer.collect(leaveOut == "ALL" || leaveOut == Next ? z::Ends()
+                                                               : *ends,
+                         solution);
         return success();
       }
       if (!basis) {
-        analyzer.annotate(*ends);
+        analyzer.collect(*ends, solution);
         return check(analyzer);
       }
       const State state = analyzer.state();
-      analyzer.annotate(*ends);
-      return findNeeds(module, options, analyzer, state, *ends);
+      analyzer.collect(*ends, solution);
+      return findNeeds(module, options, analyzer, state, *ends, solution);
     }
   }
 
@@ -3683,11 +3741,11 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
   /// and without all but `FOUND`.
   LogicalResult findNeeds(ModuleOp module, const Options &options,
                           Analyzer &analyzer, const State &state,
-                          const z::Ends &ends) {
+                          const z::Ends &ends, Solution &solution) {
     auto name = [&](StringRef what) {
       return StringAttr::get(&getContext(), what);
     };
-    auto used = module->getAttrOfType<ArrayAttr>("z.assumes");
+    auto used = solution.get<ArrayAttr>(module, "z.assumes");
     // Then nothing is known.
     if (used.empty())
       return success();
@@ -3695,7 +3753,7 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
     for (auto [place, what] : llvm::enumerate(z::Assumptions))
       if (llvm::is_contained(used, name(what)))
         runs.push_back({int8_t(1 << place), what});
-    z::Needs needs(module);
+    z::Needs needs(module, solution);
     SmallVector<NamedAttribute> all;
     for (auto [bit, what] : runs) {
       analyzer.restore(state);
@@ -3714,7 +3772,9 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
     }
     auto least = cast<ArrayAttr>(all.front().getValue());
     needs.write(llvm::is_contained(least, name(Found)));
-    module->setAttr("z.without", DictionaryAttr::get(&getContext(), all));
+    NamedAttrList attrs(solution.lookup(module));
+    attrs.append("z.without", DictionaryAttr::get(&getContext(), all));
+    solution.put(module, attrs);
     return success();
   }
 
@@ -3733,35 +3793,24 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
                       basis,
                       closed,
                       leaveOut};
-    if (auto solved = getCachedAnalysis<Solution>();
-        solved && solved->get().key == key) {
+    auto cached = getCachedAnalysis<Solution>();
+    if (cached && cached->get().key == key) {
       if (trace)
         llvm::errs()
             << "z-analyze solution=reused solves=0 visits=0 changed=0\n";
-      if (!facts.empty() && failed(writeFacts(module)))
-        signalPassFailure();
       markAllAnalysesPreserved();
-      return;
+    } else {
+      Solution fresh(module);
+      if (failed(analyze(module, options, fresh))) {
+        signalPassFailure();
+        return;
+      }
+      fresh.key = std::move(key);
+      getAnalysis<Solution>() = std::move(fresh);
+      markAnalysesPreserved<DominanceInfo, Structure, Solution>();
     }
-    SmallVector<std::pair<Operation *, DictionaryAttr>> before;
-    if (trace)
-      module.walk([&](Operation *op) {
-        before.emplace_back(op, op->getAttrDictionary());
-      });
-    clearFacts(module);
-    if (failed(analyze(module, options)) ||
-        (!facts.empty() && failed(writeFacts(module)))) {
+    if (!deferExport && failed(emit(module, getAnalysis<Solution>())))
       signalPassFailure();
-      return;
-    }
-    if (trace) {
-      auto changed = llvm::count_if(before, [](const auto &entry) {
-        return entry.first->getAttrDictionary() != entry.second;
-      });
-      llvm::errs() << "z-analyze changed=" << changed << "\n";
-    }
-    getAnalysis<Solution>().key = std::move(key);
-    markAnalysesPreserved<DominanceInfo, Structure, Solution>();
   }
 };
 
@@ -3790,7 +3839,7 @@ struct Prepare : PassWrapper<Prepare, OperationPass<ModuleOp>> {
   OpPassManager pipeline{ModuleOp::getOperationName()};
 };
 
-/// Replacing solver annotations invalidates the cached roles.
+/// Export reads the same solution as the backward analysis.
 struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Export)
 
@@ -3800,14 +3849,17 @@ struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
   Export(const Export &other) : Settings(other) {}
 
   void runOnOperation() override {
-    bool cached = getCachedAnalysis<z::Roles>().has_value();
-    const auto &roles = getAnalysis<z::Roles>();
-    if (trace)
-      llvm::errs() << "z-recover roles=" << (cached ? "reused" : "new")
-                   << " words=" << roles.words.size()
-                   << " conflicts=" << roles.conflicts
-                   << " visits=" << (cached ? 0 : roles.visits) << "\n";
-    if (failed(writeFacts(getOperation(), &roles)))
+    const z::Roles *roles = nullptr;
+    if (!facts.empty()) {
+      bool cached = getCachedAnalysis<z::Roles>().has_value();
+      roles = &getAnalysis<z::Roles>();
+      if (trace)
+        llvm::errs() << "z-recover roles=" << (cached ? "reused" : "new")
+                     << " words=" << roles->words.size()
+                     << " conflicts=" << roles->conflicts
+                     << " visits=" << (cached ? 0 : roles->visits) << "\n";
+    }
+    if (failed(emit(getOperation(), getAnalysis<Solution>(), roles)))
       signalPassFailure();
     markAllAnalysesPreserved();
   }
@@ -3822,7 +3874,6 @@ void z::registerAnalysis() {
       [](OpPassManager &pm, const Recovery &options) {
         pm.addPass(std::make_unique<Prepare>());
         pm.addPass(std::make_unique<Analyze>(options));
-        if (!options.facts.empty())
-          pm.addPass(std::make_unique<Export>(options));
+        pm.addPass(std::make_unique<Export>(options));
       });
 }

@@ -1,8 +1,8 @@
 //! Compare relocation choices at original word addresses.
 use super::{Symbols, quote, symbol};
-use crate::{Disassembly, Facts, Initializer, Needs, Op, Role, Story};
+use crate::{Disassembly, Facts, Initializer, Needs, Role, Story};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 struct Site<'a> {
     init: &'a Initializer,
@@ -25,79 +25,9 @@ impl<'a> Evidence<'a> {
         let Some((facts, apply)) = input else {
             return Ok(Self::default());
         };
-        let routines: BTreeMap<_, _> = found.routines.iter().map(|r| (r.address, r)).collect();
-        let lifted: BTreeSet<_> = facts.operations().map(|op| op.routine).collect();
-        if facts.about.dezorkify != env!("CARGO_PKG_VERSION")
-            || facts.about.story.sha256 != found.sha256
-            || routines.keys().copied().ne(lifted)
-        {
-            return Err("facts do not match this lift".into());
-        }
-        let code = crate::pcode::instructions(found);
-        let mut paths = BTreeMap::new();
+        let arity = facts.checked_arities(found)?;
         let mut sites = BTreeMap::new();
-        let trusted = facts.about.unknown.is_empty() && facts.about.options.open.is_empty();
-        let basic = |names: &[String]| {
-            names
-                .iter()
-                .all(|a| matches!(a.as_str(), "LEGAL" | "FOUND"))
-        };
-        let proven = |n: &Needs| n.proven && n.others.is_empty() && basic(&n.assumptions);
-        let mut arity = BTreeMap::<u32, usize>::new();
-        for op in facts
-            .operations()
-            .filter(|op| op.name() == "z.dispatch" && !op.never())
-        {
-            let Some(targets) = op.targets() else {
-                continue;
-            };
-            if !trusted
-                || !op
-                    .needs()
-                    .map_or_else(|| basic(&facts.about.assumes), proven)
-            {
-                continue;
-            }
-            let reachable = paths
-                .entry(op.routine)
-                .or_insert_with(|| crate::pcode::reachable(&code, routines[&op.routine].entry));
-            let Some(call) = code.get(&op.pc).filter(|_| reachable.contains(&op.pc)) else {
-                return Err(format!("invalid dispatch at {:x}", op.pc));
-            };
-            // Timed input dispatches its interrupt routine without arguments.
-            if call.routine_place() != Some(0) {
-                continue;
-            }
-            let arguments = call.operands().len().saturating_sub(1);
-            for &target in targets {
-                if arguments > 0
-                    && let Some(routine) = routines.get(&Some(target))
-                    && routine.entry != found.initial_pc
-                    && arguments > routine.locals.len()
-                {
-                    let count = arity.entry(target).or_default();
-                    *count = (*count).max(arguments);
-                }
-            }
-        }
         for (init, needs) in facts.initializers() {
-            for src in &init.sources {
-                let reachable = paths.entry(src.routine).or_insert_with(|| {
-                    crate::pcode::reachable(&code, routines[&src.routine].entry)
-                });
-                if !reachable.contains(&src.pc)
-                    || !matches!(
-                        (src.name.as_str(), code.get(&src.pc).map(|i| i.op)),
-                        (
-                            "z.loadw",
-                            Some(Op::Loadw | Op::Pull | Op::PushStack | Op::PopStack)
-                        ) | ("z.prop", Some(Op::GetProp))
-                            | ("z.get", Some(_))
-                    )
-                {
-                    return Err(format!("invalid role source at {:x}", src.pc));
-                }
-            }
             sites.insert(
                 init.address,
                 Site {
@@ -105,7 +35,7 @@ impl<'a> Evidence<'a> {
                     needs,
                     original: None,
                     candidate: None,
-                    proven: trusted && needs.is_some_and(proven),
+                    proven: needs.is_some() && facts.proven(needs),
                 },
             );
         }

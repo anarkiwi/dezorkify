@@ -426,8 +426,8 @@ impl Game<'_> {
             let file = dir.join(format!("{}.json", found.sha256));
             let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let facts = crate::Facts::read(&bytes, &self.story)?;
-            game["facts_recovered"] = self.build(
-                "facts_recovered",
+            game[FACTS] = self.build(
+                FACTS,
                 Some((&facts, &game["recovered"])),
                 &found,
                 false,
@@ -458,27 +458,35 @@ impl Game<'_> {
     }
 }
 
+const ARMS: &[&str] = &[
+    "control",
+    "recovered",
+    "assisted_control",
+    "assisted_recovered",
+    "relaxed",
+];
+const FACTS: &str = "facts_recovered";
+
 fn regressions(old: &Value, new: &Value) -> Vec<String> {
+    compare_arms(old, new, ARMS)
+}
+
+fn compare_arms(old: &Value, new: &Value, arms: &[&str]) -> Vec<String> {
     let mut lost = vec![];
     for (game, before) in old.as_object().unwrap() {
         let after = &new[game];
         if before["archive_error"].is_null() && before["reference"] != after["reference"] {
             lost.push(format!("{game} archive replay changed"));
         }
-        for arm in [
-            "control",
-            "recovered",
-            "assisted_control",
-            "assisted_recovered",
-            "relaxed",
-        ] {
+        for &key in arms {
+            let arm = if key == FACTS { "recovered" } else { key };
             let a = &before[arm];
             let b = if arm == "relaxed" && after["recovered"]["built"] == true {
                 &after["recovered"]
-            } else if after[arm].is_null() {
-                &after[arm.trim_start_matches("assisted_")]
+            } else if after[key].is_null() {
+                &after[key.trim_start_matches("assisted_")]
             } else {
-                &after[arm]
+                &after[key]
             };
             if a["routines"].is_number() && b["routines"].is_null() {
                 lost.push(format!("{game} {arm} emission"));
@@ -534,46 +542,43 @@ fn failed(run: &Value) -> bool {
 }
 
 fn summary(games: &Value, total: usize) -> Value {
-    let mut scores = json!({});
-    for key in [
-        "control",
-        "recovered",
-        "assisted_control",
-        "assisted_recovered",
-        "relaxed",
-    ] {
-        let mut emitted = 0;
-        let mut built = 0;
-        let mut faults = 0;
-        let mut passed = 0;
-        let mut state_passed = 0;
-        for game in games.as_object().unwrap().values() {
-            let arm = if game[key].is_null() {
-                &game[key.trim_start_matches("assisted_")]
-            } else {
-                &game[key]
-            };
-            emitted += usize::from(arm["routines"].is_number());
-            built += usize::from(arm["built"] == true);
-            if let Some(runs) = arm["runs"].as_object() {
-                faults += runs.values().filter(|r| failed(r)).count();
-                state_passed += runs
-                    .values()
-                    .filter(|r| {
-                        r["objects"]["mismatches"]
-                            .as_array()
-                            .is_some_and(Vec::is_empty)
-                    })
-                    .count();
-                passed += runs.values().filter(|r| r["pass"] == true).count();
-            }
-        }
-        scores[key] = json!({"built":built,"faults_or_timeouts":faults,"passed":passed,"object_state_passed":state_passed,"total":total,"score":100.*passed as f64/total as f64});
-        if key.ends_with("recovered") {
-            scores[key]["emitted"] = json!(emitted);
+    ARMS.iter()
+        .map(|&key| (key.to_owned(), score(games, total, key)))
+        .collect()
+}
+
+fn score(games: &Value, total: usize, key: &str) -> Value {
+    let mut emitted = 0;
+    let mut built = 0;
+    let mut faults = 0;
+    let mut passed = 0;
+    let mut state_passed = 0;
+    for game in games.as_object().unwrap().values() {
+        let arm = if game[key].is_null() {
+            &game[key.trim_start_matches("assisted_")]
+        } else {
+            &game[key]
+        };
+        emitted += usize::from(arm["routines"].is_number());
+        built += usize::from(arm["built"] == true);
+        if let Some(runs) = arm["runs"].as_object() {
+            faults += runs.values().filter(|r| failed(r)).count();
+            state_passed += runs
+                .values()
+                .filter(|r| {
+                    r["objects"]["mismatches"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                })
+                .count();
+            passed += runs.values().filter(|r| r["pass"] == true).count();
         }
     }
-    scores
+    let mut score = json!({"built":built,"faults_or_timeouts":faults,"passed":passed,"object_state_passed":state_passed,"total":total,"score":100.*passed as f64/total as f64});
+    if key.ends_with("recovered") {
+        score["emitted"] = json!(emitted);
+    }
+    score
 }
 
 fn scripts_in(path: &Path) -> Result<Vec<PathBuf>> {
@@ -672,7 +677,7 @@ pub fn run(options: &Options) -> Result<bool> {
         config["stories_only"] = json!(true);
     }
     let old = if let Some(file) = &options.baseline {
-        let data: Value = serde_json::from_slice(&fs::read(file)?)?;
+        let mut data: Value = serde_json::from_slice(&fs::read(file)?)?;
         if data["config"] != config
             || data["games"]
                 .as_object()
@@ -680,7 +685,7 @@ pub fn run(options: &Options) -> Result<bool> {
         {
             return Err("incompatible baseline".into());
         }
-        data["games"].clone()
+        data["games"].take()
     } else {
         json!({})
     };
@@ -711,7 +716,7 @@ pub fn run(options: &Options) -> Result<bool> {
             .collect::<std::result::Result<BTreeMap<_, _>, _>>()
     })?;
     let games = Value::Object(games.into_iter().collect());
-    let benchmark = benchmark::report(&games, &old);
+    let benchmark = benchmark::report(&games, &old, "recovered");
     let mut lost = regressions(&old, &games);
     for name in benchmark["lost"].as_array().unwrap() {
         lost.push(format!("{} lost exact recovery", name.as_str().unwrap()));
@@ -748,20 +753,13 @@ pub fn run(options: &Options) -> Result<bool> {
         scores["archive"] =
             json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
     }
-    let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"games":games,"summary":scores,"regressions":lost,"benchmark":benchmark});
+    let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"benchmark":benchmark});
     if options.facts_dir.is_some() {
-        let mut trial = games.clone();
-        for game in trial.as_object_mut().unwrap().values_mut() {
-            if !game["facts_recovered"].is_null() {
-                game["recovered"] = game["facts_recovered"].take();
-            }
-        }
         report["apply_facts"] = json!(options.apply_facts);
-        report["facts_benchmark"] = benchmark::report(&trial, &games);
-        scores["facts_recovered"] = summary(&trial, total)["recovered"].take();
-        report["summary"] = scores.clone();
+        report["facts_benchmark"] = benchmark::report(&games, &games, FACTS);
+        scores[FACTS] = score(&games, total, FACTS);
         lost.extend(
-            regressions(&games, &trial)
+            compare_arms(&games, &games, &[FACTS])
                 .into_iter()
                 .map(|r| format!("facts {r}")),
         );
@@ -771,8 +769,10 @@ pub fn run(options: &Options) -> Result<bool> {
                 name.as_str().unwrap()
             ));
         }
-        report["regressions"] = json!(lost);
     }
+    report["games"] = games;
+    report["regressions"] = json!(lost);
+    report["summary"] = scores;
     fs::write(
         options.output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,
@@ -780,7 +780,7 @@ pub fn run(options: &Options) -> Result<bool> {
     writeln!(
         std::io::stdout(),
         "{}",
-        serde_json::to_string_pretty(&scores)?
+        serde_json::to_string_pretty(&report["summary"])?
     )?;
     for item in &lost {
         eprintln!("regression: {item}");
@@ -882,6 +882,26 @@ mod tests {
         assert_eq!(regressions(&fixed, &patched), ["game recovered build"]);
         let regression = json!({"game":{"recovered":failed,"relaxed":failed}});
         assert_eq!(regressions(&patched, &regression), ["game relaxed build"]);
+    }
+
+    #[test]
+    fn facts_compete_only_with_the_automatic_arm() {
+        let good = json!({"built":true,"routines":1,"runs":{"a":{"pass":true,"objects":{"mismatches":[]}}}});
+        let failed = json!({"built":false});
+        let games = json!({
+            "one":{"replays":1,"recovered":good,"facts_recovered":failed,"relaxed":good},
+            "two":{"replays":1,"recovered":failed,"facts_recovered":good,"assisted_recovered":good},
+            "three":{"replays":1,"recovered":good,"facts_recovered":good}
+        });
+        let result = benchmark::report(&games, &games, FACTS);
+        assert_eq!(result["gained"], json!(["two"]));
+        assert_eq!(result["lost"], json!(["one"]));
+        assert_eq!(result["total"]["exact"], 2);
+        assert_eq!(score(&games, 3, FACTS)["passed"], 2);
+        assert_eq!(
+            compare_arms(&games, &games, &[FACTS]),
+            ["one recovered emission", "one recovered build"]
+        );
     }
 
     #[test]

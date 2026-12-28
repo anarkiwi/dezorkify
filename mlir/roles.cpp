@@ -4,7 +4,8 @@
 #include "basis.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Matchers.h"
-#include "objects.h"
+#include "mlir/Pass/AnalysisManager.h"
+#include "solution.h"
 #include "z.h"
 
 using namespace mlir;
@@ -64,7 +65,7 @@ class Requirements {
 public:
   explicit Requirements(ModuleOp module) : symbols(module) {}
 
-  void visit(Operation *op) {
+  void visit(Operation *op, const z::Solution &solution) {
     if (auto br = dyn_cast<cf::BranchOp>(op))
       return pass(br.getDestOperands(), br.getDest()->getArguments());
     if (auto br = dyn_cast<cf::CondBranchOp>(op)) {
@@ -79,14 +80,14 @@ public:
     if (auto direct = dyn_cast<func::CallOp>(op))
       return call(op, direct.getCallee(), direct.getOperands());
     if (auto dispatch = dyn_cast<z::Dispatch>(op)) {
-      if (dispatch.getComplete() && !dispatch.getTargets().empty()) {
+      auto targets = solution.get<ArrayAttr>(op, "targets");
+      if (targets && !targets.empty()) {
         require(dispatch.getAddress(), Routine);
-        for (auto target :
-             dispatch.getTargets().getAsRange<FlatSymbolRefAttr>())
+        for (auto target : targets.getAsRange<FlatSymbolRefAttr>())
           call(op, target.getValue(), dispatch.getArguments());
         return;
       }
-      if (!dispatch.getComplete())
+      if (!targets)
         require(dispatch.getAddress(), Routine | Numeric);
     }
     if (isa<func::ReturnOp>(op))
@@ -133,250 +134,17 @@ public:
   unsigned get(Value v) const { return roles.lookup(v); }
 };
 
-Attribute fact(Operation *op, StringRef name, unsigned i) {
-  auto list = op->getAttrOfType<ArrayAttr>(name);
-  return list && i < list.size() ? list[i] : Attribute();
-}
-
-bool contains(Attribute attr, int16_t n) {
-  if (auto set = dyn_cast_if_present<z::NumbersAttr>(attr))
-    return llvm::binary_search(set.getNumbers(), n);
-  if (auto range = dyn_cast_if_present<z::RangeAttr>(attr))
-    return n >= range.getLow() && n <= range.getHigh() &&
-           (n - range.getLow()) % range.getStride() == 0;
-  return true;
-}
-
-/// Enumerate an exact set or strided range. An unknown index can be bounded
-/// by z.ends only when each possible base starts one of those tables.
-bool addresses(Operation *op, unsigned base, int width,
-               function_ref<void(unsigned)> visit) {
-  auto bases = dyn_cast_if_present<z::NumbersAttr>(fact(op, "z.in", base));
-  if (!bases)
-    return false;
-  auto index = fact(op, "z.in", base + 1);
-  auto indices = dyn_cast_if_present<z::NumbersAttr>(index);
-  auto range = dyn_cast_if_present<z::RangeAttr>(index);
-  auto ends = op->getAttrOfType<ArrayAttr>("z.ends");
-  // A product larger than the whole address space is covered by the
-  // enclosing span instead of visiting the same words repeatedly.
-  uint64_t count = indices          ? indices.getNumbers().size()
-                   : range && !ends ? 1 + (range.getHigh() - range.getLow()) /
-                                              range.getStride()
-                                    : 0;
-  if (count * bases.getNumbers().size() > 65536)
-    return false;
-  for (uint16_t start : bases.getNumbers()) {
-    if (indices) {
-      for (int i : indices.getNumbers())
-        visit(uint16_t(start + width * i));
-    } else if (ends) {
-      auto tables = ends.getAsRange<z::EndAttr>();
-      auto table = llvm::find_if(
-          tables, [&](auto end) { return end.getStart() == start; });
-      if (table == tables.end())
-        return false;
-      for (int at = start; at + width <= (*table).getEnd(); at += width)
-        if (contains(index, (at - start) / width))
-          visit(at);
-    } else if (range) {
-      for (int i = range.getLow(); i <= range.getHigh(); i += range.getStride())
-        visit(uint16_t(start + width * i));
-    } else {
-      return false;
-    }
-  }
-  return true;
-}
-
 struct Reads {
   unsigned roles = 0;
   SmallVector<Operation *, 1> sources;
 };
 
-/// Stores of either width and overlapping unaligned reads bar relocation.
-/// Readers that interpret an aligned word as a number are also blockers.
-class MemoryUses {
-  ArrayRef<char> bytes;
-  const Requirements &requirements;
-  unsigned dynamicEnd, globals;
-  z::Objects objects;
-  llvm::BitVector blocked{1 << 16};
-  DenseMap<unsigned, Reads> reads;
-
-  unsigned word(unsigned at) const {
-    return uint8_t(bytes[at]) * 256 + uint8_t(bytes[at + 1]);
-  }
-
-  void block(unsigned at, unsigned width) {
-    if (at < blocked.size())
-      blocked.set(at, at + std::min(width, blocked.size() - at));
-  }
-
-  // Unknown offsets still stay inside the tables named by the forward
-  // solver. A property owner denotes all data with that property number.
-  void unknown(Operation *op, unsigned i, bool write) {
-    auto ends = op->getAttrOfType<ArrayAttr>("z.ends");
-    auto owners = dyn_cast_if_present<z::NumbersAttr>(
-        fact(op, write ? "z.apart" : "z.from", i));
-    if (owners && objects)
-      for (int n : owners.getNumbers()) {
-        if (n <= z::DataOf || n > z::DataOf + objects.numbers()) {
-          if (!ends)
-            return block(0, write ? dynamicEnd : blocked.size());
-          continue;
-        }
-        for (auto part : objects.data(n - z::DataOf))
-          block(part.address, part.size);
-      }
-    if (ends)
-      for (auto end : ends.getAsRange<z::EndAttr>())
-        block(end.getStart(), end.getEnd() - end.getStart());
-    else if (!owners || !objects)
-      block(0, write ? dynamicEnd : blocked.size());
-  }
-
-  void span(Operation *op, unsigned index, unsigned length, bool write,
-            bool nullable = false) {
-    if (!length)
-      return;
-    auto bases = dyn_cast_if_present<z::NumbersAttr>(fact(op, "z.in", index));
-    if (!bases)
-      return unknown(op, index, write);
-    for (uint16_t start : bases.getNumbers())
-      if ((start || !nullable) && (!write || start < dynamicEnd))
-        block(start, write ? std::min(length, dynamicEnd - start) : length);
-  }
-
-  void load(Operation *op, unsigned at) {
-    if (at < 64 || at + 1 >= bytes.size())
-      return block(at, 2);
-    unsigned value = word(at);
-    if (value == 0 || value == 65535)
-      return block(at, 2);
-    unsigned roles = requirements.get(op->getResult(0));
-    if (roles & Numeric)
-      block(at, 2);
-    if (!(roles & Address))
-      return;
-    Attribute out = fact(op, "z.out", 0);
-    if (!out || isa<UnitAttr>(out) || !contains(out, value))
-      roles |= Numeric;
-    auto &entry = reads[at];
-    entry.roles |= roles;
-    if (entry.sources.empty() || entry.sources.back() != op)
-      entry.sources.push_back(op);
-  }
-
-public:
-  MemoryUses(ArrayRef<char> bytes, unsigned dynamicEnd,
-             const Requirements &requirements)
-      : bytes(bytes), requirements(requirements), dynamicEnd(dynamicEnd),
-        globals(word(12)), objects(bytes, bytes.front()) {}
-
-  void visit(Operation *op) {
-    if (isa<z::Loadw, z::Loadb, z::Storew, z::Storeb>(op)) {
-      bool write = isa<z::Storew, z::Storeb>(op);
-      unsigned width = isa<z::Loadw, z::Storew>(op) ? 2 : 1;
-      if (!addresses(op, write ? 1 : 0, width, [&](unsigned at) {
-            if (write || width == 1)
-              block(at, width);
-            else
-              load(op, at);
-          }))
-        unknown(op, write ? 1 : 0, write);
-    } else if (auto get = dyn_cast<z::Get>(op)) {
-      load(op, globals + 2 * (get.getVariable() - 16));
-    } else if (auto set = dyn_cast<z::Set>(op)) {
-      block(globals + 2 * (set.getVariable() - 16), 2);
-    } else if (isa<z::Getvar, z::Setvar>(op)) {
-      auto numbers = dyn_cast_if_present<z::NumbersAttr>(fact(op, "z.in", 0));
-      if (!numbers)
-        return block(globals, 480);
-      for (uint8_t n : numbers.getNumbers())
-        if (n >= 16)
-          block(globals + (n - 16) * 2, 2);
-    } else if (isa<z::Prop, z::Setprop>(op)) {
-      if (!objects)
-        return block(0, dynamicEnd);
-      Attribute ids = fact(op, "z.in", 0), numbers = fact(op, "z.in", 1);
-      for (auto cell : objects.within(0, bytes.size() - 1)) {
-        if (!contains(numbers, cell.number) ||
-            (cell.object && !contains(ids, cell.object)))
-          continue;
-        if (cell.size == 2 && isa<z::Prop>(op))
-          load(op, cell.address);
-        else
-          block(cell.address, cell.size);
-      }
-    } else if (isa<z::Line>(op)) {
-      // The one-byte lengths are mutable. A word of input takes four bytes.
-      span(op, 0, 2 + UINT8_MAX, true);
-      span(op, 1, 2 + 4 * UINT8_MAX, true, true);
-    } else if (isa<z::Copy>(op)) {
-      unsigned length = 1 << 15;
-      Attribute sizes = fact(op, "z.in", 2);
-      if (auto all = dyn_cast_if_present<z::NumbersAttr>(sizes))
-        length = std::max(std::abs(all.getNumbers().front()),
-                          std::abs(all.getNumbers().back()));
-      else if (auto range = dyn_cast_if_present<z::RangeAttr>(sizes))
-        length = std::max(std::abs(range.getLow()), std::abs(range.getHigh()));
-      span(op, 0, length, false);
-      span(op, 1, length, true, true);
-    } else if (isa<z::Scan>(op)) {
-      auto counts = dyn_cast_if_present<z::NumbersAttr>(fact(op, "z.in", 2));
-      auto forms = dyn_cast_if_present<z::NumbersAttr>(fact(op, "z.in", 3));
-      if (!counts || !forms)
-        return unknown(op, 1, false);
-      unsigned fields = 0, stride = 0;
-      for (uint16_t n : counts.getNumbers())
-        fields = std::max<unsigned>(fields, n);
-      for (int n : forms.getNumbers())
-        stride = std::max<unsigned>(stride, n & 127);
-      if (fields)
-        span(op, 1, (fields - 1) * stride + 2, false);
-    } else if (auto sys = dyn_cast<z::Sys>(op); sys && sys.getWrites()) {
-      StringRef name = sys.getName();
-      if (name == "get_cursor" || name == "read_mouse")
-        span(op, 0, name == "read_mouse" ? 8 : 4, true);
-      else if (name == "picture_data")
-        span(op, 1, 4, true);
-      else if (name == "encode_text")
-        span(op, 3, 6, true);
-      else if (name == "tokenise")
-        span(op, 1, 2 + 4 * UINT8_MAX, true);
-      else if (name == "output_stream") {
-        if (contains(fact(op, "z.in", 0), 3))
-          span(op, 1, dynamicEnd, true);
-      } else if (name != "save_undo" && name != "restore_undo" &&
-                 name != "save")
-        block(0, dynamicEnd);
-    }
-  }
-
-  void emit(z::Roles &result) {
-    for (auto &[at, uses] : reads) {
-      StringRef role = "conflict";
-      if (!blocked[at] && !blocked[at + 1] && !reads.count(at - 1) &&
-          !reads.count(at + 1)) {
-        if (uses.roles == Routine)
-          role = "routine";
-        if (uses.roles == Text)
-          role = "text";
-        if (uses.roles == Table)
-          role = "table";
-      }
-      result.conflicts += role == "conflict";
-      result.words[at] = {word(at), role, std::move(uses.sources)};
-    }
-  }
-};
-
 } // namespace
 
-z::Roles::Roles(ModuleOp module) {
+z::Roles::Roles(ModuleOp module, AnalysisManager &manager) {
+  const Solution &solution = manager.getAnalysis<Solution, ModuleOp>();
   auto data = module->getAttrOfType<DenseIntElementsAttr>("z.bytes");
-  auto assumes = module->getAttrOfType<ArrayAttr>("z.assumes");
+  auto assumes = solution.get<ArrayAttr>(module, "z.assumes");
   if (!data || data.size() < 64 || !assumes)
     return;
   // Disjointness also depends on the facts of other memory operations.
@@ -388,26 +156,55 @@ z::Roles::Roles(ModuleOp module) {
     needs |= uint8_t(Proven);
 
   Requirements requirements(module);
-  SmallVector<Operation *> live;
   for (auto fn : module.getOps<func::FuncOp>())
     for (Block &block : fn.getBody())
       for (Operation &op : block) {
-        if (op.hasAttr("z.never"))
+        if (solution.get(&op, "z.never"))
           break;
-        requirements.visit(&op);
-        live.push_back(&op);
+        requirements.visit(&op, solution);
       }
   visits = requirements.solve();
-  SmallVector<char> bytes;
-  for (APInt byte : data.getValues<APInt>()) {
-    bytes.push_back(byte.getZExtValue());
-    if (bytes.size() == 65536)
-      break;
+  auto bytes = data.getValues<APInt>();
+  auto word = [&](int at) {
+    return unsigned(bytes[at].getZExtValue() * 256 +
+                    bytes[at + 1].getZExtValue());
+  };
+  DenseMap<int, Reads> reads;
+  auto blocked = solution.memory.blocked;
+  for (auto &[op, span] : solution.memory.words) {
+    unsigned mask = requirements.get(op->getResult(0));
+    if (mask & Numeric)
+      span.mark(blocked);
+    if (!(mask & Address))
+      continue;
+    auto out = solution.get<ArrayAttr>(op, "z.out");
+    for (int at = span.low; at <= span.high && at + 1 < int(data.size());
+         at += std::max(1, span.step)) {
+      unsigned value = word(at);
+      if (at < 64 || !value || value == UINT16_MAX) {
+        blocked.set(at, at + 2);
+        continue;
+      }
+      auto &entry = reads[at];
+      entry.roles |= mask;
+      if (!out || isa<UnitAttr>(out[0]) || !z::contains(out[0], int16_t(value)))
+        entry.roles |= Numeric;
+      if (entry.sources.empty() || entry.sources.back() != op)
+        entry.sources.push_back(op);
+    }
   }
-  auto dynamic = module->getAttrOfType<IntegerAttr>("z.dynamic_end");
-  MemoryUses memory(bytes, dynamic ? dynamic.getInt() : bytes.size(),
-                    requirements);
-  for (Operation *op : live)
-    memory.visit(op);
-  memory.emit(*this);
+  for (auto &[at, uses] : reads) {
+    StringRef role = "conflict";
+    if (!blocked[at] && !blocked[at + 1] && !reads.count(at - 1) &&
+        !reads.count(at + 1)) {
+      if (uses.roles == Routine)
+        role = "routine";
+      if (uses.roles == Text)
+        role = "text";
+      if (uses.roles == Table)
+        role = "table";
+    }
+    conflicts += role == "conflict";
+    words[at] = {word(at), role, std::move(uses.sources)};
+  }
 }

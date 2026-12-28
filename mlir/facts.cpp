@@ -3,6 +3,7 @@
 #include "facts.h"
 #include "basis.h"
 #include "roles.h"
+#include "solution.h"
 #include "z.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/JSON.h"
@@ -52,8 +53,8 @@ struct Place {
 
 class Writer {
 public:
-  Writer(ModuleOp module, const z::Told &told)
-      : module(module), told(told), symbols(module) {}
+  Writer(ModuleOp module, const z::Told &told, const z::Solution &solution)
+      : module(module), told(told), solution(solution), symbols(module) {}
 
   LogicalResult collect();
   void write(json::OStream &to);
@@ -69,6 +70,7 @@ private:
 
   ModuleOp module;
   const z::Told &told;
+  const z::Solution &solution;
   SymbolTable symbols;
   Shared needs, values, facts;
   /// The number of each value by its attribute and what it needs, or -1.
@@ -152,19 +154,17 @@ void Writer::names(json::OStream &to, StringRef key, Attribute all) {
 /// `never` and `why` are of the block up to here.
 FailureOr<unsigned> Writer::fact(Operation &op, bool never,
                                  std::optional<int> why) {
-  constexpr StringRef Written[] = {
-      "z.in",    "z.out",   "z.never", "z.globals",       "z.assumes", "z.from",
-      "z.apart", "z.needs", "z.given", "z.needs_globals", "z.ends",
-  };
+  auto results = solution.lookup(&op);
   for (NamedAttribute attribute : op.getAttrs())
     if (attribute.getName().strref().starts_with("z.") &&
-        !llvm::is_contained(Written, attribute.getName().strref()))
+        attribute.getName() != "z.given" &&
+        !z::Solution::owns(attribute.getName()))
       return op.emitError("the file of facts has no place for ")
              << attribute.getName();
-  auto bits = op.getAttrOfType<DenseI8ArrayAttr>("z.needs");
+  auto bits = results.getAs<DenseI8ArrayAttr>("z.needs");
   auto list = [&](StringRef name, std::optional<size_t> first) {
     SmallVector<unsigned> all;
-    if (auto facts = op.getAttrOfType<ArrayAttr>(name))
+    if (auto facts = results.getAs<ArrayAttr>(name))
       for (auto [n, any] : llvm::enumerate(facts))
         all.push_back(
             value(any, first ? bitsAt(bits, *first + n) : std::nullopt));
@@ -177,10 +177,9 @@ FailureOr<unsigned> Writer::fact(Operation &op, bool never,
       {"apart", list("z.apart", std::nullopt)},
   };
   std::optional<SmallVector<int>> targets;
-  if (auto dispatch = dyn_cast<z::Dispatch>(op);
-      dispatch && dispatch.getComplete()) {
+  if (auto names = results.getAs<ArrayAttr>("targets")) {
     targets.emplace();
-    for (auto name : dispatch.getTargets().getAsRange<FlatSymbolRefAttr>()) {
+    for (auto name : names.getAsRange<FlatSymbolRefAttr>()) {
       Operation *target = symbols.lookup(name.getValue());
       auto address = target->getAttrOfType<IntegerAttr>("z.address");
       if (!address)
@@ -205,7 +204,7 @@ FailureOr<unsigned> Writer::fact(Operation &op, bool never,
             for (unsigned number : all)
               to.value(number);
           });
-      if (auto ends = op.getAttrOfType<ArrayAttr>("z.ends"))
+      if (auto ends = results.getAs<ArrayAttr>("z.ends"))
         to.attributeArray("ends", [&] {
           for (auto end : ends.getAsRange<z::EndAttr>())
             to.object([&] {
@@ -223,7 +222,7 @@ FailureOr<unsigned> Writer::fact(Operation &op, bool never,
         });
       if (needed)
         to.attribute("needs", *needed);
-      names(to, "assumes", op.getAttr("z.assumes"));
+      names(to, "assumes", results.get("z.assumes"));
     });
   });
 }
@@ -234,13 +233,14 @@ LogicalResult Writer::collect(Block &block, std::vector<Place> &places) {
   bool never = false;
   std::optional<int> why;
   for (Operation &op : block) {
-    if (auto all = op.getAttrOfType<ArrayAttr>("z.globals")) {
+    auto results = solution.lookup(&op);
+    if (auto all = results.getAs<ArrayAttr>("z.globals")) {
       globals = all;
-      needs = op.getAttrOfType<DenseI8ArrayAttr>("z.needs_globals");
+      needs = results.getAs<DenseI8ArrayAttr>("z.needs_globals");
     }
-    if (op.hasAttr("z.never")) {
+    if (results.contains("z.never")) {
       never = true;
-      why = bitsAt(op.getAttrOfType<DenseI8ArrayAttr>("z.needs"), 0);
+      why = bitsAt(results.getAs<DenseI8ArrayAttr>("z.needs"), 0);
     }
     // The passes before the analysis add constants and merge them.
     if (op.hasTrait<OpTrait::ConstantLike>())
@@ -353,8 +353,8 @@ void Writer::write(json::OStream &to) {
       to.attribute("globals", told.globals);
       to.attribute("basis", told.basis);
     });
-    names(to, "assumes", module->getAttr("z.assumes"));
-    if (auto runs = module->getAttrOfType<DictionaryAttr>("z.without"))
+    names(to, "assumes", solution.get(module, "z.assumes"));
+    if (auto runs = solution.get<DictionaryAttr>(module, "z.without"))
       to.attributeObject("without", [&] {
         for (NamedAttribute run : runs)
           names(to, run.getName(), run.getValue());
@@ -425,8 +425,9 @@ void Writer::write(json::OStream &to) {
   });
 }
 
-LogicalResult z::writeFacts(ModuleOp module, StringRef path, const Told &told) {
-  Writer writer(module, told);
+LogicalResult z::writeFacts(ModuleOp module, StringRef path, const Told &told,
+                            const Solution &solution) {
+  Writer writer(module, told, solution);
   if (failed(writer.collect()))
     return failure();
   llvm::Error error =
@@ -440,4 +441,37 @@ LogicalResult z::writeFacts(ModuleOp module, StringRef path, const Told &told) {
     return module.emitError("cannot write the facts: ")
            << llvm::toString(std::move(error));
   return success();
+}
+
+unsigned z::Solution::annotate(ModuleOp module) const {
+  unsigned changed = 0;
+  auto none = ArrayAttr::get(module.getContext(), {});
+  module.walk([&](Operation *op) {
+    auto old = op->getRawDictionaryAttrs();
+    auto facts = lookup(op);
+    auto semantic = inputs(old);
+    auto next = facts;
+    if (!semantic.empty() || isa<Dispatch>(op)) {
+      NamedAttrList attrs(semantic);
+      for (NamedAttribute attr : facts)
+        if (attr.getName() != "targets")
+          attrs.append(attr);
+      next = attrs.getDictionary(module.getContext());
+    }
+    bool different = old != next;
+    if (different)
+      op->setDiscardableAttrs(next);
+    if (auto dispatch = dyn_cast<Dispatch>(op)) {
+      auto targets = facts.getAs<ArrayAttr>("targets");
+      auto list = targets ? targets : none;
+      if (dispatch.getTargets() != list ||
+          dispatch.getComplete() != bool(targets)) {
+        dispatch.setTargetsAttr(list);
+        dispatch.setComplete(bool(targets));
+        different = true;
+      }
+    }
+    changed += different;
+  });
+  return changed;
 }

@@ -16,7 +16,6 @@ pub use grammar::{Choice, Grammar, Line, Preposition, Table, Verb, Wanted};
 
 use crate::{Error, Facts, Story, disassemble};
 use serde::Serialize;
-use std::collections::BTreeSet;
 
 /// What a story means by an interpretation of its code.
 #[derive(Clone, Debug, Serialize)]
@@ -35,8 +34,7 @@ const ASSUMES: [&str; 6] = ["CELLS", "DATA", "LINES", "ORDER", "PLACES", "WORDS"
 
 /// Name the idioms of a story from its code and the facts about it.
 pub fn interpret(story: &Story, facts: &Facts) -> Result<Idioms, Error> {
-    let roots: BTreeSet<u32> = facts.operations().filter_map(|o| o.routine).collect();
-    let found = disassemble(story, &Vec::from_iter(roots), true);
+    let found = disassemble(story, &facts.roots(), true);
     let whole = whole::Whole::new(story, &found, facts);
     let words = words::Words::new(&whole)?;
     let exits = exits::find(&whole, &words)?;

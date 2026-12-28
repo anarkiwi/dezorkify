@@ -103,3 +103,17 @@ fn only_a_copy_that_reaches_the_word_blocks_it() {
         assert_eq!(facts.initializers().next().unwrap().0.role, expected);
     }
 }
+
+#[test]
+fn scan_fields_block_only_the_bytes_read() {
+    // scan_table 0 address 1 form -> sp, both branches fall through.
+    for (distance, form, expected) in [
+        (1, 0x82, Role::Conflict),
+        (1, 0x01, Role::Text),
+        (2, 0x82, Role::Text),
+    ] {
+        let [a, b] = ((make::TABLES - distance) as u16).to_be_bytes();
+        let facts = packed_print(&[0xf7, 0x45, 0, a, b, 1, form, 0, 0xc2]);
+        assert_eq!(facts.initializers().next().unwrap().0.role, expected);
+    }
+}
