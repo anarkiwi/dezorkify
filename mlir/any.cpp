@@ -34,16 +34,16 @@ Any Sets::unique(Numbers numbers) {
   return made;
 }
 
-Any Sets::of(ArrayRef<int> numbers) {
+Any Sets::origins(ArrayRef<int> numbers) {
   // The header is no table (S 11).
   SmallVector<int> tables(make_filter_range(
       numbers, [](int number) { return number < 0 || number >= 64; }));
   llvm::sort(tables);
   tables.erase(llvm::unique(tables), tables.end());
-  if (tables.size() > Few)
-    return of(numbers, anywhere);
-  return of(numbers, of(tables, nullptr));
+  return tables.size() > Few ? anywhere : of(tables, nullptr);
 }
+
+Any Sets::of(ArrayRef<int> numbers) { return of(numbers, origins(numbers)); }
 
 Any Sets::with(Any a, Any from) {
   if (!a || a->from == from)
@@ -66,7 +66,11 @@ Any Sets::joinFrom(Any a, Any b) {
   return made->few.empty() ? anywhere : made;
 }
 
-Any Sets::of(ArrayRef<int> numbers, Any from) {
+Any Sets::listed(ArrayRef<int> numbers) {
+  return of(numbers, origins(numbers), true);
+}
+
+Any Sets::of(ArrayRef<int> numbers, Any from, bool exact) {
   if (numbers.empty())
     return nullptr;
   SmallVector<int> sorted(numbers);
@@ -80,9 +84,9 @@ Any Sets::of(ArrayRef<int> numbers, Any from) {
     made.stride = std::gcd(made.stride, number - made.low);
   if (sorted.size() <= Few)
     made.few = sorted;
-  else if (llvm::count_if(sorted, [&](int number) {
-             return !addresses.contains(number);
-           }) <= int(Few))
+  else if (exact || llvm::count_if(sorted, [&](int number) {
+                      return !addresses.contains(number);
+                    }) <= int(Few))
     made.many = sorted;
   made.from = from;
   return unique(made);
@@ -119,7 +123,7 @@ Any Sets::join(Any a, Any b) {
   if (!a->all().empty() && !b->all().empty()) {
     SmallVector<int> both(a->all());
     both.append(b->all().begin(), b->all().end());
-    return joins[{a, b}] = of(both, from);
+    return joins[{a, b}] = of(both, from, true);
   }
   int stride = std::gcd(std::gcd(a->stride, b->stride), a->low - b->low);
   return joins[{a, b}] = range(std::min(a->low, b->low),
@@ -132,7 +136,7 @@ Any Sets::clamp(Any a, int low, int high) {
   if (!a->all().empty())
     return of(to_vector(llvm::make_filter_range(
                   a->all(), [&](int n) { return low <= n && n <= high; })),
-              a->from);
+              a->from, true);
   if (low > a->low)
     low += (a->stride - (low - a->low) % a->stride) % a->stride;
   else
@@ -149,7 +153,7 @@ Any Sets::meet(Any a, Any b) {
   if (!a->all().empty())
     return of(to_vector(llvm::make_filter_range(
                   a->all(), [&](int n) { return b->contains(n); })),
-              from);
+              from, true);
   if (a->stride < b->stride)
     std::swap(a, b);
   return with(clamp(a, b->low, b->high), from);
@@ -161,7 +165,7 @@ Any Sets::without(Any a, int number) {
   if (!a->all().empty())
     return of(to_vector(llvm::make_filter_range(
                   a->all(), [&](int n) { return n != number; })),
-              a->from);
+              a->from, true);
   if (number == a->low)
     return clamp(a, a->low + 1, a->high);
   return number == a->high ? clamp(a, a->low, a->high - 1) : a;

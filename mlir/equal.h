@@ -12,6 +12,9 @@
 
 namespace z {
 
+/// A parameter that must be nonzero for a property update to change memory.
+mlir::BlockArgument guardOf(mlir::Operation *op, llvm::ArrayRef<char> bytes);
+
 class Equals {
 public:
   /// Find the equal values of a routine.

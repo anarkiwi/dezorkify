@@ -1004,7 +1004,8 @@ fn facts_hold_in_published_stories() {
 fn idioms_hold_in_published_stories() {
     // The story, the lines before play, and the least number of exits and of forms of lines that
     // play shows.
-    let all: [(&str, &[&str], usize, usize); 5] = [
+    let all: [(&str, &[&str], usize, usize); 6] = [
+        ("arthur", &["#13", "#110"], 1, 1),
         ("zork2", &[], 150, 200),
         ("trinity", &[], 600, 500),
         ("sherlock", &["knock on door"], 200, 500),
@@ -1032,6 +1033,25 @@ fn idioms_hold_in_published_stories() {
         println!("{id}: {}", grammar::row(&found.grammar, &played));
         assert_eq!(played.wrong, [""; 0], "{id}");
         assert!(played.forms.0 >= forms, "{id}");
+        if id == "arthur" {
+            assert_eq!(played.forms.0, played.forms.1);
+            for line in found.grammar.verbs.iter().flat_map(|verb| &verb.lines) {
+                for index in 0..u32::from(line.objects.unwrap()) {
+                    let at = line.at + 4 * (index + 1);
+                    let number = u16::from(story.bytes()[at as usize]);
+                    if number != 0 {
+                        assert!(
+                            line.attributes.iter().any(|a| {
+                                a.at == at
+                                    && a.place == Some(index as usize + 1)
+                                    && a.number == number
+                            }),
+                            "{line:?}"
+                        );
+                    }
+                }
+            }
+        }
         let wants = grammar::wants(story.bytes(), &found.grammar, lines, &played.nouns);
         println!("{id}: {wants}");
         assert_eq!(wants.wrong, Default::default(), "{id}");
@@ -1070,6 +1090,29 @@ fn a_game_plays_the_same_after_its_code_moved() {
         assert_eq!(written.matches("\t.WORD S").count(), 3);
         assert!(!written.contains("packed addresses"));
     }
+}
+
+#[test]
+fn shuffled_packed_strings_move_without_the_count_or_cursor() {
+    let (mut story, written, built) = moved("shuffle", 100);
+    assert_eq!(written.matches("\t.WORD S").count(), 5);
+    assert!(!written.contains("unresolved table base or index"));
+    let played = zap::play(&story, "");
+    for color in ["red", "green", "blue"] {
+        assert_eq!(played.lines().filter(|&line| line == color).count(), 1);
+    }
+    assert_eq!(zap::play(&built.bytes, ""), played);
+
+    let word = |at| usize::from(u16::from_be_bytes([story[at], story[at + 1]]));
+    let table = word(word(12) + 6);
+    let count = word(table);
+    story[table + 2..table + 4].copy_from_slice(&(count as u16).to_be_bytes());
+    let changed = Story::new(story.clone()).unwrap();
+    let text = Module::new(&changed, &[], true).text;
+    let (_, facts) = run(&text, "globals=true basis=true", false);
+    let written = zap::assembly(&story, &[("facts", &facts)], &["--move-code=100"]);
+    assert_eq!(written.matches("\t.WORD S").count(), 2);
+    assert!(written.contains("unresolved table base or index"));
 }
 
 /// Texts and routines that go through globals, tables, properties, their defaults and arguments
@@ -1266,4 +1309,190 @@ fn needs_are_what_goes_without_the_assumption_in_published_stories() {
         let story = Story::new(std::fs::read(play::cached(id)).unwrap()).unwrap();
         println!("{id}: {:?}", needs_hold(id, &story, "", Some(n)));
     });
+}
+
+#[test]
+fn facts_for_faulting_targets() {
+    for seed in [775, 1099, 1205] {
+        let story = Story::new(make::random_story(3 + (seed % 6) as u8, seed)).unwrap();
+        let text = Module::new(&story, &[], true).text;
+        let file = run(&text, "globals=true", false).1;
+        dezorkify::Facts::read(&file, &story).unwrap();
+    }
+}
+
+#[test]
+fn versions_through_a_deep_dominator_tree() {
+    let mut program = String::from(
+        "module attributes {z.version = 3 : i32, z.entry = @start,
+          z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+         func.func @start() -> i16 {
+           %x0 = arith.constant 7 : i16
+           z.set 16, %x0\n",
+    );
+    let blocks = 8000;
+    for i in 1..=blocks {
+        program.push_str(&format!(
+            "cf.br ^b{i}(%x{} : i16)\n^b{i}(%x{i}: i16):\n",
+            i - 1
+        ));
+    }
+    program.push_str(&format!(
+        "%g = z.get 16\n%r = arith.addi %x{blocks}, %g : i16\nreturn %r : i16\n}}\n}}\n"
+    ));
+    let mut file = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    file.write_all(program.as_bytes()).unwrap();
+    let result = output(
+        mlir_opt()
+            .arg(file.path())
+            .arg("--pass-pipeline=builtin.module(z-analyze{globals=true})"),
+    );
+    let text = String::from_utf8(result).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("return") && line.contains("z.in = [#z.numbers<14>]"))
+    );
+}
+
+#[test]
+fn counted_records_from_property_tables() {
+    let mut bytes = vec![0u8; 512];
+    (bytes[0], bytes[11]) = (3, 64);
+    bytes[12..14].copy_from_slice(&416u16.to_be_bytes());
+    bytes[14..16].copy_from_slice(&512u16.to_be_bytes());
+    let mut values = Vec::new();
+    for i in 0..20 {
+        let field = 126 + i * 9 + 7;
+        let properties = 126 + 20 * 9 + i * 5;
+        bytes[field..field + 2].copy_from_slice(&(properties as u16).to_be_bytes());
+        if i == 9 {
+            bytes[properties + 1] = 38;
+            continue;
+        }
+        let base = bytes.len() as u16;
+        bytes[properties + 1] = 37;
+        bytes[properties + 2..properties + 4].copy_from_slice(&base.to_be_bytes());
+        let count = 1 + i as u16;
+        bytes.extend(count.to_be_bytes());
+        for _ in 0..count {
+            let value = 3 * values.len() as u16 + 1;
+            values.push(value.to_string());
+            bytes.extend([0, 0]);
+            bytes.extend(value.to_be_bytes());
+        }
+    }
+    let text = format!(
+        "module attributes {{z.entry = @start, z.version = 3 : i32,
+          z.dynamic_end = 512 : i32,
+          z.bytes = dense<{bytes:?}> : tensor<{}xi8>}} {{
+         func.func @start() -> i16 {{
+           %zero = arith.constant 0 : i16
+           %target = arith.constant 10 : i16
+           %action = arith.constant 6 : i16
+           %frame = arith.constant 450 : i16
+           %five = arith.constant 5 : i16
+           %n = arith.constant 20 : i16
+           %object = z.random %n
+           %probe = z.prop %object[%five]
+           %has = arith.cmpi ne, %probe, %zero : i16
+           cf.cond_br %has, ^begin, ^missing
+         ^begin:
+           %direct = func.call @walk(%object, %frame) : (i16, i16) -> i16
+           cf.br ^missing
+         ^missing:
+           %other = func.call @walk(%target, %zero) : (i16, i16) -> i16
+           %result = z.prop %target[%action]
+           return %result : i16
+         }}
+         func.func @walk(%object: i16, %frame: i16) -> i16 {{
+           %zero = arith.constant 0 : i16
+           %one = arith.constant 1 : i16
+           %two = arith.constant 2 : i16
+           %four = arith.constant 4 : i16
+           %five = arith.constant 5 : i16
+           %action = arith.constant 6 : i16
+           %offset = arith.constant 7 : i16
+           %target = arith.constant 10 : i16
+           %base = z.prop %object[%five]
+           %size = z.loadw %base[%zero]
+           %first = arith.addi %base, %two : i16
+           cf.br ^head(%size, %first : i16, i16)
+         ^head(%left: i16, %ptr: i16):
+           %mode = z.loadw %frame[%offset]
+           %change = arith.cmpi eq, %mode, %zero : i16
+           cf.cond_br %change, ^write, ^same
+         ^same:
+           %previous = z.get 16
+           %sameObject = arith.cmpi eq, %previous, %object : i16
+           cf.cond_br %sameObject, ^compare, ^step
+         ^compare:
+           %old = z.prop %target[%action]
+           %candidate = z.loadw %ptr[%one]
+           %equal = arith.cmpi eq, %old, %candidate : i16
+           cf.cond_br %equal, ^write, ^step
+         ^write:
+           z.set 16, %object
+           %value = z.loadw %ptr[%one]
+           z.setprop %target[%action], %value
+           cf.br ^step
+         ^step:
+           %advance = arith.addi %ptr, %four : i16
+           %decr = arith.subi %left, %one : i16
+           %more = arith.cmpi sgt, %decr, %zero : i16
+           cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end
+         ^end:
+           return %zero : i16
+         }}
+         }}",
+        bytes.len()
+    );
+    let expected = format!("z.in = [#z.numbers<0, {}>]", values.join(", "));
+    let check = |source: &str, reverse, guarded| {
+        let mut file = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        file.write_all(source.as_bytes()).unwrap();
+        let pass =
+            format!("--pass-pipeline=builtin.module(z-analyze{{reverse={reverse} closed=true}})");
+        let result = output(mlir_opt().arg(file.path()).arg(pass));
+        let text = String::from_utf8(result).unwrap();
+        let last = text.lines().find(|line| line.contains("return")).unwrap();
+        if guarded {
+            assert!(last.contains(&expected), "{last}");
+        } else {
+            assert!(!last.contains("z.in"), "{last}");
+        }
+    };
+    check(&text, false, true);
+    check(&text, true, true);
+    let bridge = text.replace(
+        "cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end",
+        "cf.cond_br %more, ^again, ^end\n^again:\ncf.br ^head(%decr, %advance : i16, i16)",
+    );
+    check(&bridge, false, true);
+    let direct = text
+        .replace(
+            "%other = func.call @walk(%target, %zero) : (i16, i16) -> i16",
+            "",
+        )
+        .replace("z.set 16, %object", "z.set 16, %zero");
+    check(&direct, false, true);
+    check(
+        &text.replace("z.set 16, %object", "z.set 16, %zero"),
+        false,
+        false,
+    );
+    check(
+        &text.replace("@walk(%target, %zero)", "@walk(%target, %frame)"),
+        false,
+        false,
+    );
+    check(
+        &text.replace("eq, %old, %candidate", "ne, %old, %candidate"),
+        false,
+        false,
+    );
+    check(
+        &text.replace("cf.cond_br %has, ^begin, ^missing", "cf.br ^begin"),
+        false,
+        false,
+    );
 }

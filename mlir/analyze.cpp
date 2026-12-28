@@ -549,6 +549,8 @@ struct Callee {
   /// The place where it is entered. A gate is left at the next one.
   unsigned enters;
   Known result = {};
+  /// Arguments of calls where the parameter at this index can be nonzero.
+  std::map<unsigned, std::vector<Known>> guarded;
   Versions entry = {}, exit = {};
   /// The globals without a version at the entry that are loose at a call, and
   /// those without one at the end that are written like that.
@@ -710,6 +712,8 @@ private:
   void findEffects();
   std::pair<Variables, Variables> effectsOf(Operation *op);
   void makeVersions(func::FuncOp function);
+  void walkVersions(unsigned function,
+                    function_ref<void(Block *, Versions &)> act);
   Version *make(unsigned variable) { return &versions.emplace_back(variable); }
   void join(Version *version, Any value, Any written, bool kept,
             Version *same = nullptr);
@@ -792,7 +796,6 @@ private:
   };
   const std::optional<Content> &contentOf(const Span &span);
   bool hasCells(const Span &span) const;
-  bool deferRead(const Span &span);
   Any table(Operation *op, const Span &span, Any from);
   void write(const Span &span, Any value);
   void writeFrom(Operation *op, Any from);
@@ -848,6 +851,9 @@ private:
   bool hasObjects(Operation *op);
   bool areKnown(Operation *op, Any numbers);
   Any property(Operation *op, Any objects, Any numbers);
+  Any update(z::Setprop store, Any value);
+  Any fixedWords(Any base, int index, int width);
+  DenseMap<Operation *, unsigned> guards;
   void refer(const llvm::BitVector &targets);
   /// Write some bytes from an address on.
   void fill(Operation *op, unsigned which, Any base, int size) {
@@ -948,6 +954,8 @@ private:
   DenseMap<Block *, SmallVector<Version *, 0>> merges;
   Gate *openGate;
   bool settled = false;
+  bool solving = false;
+  llvm::MapVector<Operation *, unsigned> pending;
 
   DenseMap<std::pair<Block *, Value>, SmallVector<Test, 1>> tests;
   /// An operation by its name, its predicate and the type of its operands.
@@ -1044,6 +1052,7 @@ LogicalResult Analyzer::solve() {
 }
 
 void Analyzer::run() {
+  llvm::SaveAndRestore active(solving, true);
   // In sweeps, so that a visit takes in what all that waited before it found.
   auto start = [&] { return options.reverse ? int(waiting.size()) : -1; };
   int place = start();
@@ -1058,10 +1067,28 @@ void Analyzer::run() {
     place = start();
     if (waiting.any())
       continue;
+    // Widen from a common snapshot after acyclic propagation has settled.
+    if (!pending.empty()) {
+      SmallVector<std::pair<Value, Any>> next;
+      for (auto [op, block] : pending) {
+        here = block;
+        SmallVector<Any, 2> in;
+        for (Value operand : op->getOperands())
+          in.push_back(at(operand));
+        next.emplace_back(op->getResult(0), compute(op, in));
+      }
+      pending.clear();
+      for (auto [value, any] : next)
+        give(value, any);
+      if (waiting.any())
+        continue;
+    }
     if (late.empty())
       break;
     llvm::SaveAndRestore all(settled, true);
-    llvm::for_each(late.takeVector(), [&](unsigned place) { visit(place); });
+    auto writes = late.takeVector();
+    llvm::sort(writes);
+    llvm::for_each(writes, [&](unsigned place) { visit(place); });
   }
 }
 
@@ -1115,6 +1142,9 @@ bool State::knows(const State &other) const {
     return a.held == b.held && a.written == b.written;
   };
   auto sameEnd = [&](const Callee &a, const Callee &b) {
+    for (auto &[guard, arguments] : a.guarded)
+      if (!llvm::equal(arguments, b.guarded.at(guard), same))
+        return false;
     return same(a.result, b.result) && a.looseIn == b.looseIn &&
            a.looseOut == b.looseOut;
   };
@@ -1200,6 +1230,14 @@ LogicalResult Analyzer::initialize() {
   waiting.resize(blocks.size());
   looseAt.resize(blocks.size());
   findEffects();
+  module.walk([&](z::Setprop store) {
+    if (BlockArgument arg = z::guardOf(store, bytes)) {
+      auto fn = store->getParentOfType<func::FuncOp>();
+      guards[store] = arg.getArgNumber();
+      callees[numbers[fn]].guarded[arg.getArgNumber()].resize(
+          fn.getNumArguments());
+    }
+  });
   openGate = makeGate();
   openGate->open = true;
   for (func::FuncOp function : functions)
@@ -1617,6 +1655,9 @@ void Analyzer::runLoop(Block *block) {
         any = sets.join(*any, tuple[n]);
     }
   }
+  if (auto records = loop.records(sets, {known, compute});
+      records && !told[records->first])
+    told[records->first] = records->second;
   for (auto [argument, any] : llvm::zip(block->getArguments(), told)) {
     Known &state = stateOf(argument);
     Any before = state.value(), run = state.run.value_or(nullptr);
@@ -1803,13 +1844,6 @@ bool Analyzer::hasCells(const Span &span) const {
   return !isFixed(span) && span.low >= HeaderBytes && span.last() < dynamicEnd;
 }
 
-/// Whether to leave a load for later, as a write is. Cells that are read stay
-/// so, and what is written to one of them can go to all that overlap it.
-bool Analyzer::deferRead(const Span &span) {
-  return span.step && hasCells(span) && !cells.spans.contains(span.key()) &&
-         defer();
-}
-
 /// What an access to some addresses gives, or null if that is not known.
 Any Analyzer::content(Operation *op, const Span &span, Any from) {
   if (isFixed(span))
@@ -1817,14 +1851,47 @@ Any Analyzer::content(Operation *op, const Span &span, Any from) {
   return hasCells(span) ? table(op, span, from) : nullptr;
 }
 
+Any Analyzer::fixedWords(Any base, int index, int width) {
+  SmallVector<int> words;
+  for (int start : base->all()) {
+    int at = uint16_t(start + width * index);
+    if (!isFixed({at, at, 0, width}))
+      return nullptr;
+    words.push_back(width == 2 ? wordAt(at) : byteAt(at));
+  }
+  return sets.listed(words);
+}
+
+/// An address can grow from a singleton while work is pending.
+static bool variableAddress(Operation *op, unsigned which, Any base,
+                            Any index) {
+  if (!isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op))
+    return base->low != base->high || index->low != index->high;
+  return !op->getOperand(which).getDefiningOp<arith::ConstantOp>() ||
+         !op->getOperand(which + 1).getDefiningOp<arith::ConstantOp>();
+}
+
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
                    int width) {
   Any other = width == 2 ? sets.all : sets.range(0, UINT8_MAX, 1);
   Any made = nullptr, from = base->from;
   bool rests = false, waits = false;
+  bool variable = variableAddress(op, which, base, index);
+  // Splitting a finite set into singletons still registers each owner.
+  auto deferRead = [&](const Span &span, Any owner) {
+    if ((!variable && !span.step) || !hasCells(span))
+      return false;
+    Any old = cells.spans.lookup(span.key());
+    return (!old || sets.joinFrom(old, owner ? owner : sets.anywhere) != old) &&
+           defer();
+  };
+  if (!base->many.empty() && index->low == index->high)
+    if (Any exact = fixedWords(base, index->low, width))
+      return exact;
   if (auto inside = inTables(op, base, index, width)) {
-    if (llvm::any_of(inside->parts,
-                     [&](const Part &part) { return deferRead(part.span); }))
+    if (llvm::any_of(inside->parts, [&](const Part &part) {
+          return deferRead(part.span, part.from);
+        }))
       return nullptr;
     for (const Part &part : inside->parts) {
       Any found = content(op, part.span, part.from);
@@ -1835,6 +1902,10 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       note(origins, op, which, from);
     return made;
   }
+  // A null base alone has no table. Other incoming addresses may supply one.
+  if (variable && base->contains(0) && limits && !limits->of(op).empty() &&
+      defer())
+    return nullptr;
   each(sets, base, index, [&](Any base, Any index) {
     Any table = origin(base, from);
     // A number wraps, and a range that does can go anywhere.
@@ -1849,7 +1920,7 @@ Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
       index = sets.of(0);
     }
     auto where = span(base, index, width);
-    if (where && deferRead(*where)) {
+    if (where && deferRead(*where, table)) {
       waits = true;
       return;
     }
@@ -1901,13 +1972,11 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
   // is read through these is before their ends.
   bool limited =
       from && (from->low >= z::DataOf || span(base, index, width).has_value());
+  if (variableAddress(op, which, base, index) && defer())
+    return;
   if (auto inside = limited ? inTables(op, base, index, width) : std::nullopt) {
     if (!inside->proven && from->low >= z::DataOf)
       note(written, op, which, from);
-    if (llvm::any_of(inside->parts,
-                     [](const Part &part) { return part.span.step; }) &&
-        defer())
-      return;
     for (const Part &part : inside->parts) {
       write(part.span, value);
       if (!isWatched(part.span.low, part.span.last()))
@@ -1924,8 +1993,6 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     bool single = one(base) && one(index);
     auto where = single ? address(base, index) : span(base, index, width);
     if (where) {
-      if (!single && defer())
-        return;
       write(*where, value);
       auto global = single ? word(base, index) : std::nullopt;
       if ((!global && !isWatched(where->low, where->last())) || defer())
@@ -1945,6 +2012,8 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
       write(all, sets.all);
       return change(all, sets.all);
     }
+    if (defer())
+      return;
     note(written, op, which, from);
     writeFrom(op, own);
     // The watched places that the base comes from are its own.
@@ -2061,6 +2130,45 @@ bool Analyzer::areKnown(Operation *op, Any numbers) {
   };
   return !numbers->few.empty() && llvm::all_of(numbers->few, exists) &&
          *objects && !read(program).shapeless && mayAssume(op, Tables);
+}
+
+/// Restrict a table search to calls on which a store can change memory.
+/// The instructions themselves still have their facts from all calls.
+Any Analyzer::update(z::Setprop store, Any value) {
+  auto guard = guards.find(store);
+  if (guard == guards.end())
+    return value;
+  auto fn = store->getParentOfType<func::FuncOp>();
+  auto &args = callees[numbers[fn]].guarded.at(guard->second);
+  if (!read(args[guard->second]).any)
+    return nullptr;
+  auto load = store.getValue().getDefiningOp<z::Loadw>();
+  auto ptr = dyn_cast<BlockArgument>(load.getBase());
+  APInt index;
+  if (!ptr || !matchPattern(load.getIndex(), m_ConstantInt(&index)))
+    return value;
+  auto loop = loops.find(ptr.getOwner());
+  if (loop == loops.end())
+    return value;
+  auto root = [&](Value v) -> Any {
+    auto get = v.getDefiningOp<z::Prop>();
+    if (!get)
+      return nullptr;
+    auto arg = dyn_cast<BlockArgument>(get.getObject());
+    Any ids = read(stateOf(get.getProperty())).value();
+    if (!arg || arg.getOwner() != &fn.front() || !ids)
+      return nullptr;
+    Any objects = read(args[arg.getArgNumber()]).any;
+    return objects ? property(get, objects, ids) : nullptr;
+  };
+  auto size = [&](Operation *op, ArrayRef<Any> in) {
+    return fixedWords(in[0], 0, isa<z::Loadw>(op) ? 2 : 1);
+  };
+  auto records = loop->second.records(sets, {root, size});
+  if (records && records->first == ptr.getArgNumber())
+    if (Any words = fixedWords(records->second, index.getSExtValue(), 2))
+      return words;
+  return value;
 }
 
 /// What an operation can read from properties of objects.
@@ -2371,10 +2479,7 @@ void Analyzer::makeVersions(func::FuncOp function) {
       if (all[n] && callee.entry[n])
         merges[block].push_back(make(n));
 
-  std::function<void(Block *, Versions)> name = [&](Block *block,
-                                                    Versions now) {
-    for (Version *version : merges.lookup(block))
-      now[version->variable] = version;
+  walkVersions(numbers[function], [&](Block *block, Versions &now) {
     for (Operation &op : *block) {
       auto [touched, written] = effectsOf(&op);
       bool leaves = isa<func::ReturnOp>(op);
@@ -2408,11 +2513,7 @@ void Analyzer::makeVersions(func::FuncOp function) {
         links[end].push_back(
             {Edge::Along, uint8_t(n), now[version->variable], version, nullptr,
              asked.lookup(block)[version->variable] ? end : nullptr});
-    if (!body.hasOneBlock())
-      for (DominanceInfoNode *child : dominance.getNode(block)->children())
-        name(child->getBlock(), now);
-  };
-  name(&body.front(), callee.entry);
+  });
 }
 
 void Analyzer::join(Version *version, Any value, Any written, bool kept,
@@ -2530,23 +2631,34 @@ void Analyzer::pass(Operation &op, Versions &now) {
         now[link.to->variable] = link.to;
 }
 
-/// Go to the reached blocks of a routine with the versions where they start.
-void Analyzer::eachStart(unsigned function,
-                         function_ref<void(Block &, const Versions &)> act) {
+/// Propagate each block's outgoing versions to its immediate dominator
+/// children.
+void Analyzer::walkVersions(unsigned function,
+                            function_ref<void(Block *, Versions &)> act) {
   Region &body = functions[function].getBody();
-  std::function<void(Block *, Versions)> go = [&](Block *block, Versions now) {
+  SmallVector<std::pair<Block *, Versions>, 0> work;
+  work.emplace_back(&body.front(), callees[function].entry);
+  while (!work.empty()) {
+    auto [block, now] = work.pop_back_val();
     if (auto found = merges.find(block); found != merges.end())
       for (Version *version : found->second)
         now[version->variable] = version;
+    act(block, now);
+    if (!body.hasOneBlock())
+      for (auto *child : llvm::reverse(dominance.getNode(block)->children()))
+        work.emplace_back(child->getBlock(), now);
+  }
+}
+
+/// Go to the reached blocks of a routine with the versions where they start.
+void Analyzer::eachStart(unsigned function,
+                         function_ref<void(Block &, const Versions &)> act) {
+  walkVersions(function, [&](Block *block, Versions &now) {
     if (reached.contains(block))
       act(*block, now);
     for (Operation &op : block->without_terminator())
       pass(op, now);
-    if (!body.hasOneBlock())
-      for (DominanceInfoNode *child : dominance.getNode(block)->children())
-        go(child->getBlock(), now);
-  };
-  go(&body.front(), callees[function].entry);
+  });
 }
 
 /// Find the globals that routines do not touch, which are as in their callers.
@@ -2609,6 +2721,10 @@ void Analyzer::reach(Block *block) {
 
 void Analyzer::enter(unsigned function, ArrayRef<Any> arguments) {
   Block *block = &functions[function].getBody().front();
+  for (auto &[guard, group] : callees[function].guarded)
+    if (Any arg = arguments[guard]; arg && (arg->low || arg->high))
+      for (auto [known, value] : llvm::zip(group, arguments))
+        give(known, value);
   for (auto [parameter, any] : llvm::zip(block->getArguments(), arguments))
     give(parameter, any);
   reach(block);
@@ -3051,11 +3167,13 @@ bool Analyzer::act(Operation *op) {
           loseTables();
         if (!assume(op, Tables))
           forget(op);
-        else if (isa<z::Setprop>(op))
+        else if (auto store = dyn_cast<z::Setprop>(op)) {
+          Any updated = update(store, in[2]);
           for (int number = 1; number <= objects->numbers(); ++number)
             if (in[1]->contains(number))
               give(properties[number],
-                   objects->written(sets, in[0], number, in[2]));
+                   objects->written(sets, in[0], number, updated));
+        }
         return true;
       })
       .Case([&](func::CallOp op) {
@@ -3108,6 +3226,12 @@ bool Analyzer::act(Operation *op) {
             !isa<z::Pop, z::Push, z::RandomOp, z::Arguments, z::Catch, z::Attr,
                  z::Parent, z::Sibling, z::Child, z::Propnext, z::Proplen>(op))
           forget(op);
+        if (solving && op->getNumResults() == 1 &&
+            isa<InferIntRangeInterface>(op) &&
+            cycles->limits(op->getResult(0))) {
+          pending.insert({op, here});
+          return read(stateOf(op->getResult(0))).value() != nullptr;
+        }
         other();
         return true;
       });

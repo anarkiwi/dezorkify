@@ -38,7 +38,7 @@ Only attempted builds have per-game records. Assisted summary scores use the aut
 
 Each replay compares the sequence of stops, output text, upper window, window events, input room and typed length, timer interval and errors. It ignores relocated PCs, timer routine addresses and instruction counts. A fault or budget stop in the archive invalidates the run. Either in a rebuild fails the replay. The report lists all differing stop indices, the matching prefix and the fields that first differ where both stops exist. Differences include spelling, whitespace and inventory order.
 
-With `--baseline`, a lost emission or build, changed archive transcript, newly different stop, shorter matching prefix, lost pass or new fault or budget stop fails the command. An automatic success replacing a fallback is checked against the earlier fallback as well. Without a baseline the command records discrepancies and exits successfully if measurement completes. Invalid inputs and incompatible baselines are errors.
+With `--baseline`, a lost emission or build, fewer emitted instructions or lower object F1 in a recovered build, changed archive transcript, newly different stop, shorter matching prefix, lost pass or new fault or budget stop fails the command. An automatic success replacing a fallback is checked against the earlier fallback as well. Without a baseline the command records discrepancies and exits successfully if measurement completes. Invalid inputs and incompatible baselines are errors.
 
 ### Diagnostics
 

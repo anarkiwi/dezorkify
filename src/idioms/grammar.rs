@@ -32,6 +32,8 @@ pub struct Choice {
     pub table: Option<u16>,
     /// The instructions that read the number of an action in a line.
     pub actions: BTreeSet<u32>,
+    /// Attribute tests whose number can come from a field of a line.
+    pub attribute_tests: BTreeSet<u32>,
     /// For each place, the addresses of the words that keep the number of its preposition.
     pub kept: Vec<Vec<u32>>,
     /// Assumptions of the facts at the instructions that read the lines.
@@ -417,7 +419,10 @@ pub fn find(whole: &Whole, words: &Words) -> Grammar {
             break;
         }
         chosen = true;
-        let runs = site.runs(whole);
+        let mut runs = site.runs(whole);
+        if site.table.is_none() {
+            records(whole, &mut runs);
+        }
         let roles = Roles::new(whole, words, &all, &runs);
         if roles.actions.is_empty() {
             continue;
@@ -441,6 +446,7 @@ pub fn find(whole: &Whole, words: &Words) -> Grammar {
             at: site.at,
             table: site.table,
             actions: places_of(&roles.actions),
+            attribute_tests: roles.attributes.values().flatten().copied().collect(),
             kept: roles
                 .kept
                 .iter()
@@ -593,6 +599,80 @@ impl Site {
     }
 }
 
+/// Follow a saved line pointer through the parser record to later field loads.
+/// The reader's increment bounds a row, including the last row of each verb.
+fn records(whole: &Whole, runs: &mut [Run]) {
+    let mut widths = BTreeMap::<u32, BTreeSet<u16>>::new();
+    for run in &*runs {
+        for (&cell, lines) in &run.seen.saved {
+            for at in lines {
+                if let Some(steps) = run.seen.strides.get(at) {
+                    widths.entry(cell).or_default().extend(steps);
+                }
+            }
+        }
+    }
+    if widths.is_empty() {
+        return;
+    }
+    let mut readers = BTreeMap::<u32, Vec<_>>::new();
+    for (op, size) in [(Op::Loadb, 1u16), (Op::Loadw, 2)] {
+        for (routine, pc) in whole.each(op) {
+            let args = whole.operands(routine, pc);
+            let Some(offset) = constant(&args[1]).and_then(|n| n.checked_mul(size)) else {
+                continue;
+            };
+            let bases = whole.trace(routine, &args[0], Cells::Known, |(_, o)| {
+                matches!(o, Origin::Cell(_))
+            });
+            for (_, base) in bases {
+                if let Origin::Cell(cell) = base
+                    && widths.contains_key(&cell)
+                {
+                    readers
+                        .entry(cell)
+                        .or_default()
+                        .push((routine, pc, offset, size));
+                }
+            }
+        }
+    }
+    for run in runs {
+        let seen = &mut run.seen;
+        for (cell, lines) in &seen.saved {
+            let Some(fields) = readers.get(cell) else {
+                continue;
+            };
+            for &base in lines {
+                let strides = seen.strides.get(&base).unwrap_or(&widths[cell]);
+                let Some(&width) = strides.first().filter(|_| strides.len() == 1) else {
+                    continue;
+                };
+                for &(routine, pc, offset, size) in fields {
+                    if offset.checked_add(size).is_none_or(|end| end > width) {
+                        continue;
+                    }
+                    let at = u32::from(base) + u32::from(offset);
+                    let value = if size == 1 {
+                        whole.memory().byte(at).map(u16::from)
+                    } else {
+                        whole.memory().word(at)
+                    };
+                    if let Ok(value) = value {
+                        seen.reads.insert(Read {
+                            routine,
+                            pc,
+                            base,
+                            at,
+                            value,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What code does with what it reads in the lines.
 #[derive(Default)]
 struct Roles {
@@ -723,7 +803,15 @@ impl Roles {
                     .calls
                     .iter()
                     .filter(|(_, given)| given.contains(&read.at));
-                let place = calls.find_map(|(call, _)| self.looks.get(call).copied());
+                let mut place = calls.find_map(|(call, _)| self.looks.get(call).copied());
+                if place.is_none() && seen.saved.values().any(|bases| bases.contains(&read.base)) {
+                    place = seen
+                        .tests
+                        .iter()
+                        .rev()
+                        .filter(|t| t.at >= line.address && t.at < read.at)
+                        .find_map(|t| self.place(seen, t.at));
+                }
                 let last = looks.entry(line.address).or_default();
                 *last = place.max(*last);
                 // A number that comes to no test means that no attribute is wanted.

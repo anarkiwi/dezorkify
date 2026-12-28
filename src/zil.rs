@@ -4,7 +4,9 @@ mod flow;
 mod grammar;
 mod lalr;
 pub(crate) mod metrics;
+mod types;
 mod v6;
+use types::Kind;
 
 use crate::{Disassembly, Line, Op, Operand, Routine, Story, Target, opcode::flag};
 use std::{
@@ -31,45 +33,60 @@ struct Symbols<'a> {
     args: BTreeMap<(u32, usize), v6::Argument>,
     lalr: Option<[u32; 2]>,
     properties: data::PropertyUses,
+    types: types::Types,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
+}
+
+pub(crate) fn packed_code(
+    story: &Story,
+    found: &Disassembly,
+) -> Result<std::ops::Range<usize>, String> {
+    let all = &found.routines;
+    let root = |r: &Routine| r.basis == crate::Basis::Decoded;
+    let mut first = all.iter().position(root).ok_or("no entry routine")?;
+    let mut end = all.iter().rposition(root).unwrap() + 1;
+    let layout = story.layout();
+    let limit = |r: &Routine| r.code.last().map_or(r.entry, |l| l.insn.next);
+    let adjacent = |i: usize| layout.routines_from(limit(&all[i - 1])).next() == all[i].address;
+    // A direct call can bridge padding or dead code between runs of routines.
+    let mut pending = vec![(first, end)];
+    while let Some((start, stop)) = pending.pop() {
+        let (lo, hi) = (first, end);
+        for line in all[start..stop].iter().flat_map(|r| &r.code) {
+            if let Some(at) = line.insn.routine_address(layout)
+                && (at < all[first].start() || at > all[end - 1].start())
+                && let Ok(i) = all.binary_search_by_key(&at, Routine::start)
+            {
+                first = first.min(i);
+                end = end.max(i + 1);
+            }
+        }
+        while first > 0 && adjacent(first) {
+            first -= 1;
+        }
+        while end < all.len() && adjacent(end) {
+            end += 1;
+        }
+        if first < lo {
+            pending.push((first, lo));
+        }
+        if end > hi {
+            pending.push((hi, end));
+        }
+    }
+    Ok(first..end)
 }
 
 impl<'a> Symbols<'a> {
     fn new(story: &Story, found: &'a Disassembly) -> Result<Self, String> {
         let all = &found.routines;
-        let root = |r: &Routine| r.basis == crate::Basis::Decoded;
-        let mut first = all.iter().position(root).ok_or("no entry routine")?;
-        let mut end = all.iter().rposition(root).unwrap() + 1;
         let layout = story.layout();
+        let std::ops::Range {
+            start: first,
+            mut end,
+        } = packed_code(story, found)?;
         let limit = |r: &Routine| r.code.last().map_or(r.entry, |l| l.insn.next);
-        let adjacent = |i: usize| layout.routines_from(limit(&all[i - 1])).next() == all[i].address;
-        // A direct call can bridge padding or dead code between runs of routines.
-        let mut pending = vec![(first, end)];
-        while let Some((start, stop)) = pending.pop() {
-            let (lo, hi) = (first, end);
-            for line in all[start..stop].iter().flat_map(|r| &r.code) {
-                if let Some(at) = line.insn.routine_address(layout)
-                    && (at < all[first].start() || at > all[end - 1].start())
-                    && let Ok(i) = all.binary_search_by_key(&at, Routine::start)
-                {
-                    first = first.min(i);
-                    end = end.max(i + 1);
-                }
-            }
-            while first > 0 && adjacent(first) {
-                first -= 1;
-            }
-            while end < all.len() && adjacent(end) {
-                end += 1;
-            }
-            if first < lo {
-                pending.push((first, lo));
-            }
-            if end > hi {
-                pending.push((hi, end));
-            }
-        }
         let mut pool = limit(&all[end - 1]);
         if layout.version == 6
             && let Some((count, start)) = v6::string_pool(layout, &all[first..])
@@ -105,6 +122,7 @@ impl<'a> Symbols<'a> {
             },
             lalr: None,
             properties: data::property_uses(code),
+            types: types::infer(code),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
         })
@@ -238,6 +256,29 @@ impl Writer<'_> {
         (n as i16).to_string()
     }
 
+    fn literal(&self, line: &Line, i: usize, x: Operand) -> Option<String> {
+        let n = x.constant()?;
+        let kind = self.found.types.literals.get(&(line.insn.pc, i))?;
+        let v3 = self.story.layout().version == 3;
+        match kind {
+            Kind::Object => self
+                .objects
+                .get(usize::from(n.checked_sub(1)?))
+                .map(|s| format!(",{s}")),
+            Kind::Property if n > 0 && n <= if v3 { 31 } else { 63 } => Some(format!(",P?PROP{n}")),
+            Kind::Attribute if n < if v3 { 32 } else { 48 } => Some(format!(",FLAG{n}")),
+            Kind::Text if n != 0 && self.found.strings.contains(&n) => self
+                .story
+                .text(self.story.layout().string(n))
+                .ok()
+                .map(|(s, _)| quote(&s)),
+            Kind::Routine if n != 0 => symbol(self.story, self.found, n)
+                .filter(|s| !s.starts_with('"'))
+                .map(|s| format!(",{s}")),
+            _ => None,
+        }
+    }
+
     fn form(&self, line: &Line, mut stack: Vec<String>) -> Result<String, String> {
         use Op::*;
         let ins = line.insn;
@@ -259,6 +300,8 @@ impl Writer<'_> {
             .map(|(i, &x)| {
                 if x == Operand::Variable(0) {
                     pop()
+                } else if let Some(s) = self.literal(line, i, x) {
+                    s
                 } else if let Operand::Large(n) = x
                     && let Some(callee) = line.call
                     && let Some(kind) = self.found.args.get(&(callee, i))
@@ -605,9 +648,16 @@ pub(crate) fn write(
         out.push_str(">\n");
     }
     let mut report = metrics::report(&rows);
+    let mut counts = BTreeMap::<_, usize>::new();
+    for kind in symbols.types.literals.values() {
+        *counts.entry(*kind).or_default() += 1;
+    }
+    report["types"] = serde_json::json!({
+        "literals":counts.into_iter().map(|(k,v)|(format!("{k:?}"),v)).collect::<BTreeMap<_,_>>(),
+        "object_vectors":symbols.types.vectors.values().filter(|&&kind|kind==Kind::Object).count(),
+    });
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
-    let decoded: usize = found.routines.iter().map(|r| r.code.len()).sum();
-    report["coverage"] = serde_json::json!({"emitted":instructions,"decoded":decoded,"excluded_candidates":found.routines.len()-symbols.code.len(),"share":instructions as f64/decoded as f64});
+    report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions);
     Ok((out, report))
 }
 

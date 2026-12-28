@@ -3,7 +3,10 @@ use super::Symbols;
 use crate::{Op, Operand, Routine, Story, Target};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write,
+};
 
 #[derive(Default, Serialize)]
 pub(super) struct Metrics {
@@ -57,6 +60,11 @@ impl Metrics {
 
 pub(super) fn report(rows: &[Metrics]) -> Value {
     let rows = json!(rows);
+    let distributions = distributions(&rows);
+    json!({"routines":rows,"distributions":distributions})
+}
+
+pub(crate) fn distributions(rows: &Value) -> Value {
     let mut distributions = json!({});
     if let Some(first) = rows[0].as_object() {
         for field in first.keys().filter(|f| *f != "entry") {
@@ -75,11 +83,132 @@ pub(super) fn report(rows: &[Metrics]) -> Value {
             distributions[field] = json!({
                 "median":values[(n-1)/2],
                 "p90":values[n-1-n/10],
+                "p95":values[n-1-n/20],
+                "p99":values[n-1-n/100],
                 "worst":values[n-1],
             });
         }
     }
-    json!({"routines":rows,"distributions":distributions})
+    distributions
+}
+
+/// Exclusions retain their raw instruction count. A data explanation must
+/// cover the entire candidate, including the header and every local default.
+pub(super) fn coverage(
+    story: &Story,
+    symbols: &Symbols<'_>,
+    objects: &[crate::Object],
+    emitted: usize,
+) -> Value {
+    let all = &symbols.found.routines;
+    let decoded: usize = all.iter().map(|r| r.code.len()).sum();
+    let first = &symbols.code[0];
+    let start = first.address.unwrap_or(first.entry.saturating_sub(1));
+    let stop = symbols
+        .code
+        .last()
+        .unwrap()
+        .code
+        .last()
+        .map_or(start, |l| l.insn.next);
+    let layout = story.layout();
+    let mut excluded = Vec::new();
+    let mut data = 0;
+    let mut texts = BTreeMap::new();
+    if all.len() != symbols.code.len() {
+        let mut record = |n: u16, at: u32, kind: &'static str| {
+            let text = layout.string(n);
+            if text >= stop && symbols.strings.contains(&n) {
+                texts.entry(text).or_insert((at, kind));
+            }
+        };
+        for line in symbols.code.iter().flat_map(|r| &r.code) {
+            for (i, (at, operand)) in line.insn.places().enumerate() {
+                if symbols.types.literals.get(&(line.insn.pc, i)) == Some(&super::Kind::Text)
+                    && let Some(n) = operand.constant()
+                {
+                    record(n, at, "text_operand");
+                }
+            }
+        }
+        for &variable in symbols.found.xrefs.globals.keys() {
+            let at = layout.globals + 2 * u32::from(variable - 16);
+            if let Ok(n) = story.memory().word(at) {
+                record(n, at, "global");
+            }
+        }
+        let mut words = |at: u32, bytes: &[u8], kind| {
+            for (i, &pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                record(u16::from_be_bytes(pair), at + 2 * i as u32, kind);
+            }
+        };
+        for p in objects.iter().flat_map(|o| &o.properties) {
+            words(p.address, &p.data, "property");
+        }
+        for &table in symbols.tables.range(..start) {
+            let limit = if table >= layout.high {
+                start
+            } else {
+                layout.static_base
+            };
+            let end = symbols
+                .tables
+                .range(table + 1..)
+                .next()
+                .map_or(limit, |&n| n.min(limit));
+            if table < end {
+                words(
+                    table,
+                    &story.bytes()[table as usize..end as usize],
+                    "table_word",
+                );
+            }
+        }
+    }
+    let begin = all.partition_point(|r| r.start() < first.start());
+    for r in all[..begin]
+        .iter()
+        .chain(&all[begin + symbols.code.len()..])
+    {
+        let address = r.start();
+        let end = r.code.last().map_or(r.entry, |l| l.insn.next);
+        let instructions = r.code.len();
+        let mut spans = Vec::new();
+        let mut pos = address;
+        while pos < end {
+            if pos >= layout.high
+                && pos < start
+                && let Some(&table) = symbols.tables.range(layout.high..=pos).next_back()
+            {
+                let until = symbols
+                    .tables
+                    .range(table + 1..)
+                    .next()
+                    .map_or(start, |&b| b.min(start));
+                spans.push(json!({"table":table,"end":until}));
+                pos = until;
+            } else if let Some((&text, &(reference, kind))) = texts.range(..=pos).next_back()
+                && let Ok((_, until)) = story.text(text)
+                && until > pos
+            {
+                spans.push(json!({"text":text,"end":until,"reference":reference,"kind":kind}));
+                pos = until;
+            } else {
+                break;
+            }
+        }
+        let explained = pos >= end;
+        if explained {
+            data += instructions;
+        }
+        excluded.push(json!({"address":address,"end":end,"instructions":instructions,"data":explained,"spans":spans}));
+    }
+    json!({
+        "decoded":decoded,"emitted":emitted,"excluded_candidates":excluded.len(),
+        "share":emitted as f64/decoded as f64,
+        "data_instructions":data,"unresolved":decoded-emitted-data,
+        "code_share":emitted as f64/(decoded-data) as f64,"exclusions":excluded,
+    })
 }
 
 /// Canonical instruction sequence with instruction and routine indices for targets.
@@ -191,6 +320,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sweep_needs_evidence_for_the_entire_span() {
+        let mut bytes = vec![0; 0x140];
+        bytes[0] = 3;
+        bytes[4..8].copy_from_slice(&[1, 0, 1, 0x21]);
+        bytes[15] = 128;
+        bytes[0x101] = 0xb0;
+        bytes[0x121] = 0xba;
+        bytes[0x129] = 0xb1;
+        bytes[0x12a..0x12c].copy_from_slice(&[0x94, 0xa5]);
+        for linked in [false, true] {
+            bytes[65..67].copy_from_slice(if linked { &[0x91, 0] } else { &[0, 0x91] });
+            let story = Story::new(bytes.clone()).unwrap();
+            let found = crate::disassemble(&story, &[], true);
+            let mut symbols = Symbols::new(&story, &found).unwrap();
+            assert_eq!(symbols.code.len(), 1);
+            symbols.tables.insert(0x100);
+            symbols.tables.insert(64);
+            let report = coverage(&story, &symbols, &[], 1);
+            assert_eq!(report["decoded"], 3, "{report}");
+            assert_eq!(report["data_instructions"], if linked { 2 } else { 1 });
+            assert_eq!(report["code_share"], if linked { 1.0 } else { 0.5 });
+            assert_eq!(report["exclusions"][0]["spans"][0]["table"], 0x100);
+            if linked {
+                assert_eq!(report["exclusions"][1]["spans"][0]["reference"], 64);
+            } else {
+                assert_eq!(report["unresolved"], 1);
+            }
+        }
+    }
+
+    #[test]
     fn nested_forms() {
         let mut m = Metrics {
             instructions: 2,
@@ -218,7 +378,7 @@ mod tests {
         let out = report(&rows);
         assert_eq!(
             out["distributions"]["depth"],
-            json!({"median":5,"p90":9,"worst":10})
+            json!({"median":5,"p90":9,"p95":10,"p99":10,"worst":10})
         );
         assert_eq!(out["routines"][0]["depth"], 10);
         assert_eq!(report(&[])["distributions"], json!({}));

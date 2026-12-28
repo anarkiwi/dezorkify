@@ -364,6 +364,87 @@ fn lines_that_are_read_to_their_ends_are_whole() {
 }
 
 #[test]
+fn saved_line_pointers_lead_to_the_attributes_of_each_object() {
+    let code =
+        CODE.replace(
+            "    takes:",
+            "    takes:
+    je l2 6 ?first
+    storew RECORD 6 l5
+    jump found
+    first:
+    storew RECORD 5 l5
+    found:",
+        )
+        .replace(
+            "    loadw RECORD 4 -> sp",
+            "    call_vs @look -> sp
+    loadw RECORD 4 -> sp",
+        ) + "look(1)
+        loadw RECORD 5 -> l1
+        jz l1 ?second
+        loadb l1 4 -> sp
+        loadb l1 5 -> sp
+        jump test
+        second:
+        loadw RECORD 6 -> l1
+        jz l1 ?rfalse
+        loadb l1 6 -> sp
+        loadb l1 7 -> sp
+        test:
+        store 1 7
+        test_attr 1 l1 ?wanted
+        wanted:
+        test_attr 1 sp ?rtrue
+        rfalse
+    ";
+    let grammar = interpreted(&story(&world(&code))).grammar;
+    assert_eq!(grammar.extent, Extent::Whole, "{:?}", grammar.missing);
+    assert_eq!(lines(&grammar), planned());
+    for line in grammar.verbs.iter().flat_map(|v| &v.lines) {
+        if line.objects == Some(0) {
+            assert!(line.attributes.is_empty());
+            continue;
+        }
+        let [wanted] = line.attributes.as_slice() else {
+            panic!("{line:?}")
+        };
+        let place = usize::from(line.objects.unwrap());
+        assert_eq!((wanted.place, wanted.number), (Some(place), 5));
+        assert_eq!(wanted.at, line.address + 3 + 2 * place as u32);
+        assert_eq!(line.others, [wanted.at - 1]);
+    }
+    let prompts = code
+        .replace(
+            "    parsed:",
+            "    parsed:
+    jz g25 ?one
+    store 18 2
+    jump ready
+    one:
+    store 18 1
+    ready:",
+        )
+        .replace("call_vs @match l4 6 0 -> sp", "nop");
+    let played = story(&world(&prompts));
+    let derived = interpreted(&played).grammar;
+    let wants = grammar::wants(played.bytes(), &derived, &["#110"], &["lamp".into()]);
+    assert!(wants.wrong.is_empty(), "{wants:?}");
+    assert_eq!(wants.seen.len(), 5, "{wants:?}");
+    let wrong = code.replace("loadw RECORD 5 -> l1", "loadw RECORD 7 -> l1");
+    let grammar = interpreted(&story(&world(&wrong))).grammar;
+    assert_eq!(grammar.extent, Extent::Partial);
+    assert!(
+        grammar
+            .verbs
+            .iter()
+            .flat_map(|v| &v.lines)
+            .filter(|l| l.objects == Some(1))
+            .all(|l| l.attributes.is_empty())
+    );
+}
+
+#[test]
 fn directions_are_what_the_reader_is_asked_for() {
     let world = world(CODE);
     let story = story(&world);

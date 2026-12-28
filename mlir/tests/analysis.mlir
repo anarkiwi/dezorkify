@@ -2827,7 +2827,7 @@ func.func @start() -> i16 {
   %to = arith.addi %from, %sixteen : i16
   cf.br ^step(%from : i16)
 ^step(%i: i16):
-  // CHECK: arith.addi{{.*}}{z.in = [#z.range<1000 to 2015 by 1>, #z.numbers<1>]
+  // CHECK: arith.addi{{.*}}{z.in = [#z.numbers<1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015>, #z.numbers<1>]
   %i.next = arith.addi %i, %one : i16
   %i.more = arith.cmpi ne, %i.next, %to : i16
   cf.cond_br %i.more, ^step(%i.next : i16), ^end
@@ -3466,5 +3466,61 @@ func.func @start() -> i16 {
   %3 = z.loadb %before[%one]
   %4 = arith.addi %2, %3 : i16
   return %4 : i16
+}
+}
+
+// -----
+
+// The index at the join can be anything. Its finite predecessor alone
+// would register the adjacent table under a second owner.
+module attributes {z.version = 5 : i32, z.entry = @start,
+    z.bytes = dense<[5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %two = arith.constant 2 : i16
+  %base = arith.constant 1000 : i16
+  %adjacent = arith.constant 1004 : i16
+  %small = z.random %two
+  %coin = z.random %two
+  %branch = arith.cmpi eq, %coin, %two : i16
+  cf.cond_br %branch, ^join(%small : i16), ^other
+^join(%index: i16):
+  %read = z.loadw %base[%index]
+  z.storew %read, %base[%index]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0>]
+  %other = z.loadw %adjacent[%zero]
+  return %other : i16
+^other:
+  %any = z.loadw %zero[%zero]
+  cf.br ^join(%any : i16)
+}
+}
+
+// -----
+
+// Both incoming values must reach the cycle before widening the sum.
+module attributes {z.version = 5 : i32, z.entry = @start,
+    z.bytes = dense<[5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %seven = arith.constant 7 : i16
+  %a = z.loadb %zero[%zero]
+  %b = z.loadb %one[%zero]
+  %branch = arith.cmpi eq, %a, %one : i16
+  cf.cond_br %branch, ^step(%one : i16), ^more
+^step(%n: i16):
+  // CHECK: arith.addi{{.*}}z.out = [#z.range<1 to 511 by 1>]
+  %inc = arith.addi %n, %one : i16
+  %next = arith.andi %inc, %seven : i16
+  %end = arith.cmpi eq, %next, %zero : i16
+  cf.cond_br %end, ^exit, ^step(%next : i16)
+^more:
+  %sum = arith.addi %a, %b : i16
+  cf.br ^step(%sum : i16)
+^exit:
+  return %inc : i16
 }
 }

@@ -119,7 +119,7 @@ Any Objects::value(Sets &sets, Any objects, int number) {
                                   : int16_t(first << 8 |
                                             uint8_t(bytes[cell->address + 1])));
   });
-  return made = sets.of(all);
+  return made = sets.listed(all);
 }
 
 Any Objects::where(Sets &sets, Any objects, int number, Any written,
@@ -130,7 +130,7 @@ Any Objects::where(Sets &sets, Any objects, int number, Any written,
         test(sets.join(value(sets, sets.of(object), number),
                        object ? written : nullptr)))
       all.push_back(object);
-  return sets.meet(objects, sets.of(all));
+  return sets.meet(objects, sets.listed(all));
 }
 
 Any Objects::address(Sets &sets, Any objects, int number) {

@@ -93,6 +93,10 @@ impl Test {
 #[derive(Debug, Default)]
 pub struct Seen {
     pub reads: BTreeSet<Read>,
+    /// The line addresses saved at each word of a parser record.
+    pub saved: BTreeMap<u32, BTreeSet<u16>>,
+    /// How far the reader advances from a table address.
+    pub strides: BTreeMap<u16, BTreeSet<u16>>,
     pub tests: BTreeSet<Test>,
     /// The calls that got what was read, with its addresses.
     pub calls: BTreeSet<((usize, u32), Vec<u32>)>,
@@ -290,6 +294,28 @@ fn step(whole: &Whole, mut state: State, seen: &mut Seen) -> Vec<State> {
         }
     } else {
         match (insn.op, &operands[..]) {
+            (Op::Storew, &[base, index, value]) if value.from == From::Table => {
+                if let (Some(at), Some(index), Some(line)) =
+                    (base.number, index.number, value.number)
+                {
+                    let cell = at.wrapping_add(index.wrapping_mul(2));
+                    seen.saved.entry(cell.into()).or_default().insert(line);
+                }
+            }
+            (Op::Add, &[a, b]) => {
+                let (base, step) = if a.from == From::Table {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if base.from == From::Table
+                    && step.from == From::Else
+                    && let (Some(at), Some(width)) = (base.number, step.number)
+                {
+                    seen.strides.entry(at).or_default().insert(width);
+                }
+                result = calculate(insn.op, a, b);
+            }
             (Op::Loadb | Op::Loadw, &[base, index]) => {
                 result = load(whole, seen, (routine, insn), base, index);
             }

@@ -1,4 +1,5 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
+mod source;
 use super::{hexadecimal, open, play};
 use crate::{Disassembly, Object, Story, disassemble, zil};
 use clap::Args;
@@ -221,6 +222,19 @@ impl Game<'_> {
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
             )?;
+            let originals = files(&self.path.join("source"))?
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zil")))
+                .map(|p| Ok(String::from_utf8_lossy(&fs::read(p)?).into_owned()))
+                .collect::<Result<Vec<_>>>()?;
+            let mut comparison = source::compare(&originals, &text);
+            fs::write(
+                dir.join("source.json"),
+                serde_json::to_vec_pretty(&comparison)?,
+            )?;
+            comparison["pairs"] = json!(comparison["pairs"].as_array().unwrap().len());
+            report["source"] = comparison;
+            report["types"] = metrics["types"].clone();
             report["coverage"] = metrics["coverage"].clone();
             report["distributions"] = metrics["distributions"].clone();
             report["routines"] = json!(metrics["routines"].as_array().unwrap().len());
@@ -339,6 +353,19 @@ fn regressions(old: &Value, new: &Value) -> Vec<String> {
             if a["built"] == true && b["built"] != true {
                 lost.push(format!("{game} {arm} build"));
                 continue;
+            }
+            if arm.ends_with("recovered") {
+                for metric in [
+                    "/coverage/emitted",
+                    "/objects/names/f1",
+                    "/objects/placements/f1",
+                ] {
+                    if let Some(previous) = a.pointer(metric).and_then(Value::as_f64)
+                        && b.pointer(metric).and_then(Value::as_f64) < Some(previous)
+                    {
+                        lost.push(format!("{game} {arm} {metric}"));
+                    }
+                }
             }
             if let Some(runs) = a["runs"].as_object() {
                 for (key, run) in runs {
@@ -567,6 +594,25 @@ mod tests {
             compare(std::slice::from_ref(&budget), std::slice::from_ref(&budget))["pass"],
             false
         );
+    }
+
+    #[test]
+    fn coverage_and_placements_are_checked() {
+        let game = |count, score| {
+            json!({"lamp":{"recovered":{
+                "coverage":{"emitted":count},"objects":{"placements":{"f1":score}}
+            }}})
+        };
+        let old = game(24, 1.);
+        let new = game(23, 0.5);
+        assert_eq!(
+            regressions(&old, &new),
+            [
+                "lamp recovered /coverage/emitted",
+                "lamp recovered /objects/placements/f1"
+            ]
+        );
+        assert!(regressions(&new, &old).is_empty());
     }
 
     #[test]

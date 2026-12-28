@@ -53,16 +53,30 @@ If the code or the texts change their size, each packed address of a routine or 
 A number that only equals the address of something is never made a label. The end of the output lists, in comments,
 
 * the words that equal the packed address of a routine or text and are no labels, with the address of the word and that address. Many are plain numbers, or parts of two words;
-* the calls and prints that get an address that is not followed to its end, with the instructions that it comes from there.
+* the calls and prints that get an address that is not followed to its end, with each source instruction and the reason tracing stopped there.
 
 The command says on standard error how many there are. If there are none of the second kind, all calls and prints have labels. A comparison of an address with a number can still be in the first list.
 
 `--move-code=N` puts N bytes before the first routine. A story that plays the same after that does not depend on where its code is, as far as it was played.
 
+### Relocating indirect calls and prints
+
+The static pass follows stores into fields with the same table base and word index. For a pointer advanced by a constant stride to a tested end, the stride and field offset select the initial words. A shuffled list has its own rule that checks the count, cursor, random index and containing table. The grammar and room exit readers can also identify action slots and fields of an exit of a specific size. Partial evidence adds labels while leaving unproven cases in the report.
+
+Supply one or more input files to add evidence from play. Each replay starts with a fresh machine. For example,
+
+```sh
+dezorkify zap game.z3 --facts=game.json --inputs=commands.txt --inputs=movement.txt --seeds=1,2,3 --move-code=100 > moved.zap
+```
+
+The observer follows copies through arguments, locals, the stack, return values, globals, properties and word stores. It checks the original word against the address consumed by a call or print. Equal operands of an observed successful equality test can carry the same label. Arithmetic loses the origin and overlapping writes invalidate it. The observer omits words read as separate bytes. The per-input instruction budget defaults to one million and can be changed with `--budget`.
+
+For relocation with facts or replay evidence, the packed code region follows the same layout rule as the ZIL writer. A sweep candidate in an adjacent data table stays in the table even when its PC occurs in the facts. Run the rebuilt story on the same inputs and compare its output. Replay evidence only covers executed paths and does not clear static diagnostics.
+
 ## Limits
 
 * The facts say what can be. A word that they let come to a print and that starts a text becomes a label, even if no run prints it.
-* An address that is computed, or read through a base that the facts do not know, is not followed.
+* Computed packed addresses and unknown table layouts can leave calls or prints unresolved.
 * ZAPF numbers the abbreviations in the order of their places. Those that the story has in another order are bytes, and texts that use them are longer until `--built` writes them as bytes.
 * A routine that only the sweep found, and that lies in a table of the Standard, is written as data.
 * ZAPF has to encode the abbreviations as the story has them, because nothing below the first routine can move. `--built` refuses a story where it does not.

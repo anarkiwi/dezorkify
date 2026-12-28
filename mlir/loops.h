@@ -36,6 +36,10 @@ public:
   /// that is constants alone.
   llvm::ArrayRef<mlir::Value> roots() const { return starts; }
 
+  /// Addresses of records in a loop bounded by a count in fixed memory.
+  std::optional<std::pair<unsigned, Any>> records(Sets &sets,
+                                                  const Facts &facts) const;
+
   using Tuple = llvm::SmallVector<Any>;
   /// What the arguments of the header can be together if the loop is run from
   /// each number of a root. An argument that is not one number in each tuple

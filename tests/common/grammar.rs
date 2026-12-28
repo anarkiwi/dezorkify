@@ -5,7 +5,7 @@ use crate::{
     play::BUDGET,
 };
 use dezorkify::{
-    Input, Machine, Observer, Op, Operand, Snapshot, Story,
+    Input, Machine, Observer, Operand, Snapshot, Story,
     idioms::{Grammar, Line, Verb},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -302,8 +302,8 @@ struct Looks<'a> {
     /// The loads of the routines of actions. From the first one on the parser is done.
     acts: BTreeSet<u32>,
     done: bool,
-    /// Whether the number of each `test_attr` varies.
-    tests: BTreeMap<u32, bool>,
+    /// The tests that can consume a number from a line.
+    tests: BTreeSet<u32>,
     /// Each address that was read, with the first test after that and the number that it got.
     looks: Vec<(u32, Option<(u32, u16)>)>,
 }
@@ -318,11 +318,9 @@ impl Observer for Looks<'_> {
             return true;
         }
         let story = self.story;
-        let varies = *self.tests.entry(pc).or_insert_with(|| {
-            let insn = story.decode(pc).unwrap();
-            insn.op == Op::TestAttr && insn.operands()[1].constant().is_none()
-        });
-        if let (true, Some(look)) = (varies, self.looks.last_mut()) {
+        if self.tests.contains(&pc)
+            && let Some(look) = self.looks.last_mut()
+        {
             look.1
                 .get_or_insert_with(|| (pc, operands(machine, story, pc)[1]));
         }
@@ -352,7 +350,11 @@ pub fn wants(story: &[u8], grammar: &Grammar, lines: &[&str], nouns: &[String]) 
         known: &known,
         acts: grammar.tables.iter().map(|table| table.at).collect(),
         done: false,
-        tests: BTreeMap::new(),
+        tests: grammar
+            .choices
+            .iter()
+            .flat_map(|choice| choice.attribute_tests.iter().copied())
+            .collect(),
         looks: Vec::new(),
     };
     let start = machine.snapshot();
@@ -378,13 +380,16 @@ pub fn wants(story: &[u8], grammar: &Grammar, lines: &[&str], nouns: &[String]) 
             continue;
         }
         machine.run(&mut looks, BUDGET);
+        // A parser may continue to a second omitted noun in the same command.
+        let mut next = missing;
         for (at, test) in &looks.looks {
             let (place, number) = known[at];
             wants.read.insert(*at);
             if let &Some((pc, got)) = test {
                 wants.tests += 1;
-                if got == number && place == Some(missing) {
+                if got == number && place.is_some_and(|place| (missing..=next).contains(&place)) {
                     wants.seen.insert(*at);
+                    next = next.max(place.unwrap() + 1);
                 } else {
                     let what =
                         format!("{command}: {at:x} is {number} for {place:?}, {pc:x} got {got}");

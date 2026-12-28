@@ -75,7 +75,11 @@ Some later stories have a parser that is a machine with a stack: tables say for 
 * the instructions that load the address of the word, and
 * the numbers of properties that `get_prop_addr` gets.
 
-Data that are an address stand for the number of a verb, and `number` is that address. A `loadw` in the same routine that takes another address from there is a candidate, as the data themselves are, if following addresses back from the index of a table of routines comes to it. From there the steps of the grammar are the same, over all ways, and `choices` has no `table`. `objects` is the last place whose preposition the line is compared for, even if that is nothing. `missing` counts the bytes between lines that no code reads that was followed: what else a line has, such as attributes, is read from a record later, and is not known here.
+Data that are an address stand for the number of a verb, and `number` is that address. A `loadw` in the same routine that takes another address from there is a candidate, as the data themselves are, if following addresses back from the index of a table of routines comes to it. From there the steps of the grammar are the same, over all ways, and `choices` has no `table`. `objects` is the last place whose preposition the line is compared for, even if that is nothing.
+
+When the parser stores a line pointer in a record, the interpreter follows loads of that word through arguments and copies to later byte and word reads. The increment used to advance from one line to the next bounds the fields of the line. For a final line the interpreter uses the common increment found for the same record cell at the same verb selection site. An ambiguous increment leaves those fields unresolved.
+
+A field that reaches the attribute operand of `test_attr` belongs to the preceding preposition slot, including an empty preposition. Other fields such as search options appear under `others` by address. `missing` counts bytes between successive lines for which no reader was found.
 
 A run shows that a word comes to an instruction. A word that does not is only not listed: a verb that the parser does not take when it stands alone would be missing.
 
@@ -93,7 +97,7 @@ A run shows that a word comes to an instruction. A word that does not is only no
 
 ## Limits
 
-Where the data of words lead to the lines, the attributes in a line are not known, so that the grammar is `partial`.
+Record recovery requires a known address for the saved pointer and constant field offsets. It does not infer a record layout from byte values. There is no following line to bound the missing-byte check for a final line.
 
 Attribute 0 is ambiguous: a line can have it for no attribute, and it is left out only where the facts know that no test gets it.
 
@@ -104,8 +108,8 @@ Attribute 0 is ambiguous: a line can have it for no attribute, and it is left ou
 | `tests/idioms.rs`: small worlds in which the meaning of each size is known, and changes of their code | Rules that are wrong, or that hold for code that does something else |
 | `tests/common/exits.rs`: play with each direction in each place that these lead to, and in each other place with the player put there. The first place that the reader puts the player in, the text, and the number that the word gave are compared with the exit | Exits that are not what happens |
 | `tests/grammar.rs`: parsers with two forms of lines and known tables, and changes of their code | The same for grammar |
-| `tests/parser.rs`: a parser with a stack, records and synonyms, and changes of its code | The same for runs with each word |
-| `tests/common/grammar.rs`: play with a command for each word of a verb and each form of its lines. The line that the parser takes the action from and the routine that is called are compared with those that were derived. Then the same commands without their last object, for which the parser looks: the first `test_attr` with a variable number after it has read the byte of an attribute has to get that number, and the object that is missing has to be that of its `place` | Lines and attributes that are not what happens |
+| `tests/parser.rs`: a parser with a stack, records and synonyms, including a saved line pointer read by another routine, a changed record slot, and replay with each final object omitted | The same for runs with each word |
+| `tests/common/grammar.rs`: play with a command for each word of a verb and each form of its lines. The line that the parser takes the action from and the routine that is called are compared with those that were derived. Then the same commands without their last object, for which the parser looks: the first `test_attr` in `choices.attribute_tests` after it has read the byte of an attribute has to get that number, and the `place` must match the omitted object. A parser that looks for both omitted nouns may advance to the next place after testing the first | Lines and attributes that are not what happens |
 | `tests/mlir.rs`: that play for published stories, with the facts of the plugin. `IDIOMS=DIRECTORY` does the same in `tests/idioms.rs` for other stories with their files | Rules that do not hold in published stories |
 | `tools/mutate.py`: mutations of the interpretation | Tests that prove nothing |
 
