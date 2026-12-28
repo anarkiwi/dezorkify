@@ -3438,3 +3438,33 @@ func.func @bytes(%from: i16) -> i16 {
   return %1 : i16
 }
 }
+
+// -----
+
+// A word has no second byte after the last one of memory, so the run stops and
+// nothing is written.
+// PROVEN: module attributes {z.assumes = ["LEGAL"
+module attributes {z.version = 5 : i32, z.entry = @start,
+    z.bytes = dense<[5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %last = arith.constant -1 : i16
+  %before = arith.constant 1000 : i16
+  %any = z.random %two
+  %0 = arith.cmpi eq, %any, %one : i16
+  z.storew %one, %last[%zero]
+  cf.cond_br %0, ^store(%last : i16), ^store(%before : i16)
+^store(%1: i16):
+  z.storew %two, %1[%zero]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0>]
+  %2 = z.loadb %last[%zero]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 2>]
+  %3 = z.loadb %before[%one]
+  %4 = arith.addi %2, %3 : i16
+  return %4 : i16
+}
+}

@@ -38,7 +38,7 @@ What is standard stays standard: a routine is a `func.func`, a branch is `cf.con
 | Group | Operations | Why not standard |
 | --- | --- | --- |
 | Arithmetic | `div rem lsh ash` | `arith` leaves -32768 / -1 and shifts by 16 or more undefined, and [vm.md](vm.md) defines them |
-| Memory | `loadb loadw storeb storew`, with base and index apart, `scan copy` | addresses wrap at 65536, and a base is a value |
+| Memory | `loadb loadw storeb storew`, with base and index apart, `scan copy` | addresses wrap at 65536, but a word at 65535 stops the run, and a base is a value |
 | Variables | `get set` of globals, `push pop getvar setvar` | globals are at an address of memory, and the others are for routines that keep their variables |
 | Objects | `attr setattr parent sibling child insert remove prop setprop propaddr proplen propnext` | |
 | Calls | `dispatch %address(args) [@r1, @r2, ...]`, `arguments`, `catch` | a call through a value. The analysis gives it the routines that it goes to, and `complete` if they are all. A constant one is `func.call` |

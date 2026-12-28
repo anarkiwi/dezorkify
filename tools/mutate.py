@@ -650,6 +650,7 @@ CHANGES = [
         "        ;",
     ),
     ("assumptions after the last fact of a block are lost", ANALYSIS, " && !told.live)", ")"),
+    ("a word goes on after the end of memory", ANALYSIS, ".last() > UINT16_MAX;", ".last() < 0;"),
     ("a run ends after one sweep", ANALYSIS, "if (waiting.any())\n      continue;", ""),
     ("no gate is left", ANALYSIS, "again(gate->enters + 1);", ";"),
     ("a test that is known goes both ways", ANALYSIS, "if (only && to != only)", "if (false)"),

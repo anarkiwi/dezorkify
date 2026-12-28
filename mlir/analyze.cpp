@@ -1886,6 +1886,12 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     int at = uint16_t(base->low + width * index->low);
     return Span{at, at, 0, width};
   };
+  // Memory does not go on at 0 within a word, so that the run stops there.
+  auto stops = [&](Any base, Any index) {
+    return one(base) && one(index) && address(base, index).last() > UINT16_MAX;
+  };
+  if (stops(base, index))
+    return;
   if (one(base) && one(index))
     if (auto global = word(base, index)) {
       write(address(base, index), value);
@@ -1913,6 +1919,8 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     return;
   }
   each(sets, base, index, [&](Any base, Any index) {
+    if (stops(base, index))
+      return;
     bool single = one(base) && one(index);
     auto where = single ? address(base, index) : span(base, index, width);
     if (where) {

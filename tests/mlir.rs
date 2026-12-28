@@ -583,7 +583,7 @@ fn made() -> Vec<(String, Vec<u8>)> {
         .map(|v| ("play", v))
         .chain([5, 6, 8].map(|v| ("keys", v)));
     let fixtures = fixtures.map(|(name, v)| (format!("{name} {v}"), play::compile(name, v)));
-    let random = (0..90u64).map(|seed| {
+    let random = (0..100u64).map(|seed| {
         let version = 3 + (seed % 6) as u8;
         (
             format!("{seed} {version}"),
