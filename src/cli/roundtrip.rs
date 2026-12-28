@@ -1,4 +1,5 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
+mod benchmark;
 mod coverage;
 mod source;
 use super::{hexadecimal, open, play};
@@ -311,6 +312,8 @@ impl Game<'_> {
             .stdout(log)
             .status()?;
         if !status.success() {
+            let log = fs::read(dir.join("build.log"))?;
+            report["diagnostics"] = json!(benchmark::errors(&String::from_utf8_lossy(&log)));
             report["error"] = json!(format!("ZILF {status}"));
             return Ok(report);
         }
@@ -358,6 +361,7 @@ impl Game<'_> {
         let mut control = Traces::new();
         let header = self.story.bytes();
         let mut game = json!({"sha256":found.sha256, "version":header[0], "release":u16::from_be_bytes([header[2],header[3]]), "serial":String::from_utf8_lossy(&header[18..24])});
+        game["compiler"] = json!(benchmark::compiler(header));
         game["execution"] = self.paths.report(&found);
         if !self.options.stories_only {
             game["control"] = self.build("control", Some("source"), &found, false, &mut control)?;
@@ -642,7 +646,11 @@ pub fn run(options: &Options) -> Result<bool> {
             .collect::<std::result::Result<BTreeMap<_, _>, _>>()
     })?;
     let games = Value::Object(games.into_iter().collect());
-    let lost = regressions(&old, &games);
+    let benchmark = benchmark::report(&games, &old);
+    let mut lost = regressions(&old, &games);
+    for name in benchmark["lost"].as_array().unwrap() {
+        lost.push(format!("{} lost exact recovery", name.as_str().unwrap()));
+    }
     let total = games
         .as_object()
         .unwrap()
@@ -675,7 +683,7 @@ pub fn run(options: &Options) -> Result<bool> {
         scores["archive"] =
             json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
     }
-    let report = json!({"config":config,"games":games,"summary":scores,"regressions":lost});
+    let report = json!({"config":config,"games":games,"summary":scores,"regressions":lost,"benchmark":benchmark});
     fs::write(
         options.output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,

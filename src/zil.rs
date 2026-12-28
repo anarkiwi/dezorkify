@@ -2,8 +2,10 @@
 mod data;
 mod flow;
 mod grammar;
+mod inform;
 mod lalr;
 pub(crate) mod metrics;
+mod recovery;
 mod types;
 mod v6;
 use types::Kind;
@@ -29,7 +31,9 @@ struct Symbols<'a> {
     found: &'a Disassembly,
     code: &'a [Routine],
     strings: BTreeSet<u16>,
+    string_bounds: BTreeSet<u32>,
     parser: Option<v6::Parser>,
+    inform: Option<inform::Parser>,
     args: BTreeMap<(u32, usize), v6::Argument>,
     lalr: Option<[u32; 2]>,
     properties: data::PropertyUses,
@@ -44,7 +48,7 @@ pub(crate) fn packed_code(
     found: &Disassembly,
 ) -> Result<std::ops::Range<usize>, String> {
     let all = &found.routines;
-    let root = |r: &Routine| r.basis == crate::Basis::Decoded;
+    let root = |r: &Routine| r.basis == crate::Basis::Decoded && !r.code.is_empty();
     let mut first = all.iter().position(root).ok_or("no entry routine")?;
     let mut end = all.iter().rposition(root).unwrap() + 1;
     let layout = story.layout();
@@ -58,6 +62,7 @@ pub(crate) fn packed_code(
             if let Some(at) = line.insn.routine_address(layout)
                 && (at < all[first].start() || at > all[end - 1].start())
                 && let Ok(i) = all.binary_search_by_key(&at, Routine::start)
+                && !all[i].code.is_empty()
             {
                 first = first.min(i);
                 end = end.max(i + 1);
@@ -114,8 +119,10 @@ impl<'a> Symbols<'a> {
         Ok(Self {
             found,
             code,
+            string_bounds: recovery::string_bounds(story, code, &strings),
             strings,
             parser: None,
+            inform: None,
             args: if layout.version == 6 {
                 v6::arguments(code)
             } else {
@@ -179,6 +186,7 @@ struct Writer<'a> {
     words: BTreeMap<u32, String>,
     objects: Vec<String>,
     grammar: Option<grammar::Grammar>,
+    soft_globals: bool,
 }
 
 impl Writer<'_> {
@@ -212,7 +220,11 @@ impl Writer<'_> {
                 _,
             ) => return (n as i16).to_string(),
             _ if data::address_operand(op, i) && u32::from(n) == self.story.layout().dictionary => {
-                return "<GET 0 4>".into();
+                return if self.found.inform.is_some() {
+                    ",IF-DICT".into()
+                } else {
+                    "<GET 0 4>".into()
+                };
             }
             (GetProp | GetPropAddr | PutProp | GetNextProp, 1) if n != 0 => {
                 return format!(",P?PROP{n}");
@@ -265,6 +277,19 @@ impl Writer<'_> {
 
     fn literal(&self, line: &Line, i: usize, x: Operand) -> Option<String> {
         let n = x.constant()?;
+        // ZILF sorts the string pool, so the empty string is its lower bound.
+        if i == 2 && self.found.string_bounds.contains(&line.insn.pc) {
+            return Some(quote(""));
+        }
+        if i == 2
+            && self
+                .found
+                .inform
+                .as_ref()
+                .is_some_and(|parser| parser.readable.contains(&line.insn.pc))
+        {
+            return Some("<GET 0 2>".into());
+        }
         let kind = self.found.types.literals.get(&(line.insn.pc, i))?;
         let v3 = self.story.layout().version == 3;
         match kind {
@@ -336,6 +361,11 @@ impl Writer<'_> {
         {
             *index = format!("<GETB ,ID-TO-ACTION {index}>");
         }
+        if let Some(parser) = &self.found.inform
+            && let Some(form) = parser.expression(ins, &args)
+        {
+            return Ok(Form::Expr(form));
+        }
         let arg = || args.first().map(String::as_str).unwrap_or("");
         let text = || quote(line.text.as_deref().unwrap_or_default());
         let expr = match op {
@@ -346,7 +376,29 @@ impl Writer<'_> {
             {
                 self.story.bytes()[usize::from(offset)].to_string()
             }
-            CheckArgCount => format!("<ASSIGNED? L{}>", arg()),
+            CheckArgCount => match ins.operands()[0].constant() {
+                Some(0) => "<EQUAL? 0 0>".into(),
+                Some(n @ 1..=7) => format!("<ASSIGNED? L{n}>"),
+                Some(_) => "<EQUAL? 0 1>".into(),
+                None => {
+                    // Signed comparison after biasing both unsigned operands.
+                    let mut test = format!("<NOT <G? <+ {} -32768> <COND", arg());
+                    for n in (1..=7).rev() {
+                        write!(test, " (<ASSIGNED? L{n}> {})", n - 32768).unwrap();
+                    }
+                    test.push_str(" (T -32768)>>>");
+                    test
+                }
+            },
+            // Match interpreter defaults for omitted operands. Surplus
+            // constants to ERASE_WINDOW have no evaluation side effects.
+            EraseWindow
+                if args.len() > 1 && ins.operands()[1..].iter().all(|x| x.constant().is_some()) =>
+            {
+                format!("<CLEAR {}>", arg())
+            }
+            ReadChar if args.is_empty() => "<INPUT 1>".into(),
+            SetCursor if args.len() == 1 => format!("<CURSET {} 0>", arg()),
             Jump | Nop => String::new(),
             Print => return Ok(Form::Tell(text())),
             PrintRet => return Ok(Form::Tell(format!("{} CR", text()))),
@@ -409,6 +461,16 @@ impl Writer<'_> {
                     Test => "BTST",
                     SetCursor => "CURSET",
                     _ if ins.has(flag::R0) => {
+                        if let Some(at) = line.call
+                            && self
+                                .found
+                                .code
+                                .binary_search_by_key(&at, Routine::start)
+                                .is_err()
+                        {
+                            args[0] = ins.operands()[0].constant().unwrap().to_string();
+                            return Ok(Form::Expr(format!("<APPLY{}>", arguments(&args))));
+                        }
                         if let Some(at) = line.call {
                             args.remove(0);
                             return Ok(Form::Expr(format!("<R{at:X}{}>", arguments(&args))));
@@ -441,6 +503,7 @@ impl Writer<'_> {
         let mut forms: Vec<String> = Vec::new();
         let mut tell: Option<usize> = None;
         let mut pending: Vec<(usize, String, bool)> = Vec::new();
+        let mut live = None;
         let mut next = r.entry;
         for l in &r.code {
             let ins = l.insn;
@@ -462,9 +525,17 @@ impl Writer<'_> {
             }
             next = ins.next;
             let mut stack = Vec::new();
+            let mut prefix = String::new();
             let mut pure = matches!(
                 ins.op,
-                Op::Loadw | Op::Loadb | Op::Add | Op::Sub | Op::Mul | Op::Push
+                Op::Loadw
+                    | Op::Loadb
+                    | Op::GetProp
+                    | Op::GetPropAddr
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Push
             );
             if reads > 0 {
                 // A folded call after a global operand would read the global
@@ -485,6 +556,34 @@ impl Writer<'_> {
                         pure &= safe;
                     }
                 } else {
+                    // An adjacent push of a variable or literal can be consumed
+                    // even when earlier stack values cross a control-flow join.
+                    if reads > 1 {
+                        let mut first = forms.len();
+                        while stack.len() < reads
+                            && let Some(&(i, _, _)) = pending.last()
+                            && r.code[i].insn.op == Op::Push
+                            && r.code[i].insn.operands()[0] != Operand::Variable(0)
+                        {
+                            first = i;
+                            forms[i].clear();
+                            stack.push(pending.pop().unwrap().1);
+                        }
+                        // ZILF preserves each POP preceding another POP in a
+                        // temporary. Reuse slots dead on every outgoing path.
+                        let pops = reads - stack.len();
+                        if pops > 1 && r.locals.len() + (pops - 1) > 15 {
+                            let mask = live.get_or_insert_with(|| live_locals(r))[first];
+                            for slot in (1..=r.locals.len())
+                                .filter(|s| mask & (1 << s) == 0)
+                                .take(pops - 1)
+                            {
+                                write!(prefix, " <SET L{slot} <POP>>").unwrap();
+                                stack.push(format!(".L{slot}"));
+                            }
+                        }
+                        stack.reverse();
+                    }
                     pending.clear();
                     pure = false;
                 }
@@ -517,6 +616,11 @@ impl Writer<'_> {
                 }
                 Form::Expr(value) => value,
             };
+            let value = if prefix.is_empty() {
+                value
+            } else {
+                format!("<PROG (){prefix} {value}>")
+            };
             tell = None;
             let dst = ins.store.or((ins.op == Op::Push).then_some(0));
             let form = if dst == Some(0) && ins.branch.is_none() {
@@ -528,6 +632,12 @@ impl Writer<'_> {
                 if dst == Some(0) {
                     // PUSH itself is true. VALUE 0 peeks at the stored result.
                     format!("<PROG () <PUSH {value}> <VALUE 0>>")
+                } else if let Some(v @ 16..) = dst
+                    && ins.branch.is_some()
+                    && self.soft_globals
+                {
+                    // ZILF's predicate form of SETG cannot write a table-backed global.
+                    format!("<PROG () {} {}>", assign(v, &value), variable(v))
                 } else if let Some(v) = dst {
                     assign(v, &value)
                 } else {
@@ -538,6 +648,54 @@ impl Writer<'_> {
         }
         Ok(forms)
     }
+}
+
+// Bit i is set when local i may be read before its next definition.
+fn live_locals(r: &Routine) -> Vec<u16> {
+    let mut live = vec![0u16; r.code.len()];
+    let mut defs = vec![0u16; r.code.len()];
+    let mut predecessors = vec![Vec::new(); r.code.len()];
+    for (i, line) in r.code.iter().enumerate() {
+        let ins = line.insn;
+        for &op in ins.operands() {
+            if let Operand::Variable(v @ 1..=15) = op {
+                live[i] |= 1 << v;
+            }
+        }
+        if let Some(v @ 1..=15) = ins.store {
+            defs[i] |= 1 << v;
+        }
+        if ins.has(flag::G | flag::P) {
+            match ins.operands().first().and_then(|arg| arg.constant()) {
+                Some(v @ 1..=15) => {
+                    if ins.has(flag::G) {
+                        live[i] |= 1 << v;
+                    }
+                    if ins.has(flag::P) {
+                        defs[i] |= 1 << v;
+                    }
+                }
+                None if ins.has(flag::G) => live[i] = u16::MAX,
+                _ => {}
+            }
+        }
+        for &pc in &line.successors {
+            if let Ok(j) = r.code.binary_search_by_key(&pc, |line| line.insn.pc) {
+                predecessors[j].push(i);
+            }
+        }
+    }
+    let mut work: Vec<_> = (0..r.code.len()).collect();
+    while let Some(i) = work.pop() {
+        for &j in &predecessors[i] {
+            let more = live[i] & !defs[j] & !live[j];
+            if more != 0 {
+                live[j] |= more;
+                work.push(j);
+            }
+        }
+    }
+    live
 }
 
 fn arguments(args: &[String]) -> String {
@@ -573,7 +731,8 @@ pub(crate) fn write(
         }
         symbols.parser = Some(parser);
     }
-    let grammar = if symbols.parser.is_none() {
+    symbols.inform = inform::Parser::find(story, &symbols, &dictionary);
+    let grammar = if symbols.parser.is_none() && symbols.inform.is_none() {
         grammar::find(story, &symbols, &mut dictionary)
     } else {
         None
@@ -583,10 +742,14 @@ pub(crate) fn write(
     } else {
         data::word_name
     };
-    let words = dictionary
-        .iter()
-        .filter_map(|w| Some((w.address, word_name(w)?)))
-        .collect();
+    let words = if let Some(parser) = &symbols.inform {
+        parser.names.clone()
+    } else {
+        dictionary
+            .iter()
+            .filter_map(|w| Some((w.address, word_name(w)?)))
+            .collect()
+    };
     let tree = story.objects().map_err(|e| e.to_string())?;
     let tables = data::tables(
         story,
@@ -605,6 +768,7 @@ pub(crate) fn write(
         words,
         objects,
         grammar,
+        soft_globals: data::soft_globals(&symbols, None, 0),
     };
     let mut out = format!(
         "<VERSION {}>\n<CONSTANT RELEASEID {}>\n<SETG PRESERVE-SPACES? T>\n",
@@ -626,34 +790,83 @@ pub(crate) fn write(
     if let Some(g) = &writer.grammar {
         out.push_str(&g.syntax);
     }
+    // Surplus arguments are evaluated and count for CHECK_ARG_COUNT.
+    let mut arity = BTreeMap::<u32, usize>::new();
+    for line in symbols.code.iter().flat_map(|r| &r.code) {
+        if let Some(at) = line.call {
+            let count = arity.entry(at).or_default();
+            *count = (*count).max(line.insn.operands().len() - 1);
+        }
+    }
+    let mut shared = 0;
     for r in symbols.code {
-        let name = if r.entry == found.initial_pc {
+        let expanded = recovery::shared_tail(r, symbols.code);
+        if let Some(body) = &expanded {
+            shared += body.code.len() - r.code.len();
+        }
+        let r = expanded.as_ref().unwrap_or(r);
+        let entry = r.entry == found.initial_pc;
+        let callable = entry && r.address.is_some_and(|at| arity.contains_key(&at));
+        if callable {
+            writeln!(
+                out,
+                "\n<ROUTINE GO ()\n{}  <R{:X}>\n  <QUIT>\n>",
+                data::reorder(&tree),
+                r.address.unwrap()
+            )
+            .unwrap();
+        }
+        let name = if entry && !callable {
             "GO".to_string()
         } else {
             format!("R{:X}", r.address.unwrap_or(r.entry))
         };
         write!(out, "\n<ROUTINE {name} (").unwrap();
-        if !r.locals.is_empty() {
+        let mut slots = r.locals.len();
+        if let Some(address) = r.address {
+            slots = slots.max(arity.get(&address).copied().unwrap_or_default());
+            for line in &r.code {
+                if line.insn.op == Op::CheckArgCount {
+                    let checked = line
+                        .insn
+                        .operands()
+                        .first()
+                        .and_then(|op| op.constant())
+                        .unwrap_or(7);
+                    if checked <= 7 {
+                        slots = slots.max(usize::from(checked));
+                    }
+                }
+            }
+        }
+        if slots != 0 {
             out.push_str("\"OPT\"");
-            for (i, &n) in r.locals.iter().enumerate() {
+            for i in 0..slots {
+                let n = r.locals.get(i).copied().unwrap_or_default();
                 if n == 0 {
                     write!(out, " L{}", i + 1).unwrap();
+                } else if symbols.tables.contains(&u32::from(n)) {
+                    write!(out, " (L{} ,T{n:X})", i + 1).unwrap();
                 } else {
-                    if symbols.tables.contains(&u32::from(n)) {
-                        write!(out, " (L{} ,T{n:X})", i + 1).unwrap();
-                    } else {
-                        write!(out, " (L{} {})", i + 1, n as i16).unwrap();
-                    }
+                    write!(out, " (L{} {})", i + 1, n as i16).unwrap();
                 }
             }
         }
         let (body, mut row) =
             flow::measure(r, &writer.forms(r)?).map_err(|e| format!("{name}: {e}"))?;
         row.variables = r.locals.len();
+        row.added_variables += slots - r.locals.len();
         for l in &r.code {
             let ins = l.insn;
             row.operands += ins.operands().len();
-            if matches!(ins.routine(), Some(Operand::Variable(_))) {
+            if matches!(ins.routine(), Some(Operand::Variable(_)))
+                || l.call.is_some_and(|at| {
+                    symbols
+                        .code
+                        .binary_search_by_key(&at, Routine::start)
+                        .is_err()
+                })
+            {
                 row.unresolved_calls += 1;
                 row.unnamed += 1;
             }
@@ -671,7 +884,7 @@ pub(crate) fn write(
         row.finish();
         rows.push(row);
         out.push_str(")\n");
-        if r.entry == found.initial_pc {
+        if entry && !callable {
             out.push_str(&data::reorder(&tree));
         }
         for line in body.lines() {
@@ -689,7 +902,8 @@ pub(crate) fn write(
         "object_vectors":symbols.types.vectors.values().filter(|&&kind|kind==Kind::Object).count(),
     });
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
-    report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions);
+    report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions - shared);
+    report["coverage"]["shared_instructions"] = serde_json::json!(shared);
     Ok((out, report))
 }
 

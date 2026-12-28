@@ -48,6 +48,12 @@ Each run's `objects.mismatches` lists stops with different object state or a mis
 
 `object_state_passed` counts matching state sequences separately from the transcript score. A baseline containing state measurements gates new differences. Older reports still check the transcript.
 
+### Title results
+
+`benchmark.total` counts games, emissions, builds and exact titles. An exact title requires a successful automatic build and matching transcripts and object state on every scheduled replay. `versions` and `compilers` group these counts by story version and compiler signature in header bytes 60 through 63. Unrecognized signatures appear as `unknown`. With a baseline, `gained` and `lost` list changes in exact titles. A loss fails the check.
+
+`benchmark.diagnostics` counts affected titles once per compiler error code. Each failed build's `diagnostics` counts individual occurrences. `benchmark.first_divergence` groups replays by their first differing stop. A transcript difference takes precedence over a simultaneous object difference. A later fault can still appear in the separate fault total.
+
 ### Diagnostics
 
 * `comparison` contains [structural routine matches](zil-metrics.md) against the archived story for both builds. Compiler transformations can change instruction sequences even for unchanged source.
@@ -69,7 +75,7 @@ The setup script needs Bash, curl and GNU coreutils. Set `IFARCHIVE_CACHE` to ch
 
 `--stories-only` skips source builds and source comparisons. It needs no `source/` or `root`. The runner uses a shared interpreted program and fresh machine state per replay. In this mode a line is limited to the remaining character capacity of the current prompt. The shared script starts with two returns and tries short commands. The second script uses commands selected by collection. A game can use a different language or require menu choices. Exact matches can cover only the introductory screens.
 
-Read `summary.archive` for the number of games loaded and valid reference replays. Unreadable stories appear under `archive_error`, and invalid reference stops under `archive_failures`. These cases remain in the denominator. Read `summary.recovered` for emitted stories, successful builds and exact replays. Inspect each game's `recovered.error` and `recovered/build.log` for failures. Inform stories exercise the limits of the ZIL emitter, which targets Infocom and ZILF layouts.
+Read `summary.archive` for the number of games loaded and valid reference replays. Unreadable stories appear under `archive_error`, and invalid reference stops under `archive_failures`. These cases remain in the denominator. Read `summary.recovered` for emitted stories, successful builds and exact replays. Inspect each game's `recovered.error` and `recovered/build.log` for failures. See [ZIL recovery](zil.md) for Inform layout support and its limits.
 
 ## Custom corpus
 

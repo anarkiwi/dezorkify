@@ -182,6 +182,11 @@ fn used(found: &super::Symbols<'_>, limit: Option<u32>, required: u32) -> u32 {
     used.min(limit.unwrap_or(used))
 }
 
+// ZILF reserves four globals for parser tables.
+pub(super) fn soft_globals(found: &super::Symbols<'_>, limit: Option<u32>, required: u32) -> bool {
+    used(found, limit, required) > 236
+}
+
 pub(super) fn address_operand(op: Op, i: usize) -> bool {
     matches!(
         (op, i),
@@ -362,9 +367,10 @@ pub(super) fn tables(
         dynamic.contains(at) || (*at >= layout.high && pure_end(layout, found, *at).is_some())
     };
     let mut bounds: BTreeSet<_> = words_in(values).map(u32::from).filter(in_data).collect();
-    if layout.version == 6 {
+    let checked = found.inform.as_ref().map(|parser| &parser.checked);
+    if layout.version == 6 || checked.is_some() {
         bounds.extend(
-            super::v6::computed_bases(found.code)
+            super::v6::computed_bases(found.code, checked.unwrap_or(&BTreeMap::new()))
                 .into_iter()
                 .filter(in_data),
         );
@@ -381,6 +387,9 @@ pub(super) fn tables(
     let mut byte_indexed = BTreeSet::new();
     // A table used at routine entry also types the corresponding call argument.
     let mut parameters = BTreeMap::new();
+    if let Some(loads) = checked {
+        parameters.extend(loads.iter().map(|(&at, &op)| ((at, 1), op)));
+    }
     for routine in found.code {
         let (Some(at), Some(first)) = (routine.address, routine.code.first()) else {
             continue;
@@ -690,6 +699,12 @@ fn globals(
             && let Some(name) = object_ref(objects, n)
         {
             name
+        } else if let Some(name) = found
+            .inform
+            .as_ref()
+            .and_then(|p| p.names.get(&u32::from(n)))
+        {
+            name.clone()
         } else if numeric.contains(&((i + 16) as u8)) {
             n.to_string()
         } else if bounds.contains(&u32::from(n))
@@ -757,6 +772,12 @@ fn globals(
                     && let Ok((text, _)) = story.text(layout.string(n))
                 {
                     quote(&text)
+                } else if let Some(name) = found
+                    .inform
+                    .as_ref()
+                    .and_then(|p| p.names.get(&u32::from(n)))
+                {
+                    name.clone()
                 } else if let Some(word) = dictionary.get(&u32::from(n)) {
                     format!("<VOC {}>", quote(&word.to_ascii_uppercase()))
                 } else if found.pointers.contains(&(from + 2 * i as u32)) {
@@ -826,6 +847,36 @@ fn exit(
     Some(out)
 }
 
+// Inform property 3 points to a mutable list of (id, byte count, words).
+fn individual(story: &Story, found: &super::Symbols<'_>, address: u16) -> Option<String> {
+    let mem = story.memory().until(story.layout().globals);
+    let mut at = u32::from(address);
+    let mut table = format!("<CONSTANT IF-PROPS-{address} <TABLE");
+    loop {
+        let id = mem.word(at).ok()?;
+        if id == 0 {
+            return (at > u32::from(address)).then(|| table + " 0>>\n");
+        }
+        let len = mem.byte(at + 2).ok()?;
+        if id & 0x7fff < 64 || len == 0 || len % 2 != 0 {
+            return None;
+        }
+        write!(table, " {id} <BYTE {len}>").unwrap();
+        at += 3;
+        for n in words_in(mem.slice(at, u32::from(len)).ok()?) {
+            let value = found
+                .inform
+                .as_ref()
+                .and_then(|parser| parser.names.get(&u32::from(n)))
+                .cloned()
+                .or_else(|| symbol(story, found, n))
+                .unwrap_or_else(|| n.to_string());
+            write!(table, " {value}").unwrap();
+        }
+        at += u32::from(len);
+    }
+}
+
 pub(super) fn emit(
     story: &Story,
     found: &super::Symbols<'_>,
@@ -846,10 +897,36 @@ pub(super) fn emit(
         (48, 63)
     };
     let mut names: Vec<_> = (0..=properties).map(|i| format!("PROP{i}")).collect();
-    if let Some(parser) = &found.parser {
+    if let Some(parser) = &found.inform {
+        out.push_str(&parser.source);
+    } else if let Some(parser) = &found.parser {
         out.push_str(&parser.source);
     } else {
         vocabulary(&mut out, words, &mut names);
+    }
+    let mut individual_tables = BTreeSet::new();
+    if story.layout().version >= 5 && super::inform::recognizes(story) {
+        let start = story
+            .object_table(&objects)?
+            .properties
+            .iter()
+            .map(|&(_, end)| end)
+            .max()
+            .unwrap_or_default();
+        for p in objects
+            .iter()
+            .flat_map(|o| &o.properties)
+            .filter(|p| p.id == 3 && p.data.len() == 2)
+        {
+            let address = number(&p.data);
+            if u32::from(address) >= start
+                && !individual_tables.contains(&address)
+                && let Some(table) = individual(story, found, address)
+            {
+                individual_tables.insert(address);
+                out.push_str(&table);
+            }
+        }
     }
     out.push_str("<ORDER-OBJECTS? DEFINED>\n<ORDER-TREE? REVERSE-DEFINED>\n<ORDER-FLAGS? LAST");
     for id in (1..flags).rev() {
@@ -907,7 +984,7 @@ pub(super) fn emit(
                     })
         })
         .collect();
-    if used(found, limit, required) > 236 {
+    if soft_globals(found, limit, required) {
         out.push_str("<FUNNY-GLOBALS?>\n");
     }
     globals(&mut out, story, found, &objects, limit, required)?;
@@ -969,7 +1046,9 @@ pub(super) fn emit(
         }
         for p in &o.properties {
             write!(out, "\n  ({}", names[usize::from(p.id)]).unwrap();
-            if directions[usize::from(p.id)] {
+            if p.id == 3 && p.data.len() == 2 && individual_tables.contains(&number(&p.data)) {
+                write!(out, " IF-PROPS-{}", number(&p.data)).unwrap();
+            } else if directions[usize::from(p.id)] {
                 write!(out, " {}", exits[&p.address]).unwrap();
             } else if object_vectors.contains(&usize::from(p.id)) {
                 let item = |n| write!(out, " {}", object_ref(&objects, n).unwrap()).unwrap();
@@ -1006,6 +1085,12 @@ pub(super) fn emit(
                     } else if called.contains(&u16::from(p.id))
                         && let Some(name) = symbol(story, found, n)
                         && name.starts_with('R')
+                    {
+                        write!(out, " {name}").unwrap();
+                    } else if let Some(name) = found
+                        .inform
+                        .as_ref()
+                        .and_then(|p| p.names.get(&u32::from(n)))
                     {
                         write!(out, " {name}").unwrap();
                     } else if let Some(word) = dictionary.get(&n) {

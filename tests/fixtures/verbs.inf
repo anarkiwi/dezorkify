@@ -1,0 +1,26 @@
+Constant Grammar__Version 2;
+Object Room "Location" with name 'location', play [; print "method "; ];
+Array buf -> 84;
+Array parse -> 40;
+[ SweepSub; print "done^"; ];
+[ Filter; rtrue; ];
+Verb 'sweep' 'brush' * 'with' noun=Filter -> Sweep;
+[ Main k w g;
+    Room.play();
+    buf->0 = 75; parse->0 = 8;
+    @aread buf parse -> k;
+    w = parse-->1;
+    g = #grammar_table;
+    if (w == 'brush' && w->#dict_par2 == 'sweep'->#dict_par2)
+      print "verb ";
+    if ((parse-->5) == (Room.&name)-->0) print "noun ";
+    if ((g-->0)->0 == 1) print "grammar ";
+    if ((#actions_table)-->0 == SweepSub) print "action ";
+    #Iftrue Grammar__Version == 1;
+    if ((#preactions_table)-->0 ~= Filter || (#adjectives_table)-->0 ~= 'with')
+      print "bad filter ";
+    #Endif;
+    @tokenise buf parse;
+    if (parse-->3 == 'with') print "prep^";
+    @quit;
+];
