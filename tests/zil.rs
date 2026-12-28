@@ -465,7 +465,7 @@ fn recovered_kinds_match_zapf_debug_symbols() {
     fs::write(&output, source).unwrap();
     assert!(
         Command::new("python3")
-            .arg("tests/fixtures/kinds.py")
+            .arg("tools/kinds.py")
             .arg(path.join("game.dbg.xml"))
             .stdin(fs::File::open(output).unwrap())
             .status()

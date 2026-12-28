@@ -16,7 +16,14 @@ def expected(debug):
     objects = symbols("object")
     properties = symbols("property")
     exits = set()
-    for line in Path(__file__).with_suffix(".zil").read_text(encoding="utf-8").splitlines():
+    for line in (
+        Path(__file__)
+        .resolve()
+        .parents[1]
+        .joinpath("tests/fixtures/kinds.zil")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ):
         if line.startswith("<ROOM "):
             origin = objects[line.split()[1]]
             for direction, target in re.findall(r"\((\w+) TO (\w+)\)", line):
