@@ -1,0 +1,14 @@
+Object Token "token" with name 'token';
+Array padding --> 4;
+Array child --> 42 43;
+Array addresses --> child child child;
+Array tail --> 2;
+Global callback = Finish;
+[ Finish; print tail-->0; ];
+[ Main at i;
+    for (i=0 : i<3 : i++) {
+        at=addresses-->i;
+        print at-->0, " ";
+    }
+    callback(1, 2); @quit;
+];

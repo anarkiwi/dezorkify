@@ -38,6 +38,12 @@ pub struct Options {
     /// Try Inform dispatch inference and text packing.
     #[arg(long)]
     experimental_inform: bool,
+    /// Compare the automatic writer with a separate arm using SHA256.json files.
+    #[arg(long)]
+    facts_dir: Option<PathBuf>,
+    /// Apply proven relocations in the facts arm.
+    #[arg(long, requires = "facts_dir")]
+    apply_facts: bool,
     /// Fail on lost builds or replay regressions relative to this report.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -213,7 +219,7 @@ impl Game<'_> {
     fn build(
         &self,
         arm: &str,
-        source: Option<&str>,
+        paired: Option<(&crate::Facts, &Value)>,
         found: &Disassembly,
         tabs: bool,
         control: &mut Traces,
@@ -222,6 +228,11 @@ impl Game<'_> {
         fs::create_dir(&dir)?;
         eprintln!("{} {arm}", self.path.display());
         let mut report = json!({"built":false,"runs":{}});
+        let source = match arm {
+            "control" => Some("source"),
+            "assisted_control" => Some("assisted"),
+            _ => None,
+        };
         let root = if arm == "relaxed" {
             "recovered.zil".into()
         } else if let Some(source) = source {
@@ -240,18 +251,32 @@ impl Game<'_> {
             }
             root
         } else {
-            let (mut text, metrics) =
-                match zil::write(&self.story, found, self.options.experimental_inform) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        report["error"] = json!(e);
-                        return Ok(report);
-                    }
-                };
+            let (mut text, metrics) = match zil::write(
+                &self.story,
+                found,
+                self.options.experimental_inform,
+                paired.map(|(f, _)| (f, self.options.apply_facts)),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    report["error"] = json!(e);
+                    return Ok(report);
+                }
+            };
             fs::write(
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
             )?;
+            if let Some((_, previous)) = paired {
+                report["roles"] = metrics["roles"]["counts"].clone();
+                let original = self.out.join("recovered/recovered.zil");
+                if original.try_exists()? && fs::read(original)? == text.as_bytes() {
+                    let mut same = previous.clone();
+                    same["roles"] = report["roles"].take();
+                    same["reused"] = json!(true);
+                    return Ok(same);
+                }
+            }
             if !self.options.stories_only {
                 let originals = files(&self.path.join("source"))?
                     .into_iter()
@@ -390,18 +415,25 @@ impl Game<'_> {
         game["compiler"] = json!(benchmark::compiler(header));
         game["execution"] = self.paths.report(&found);
         if !self.options.stories_only {
-            game["control"] = self.build("control", Some("source"), &found, false, &mut control)?;
+            game["control"] = self.build("control", None, &found, false, &mut control)?;
         }
         if game["control"]["built"] == false && self.path.join("assisted").exists() {
-            game["assisted_control"] = self.build(
-                "assisted_control",
-                Some("assisted"),
+            game["assisted_control"] =
+                self.build("assisted_control", None, &found, false, &mut control)?;
+        }
+        game["recovered"] = self.build("recovered", None, &found, false, &mut control)?;
+        if let Some(dir) = &self.options.facts_dir {
+            let file = dir.join(format!("{}.json", found.sha256));
+            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let facts = crate::Facts::read(&bytes, &self.story)?;
+            game["facts_recovered"] = self.build(
+                "facts_recovered",
+                Some((&facts, &game["recovered"])),
                 &found,
                 false,
                 &mut control,
             )?;
         }
-        game["recovered"] = self.build("recovered", None, &found, false, &mut control)?;
         if game["recovered"]["built"] == false {
             if game["recovered"]["branch_overflow"] == true {
                 game["relaxed"] = self.build("relaxed", None, &found, false, &mut control)?;
@@ -716,7 +748,31 @@ pub fn run(options: &Options) -> Result<bool> {
         scores["archive"] =
             json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
     }
-    let report = json!({"experimental_inform":options.experimental_inform,"config":config,"games":games,"summary":scores,"regressions":lost,"benchmark":benchmark});
+    let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"games":games,"summary":scores,"regressions":lost,"benchmark":benchmark});
+    if options.facts_dir.is_some() {
+        let mut trial = games.clone();
+        for game in trial.as_object_mut().unwrap().values_mut() {
+            if !game["facts_recovered"].is_null() {
+                game["recovered"] = game["facts_recovered"].take();
+            }
+        }
+        report["apply_facts"] = json!(options.apply_facts);
+        report["facts_benchmark"] = benchmark::report(&trial, &games);
+        scores["facts_recovered"] = summary(&trial, total)["recovered"].take();
+        report["summary"] = scores.clone();
+        lost.extend(
+            regressions(&games, &trial)
+                .into_iter()
+                .map(|r| format!("facts {r}")),
+        );
+        for name in report["facts_benchmark"]["lost"].as_array().unwrap() {
+            lost.push(format!(
+                "{} lost exact recovery with facts",
+                name.as_str().unwrap()
+            ));
+        }
+        report["regressions"] = json!(lost);
+    }
     fs::write(
         options.output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,

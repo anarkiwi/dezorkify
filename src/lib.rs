@@ -46,7 +46,8 @@ pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disasse
 pub use dictionary::Word;
 pub use explore::{Broken, Change, Exploration, Explored, Reached, Side, Way, explore};
 pub use facts::{
-    About, Facts, FactsError, Identity, Known, Needs, Operation, Others, TableEnd, Told, Value,
+    About, Facts, FactsError, Identity, Initializer, Known, Needs, Operation, Origin, Others, Role,
+    TableEnd, Told, Value,
 };
 pub use idioms::{Idioms, interpret};
 pub use layout::{Error, ErrorKind, Layout};

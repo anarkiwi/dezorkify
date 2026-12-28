@@ -1,0 +1,92 @@
+//! Recovery under repeated invocation and changing assumptions.
+use super::{Module, Story, mlir_opt, output, play};
+use std::fs;
+
+#[test]
+fn weakening_assumptions_replaces_old_annotations() {
+    let solve = |pipeline: &str| {
+        output(
+            mlir_opt()
+                .arg("mlir/tests/basis.mlir")
+                .arg("--split-input-file")
+                .arg(format!("--pass-pipeline=builtin.module({pipeline})")),
+        )
+    };
+    let weak = "z-analyze{assume=FOUND}";
+    let fresh = solve(weak);
+    let previous = "z-analyze{globals=true basis=true}";
+    assert_ne!(solve(previous), fresh);
+    assert_eq!(solve(&format!("{previous},{weak}")), fresh);
+}
+
+#[test]
+fn recovery_is_repeatable() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let story = Story::new(play::compile("rules", 5)).unwrap();
+    let text = Module::new(&story, &[], false).text;
+    assert!(text.contains("memref.alloca"));
+    fs::write(path("rules.mlir"), text).unwrap();
+    let pass = |file: &str, flags: &str| {
+        format!(
+            "z-recover{{facts={} closed=true trace=true {flags}}}",
+            path(file).display()
+        )
+    };
+    let first = pass("first", "");
+    let cached = pass("cached", "");
+    let second = pass("second", "reverse=true");
+    let weaker = pass("weaker", "without=ALL globals=false");
+    let run = |pipeline: &str, serial: bool| {
+        let mut cmd = mlir_opt();
+        if serial {
+            cmd.arg("--mlir-disable-threading");
+        }
+        let result = cmd
+            .arg(path("rules.mlir"))
+            .arg(format!("--pass-pipeline=builtin.module({pipeline})"))
+            .output()
+            .unwrap();
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{log}");
+        assert!(
+            !String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("memref.alloca")
+        );
+        log
+    };
+    let read = |name| fs::read(path(name)).unwrap();
+    run(&first, true);
+    let original = dezorkify::Facts::read(&read("first"), &story).unwrap();
+    let pc = original
+        .operations()
+        .find(|op| !op.assumes().is_empty())
+        .unwrap()
+        .pc;
+    let flags = format!("open={pc} reverse=true");
+    let opened = pass("opened", &flags);
+    let log = run(
+        &format!("{first},{cached},{second},{opened},{weaker}"),
+        false,
+    );
+    assert_eq!(log.matches("solution=reused").count(), 1, "{log}");
+    assert_eq!(log.matches("roles=reused").count(), 1, "{log}");
+    assert!(log.contains("structure=reused"), "{log}");
+    assert!(log.contains("z-analyze changed=0\n"), "{log}");
+    assert_eq!(read("first"), read("cached"));
+    assert_eq!(read("first"), read("second"));
+    let serial = pass("serial", &flags);
+    run(&serial, true);
+    assert_eq!(read("opened"), read("serial"));
+    let opened = dezorkify::Facts::read(&read("opened"), &story).unwrap();
+    assert!(opened.at(pc).all(|op| op.assumes().is_empty()));
+    let serial = pass("serial", "without=ALL globals=false");
+    run(&serial, true);
+    assert_eq!(read("weaker"), read("serial"));
+    let weak: serde_json::Value = serde_json::from_slice(&read("weaker")).unwrap();
+    assert_eq!(weak["options"]["assume"], serde_json::json!(["FOUND"]));
+    assert_eq!(weak["options"]["basis"], false);
+    assert!(weak.get("globals").is_none());
+    assert!(weak.get("without").is_none());
+}

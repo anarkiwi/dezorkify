@@ -51,6 +51,12 @@ enum Command {
         /// Try Inform dispatch inference and text packing.
         #[arg(long)]
         experimental_inform: bool,
+        /// Compare initializer choices with MLIR facts in the metrics report.
+        #[arg(long)]
+        facts: Option<PathBuf>,
+        /// Emit supported relocations justified by MLIR.
+        #[arg(long, requires = "facts")]
+        apply_facts: bool,
         /// Write per-routine quality measures and distributions as JSON.
         #[arg(long, value_name = "FILE")]
         metrics: Option<PathBuf>,
@@ -161,12 +167,27 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
         Command::Zap(options) => zap::write(options, &open(&options.story)?, &mut out)?,
         Command::Zil {
             experimental_inform,
+            facts,
+            apply_facts,
             code,
             metrics,
             built,
         } => {
             let (story, found) = code.find()?;
-            let (text, mut report) = crate::zil::write(&story, &found, *experimental_inform)?;
+            let bytes = facts.as_ref().map(std::fs::read).transpose()?;
+            let evidence = bytes
+                .as_deref()
+                .map(|b| crate::Facts::read(b, &story))
+                .transpose()?;
+            let (text, mut report) = crate::zil::write(
+                &story,
+                &found,
+                *experimental_inform,
+                evidence.as_ref().map(|f| (f, *apply_facts)),
+            )?;
+            if facts.is_some() && metrics.is_none() {
+                eprintln!("{}", report["roles"]["counts"]);
+            }
             if let Some(path) = built {
                 report["comparison"] = crate::zil::metrics::compare(&story, &found, &open(path)?)?;
             }

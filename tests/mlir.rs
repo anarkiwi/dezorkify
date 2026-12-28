@@ -10,6 +10,12 @@ mod grammar;
 mod make;
 #[path = "common/play.rs"]
 mod play;
+#[path = "mlir/recovery.rs"]
+mod recovery;
+#[path = "mlir/relocation.rs"]
+mod relocation;
+#[path = "mlir/roles.rs"]
+mod roles;
 #[path = "common/shadow.rs"]
 mod shadow;
 #[path = "common/zap.rs"]
@@ -95,6 +101,7 @@ fn analysis_finds_what_can_be() {
         ("ends", "CHECK", ""),
         ("ends", "WITHOUT", others),
         ("basis", "CHECK", "basis=true"),
+        ("recovery", "CHECK", ""),
     ] {
         for reverse in [false, true] {
             let options = format!("{options} reverse={reverse} closed=true");

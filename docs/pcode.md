@@ -255,3 +255,23 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 4. Done: the [file of facts](facts.md) and its reader, for programs without MLIR.
 5. Begun: an interpretation above the facts, which names [idioms](idioms.md) of the source. The exits and the grammar are done.
 6. Effects and summaries, for the questions that other programs ask.
+
+## Adaptive recovery
+
+The LLVM 22 plugin registers `z-recover` as a module pipeline. Use [facts](facts.md#initializer-roles) to pass its result to the writer.
+
+```sh
+dezorkify pcode story.z5 > story.mlir
+mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" \
+  '--pass-pipeline=builtin.module(z-recover{facts=a.json trace=true},z-recover{facts=b.json trace=true})' \
+  --mlir-timing story.mlir -o /dev/null
+cmp a.json b.json
+```
+
+* Preparation checks for promotable slots. Only a module that still has slots enters the nested function pass manager for `mem2reg`.
+* The module analysis manager owns dominance, equality and loop information. Dynamic writes and inferred table ends can require another solve on the same structure. A refinement that opens an earlier complete dispatch triggers rollback. The solver schedules dependent operations through its existing queues.
+* A preserved solution key covers assumptions, open instructions, globals, order, basis, closure checking and omitted assumptions. Repeating with only a different destination or tracing setting reuses the solution. Changing inputs clears generated annotations and dispatch targets before analysis. Passes that change the program must invalidate the solution and any dependent analyses.
+* A facts destination requests the role analysis. The backward worklist joins address requirements and numeric uses across SSA copies, block arguments, selects, calls and returns. A new requirement propagates only when the set grows, including through recursive calls. The memory analysis associates demands with initializer locations and checks for incompatible accesses. Export preserves the analyses.
+* `trace=true` prints solver visits, restarts, rollbacks, changed operations, word counts and conflicts to stderr. Use `reverse=true` to force a different schedule and `closed=true` to check closure. Use a fresh invocation to check the result of changing assumptions.
+
+The pipeline defaults to `globals=true basis=true`. Standalone `z-analyze` retains its existing defaults. Structural transformations beyond slot promotion remain outside this pipeline. Role demands do not feed speculative types or bounds back into the forward solve.

@@ -392,7 +392,7 @@ r840 841.1 func.return
     let about: Json = serde_json::from_str(&text).unwrap();
     assert!(good && about["story"] == EXAMPLE["story"]);
 
-    let mut newer = with("/version", json!([1, 2]));
+    let mut newer = with("/version", json!([1, 3]));
     newer["later"] = json!(1);
     let (good, _, errors) = run(&newer, &[]);
     assert!(good && errors.contains("does not know later of the facts"));
@@ -417,4 +417,36 @@ fn attempted_fetch_outside_the_image_must_be_a_single_stop() {
         file["routines"][0]["code"][row] = invalid;
         assert!(read(&file).is_err());
     }
+}
+
+#[test]
+fn evidence_identifies_a_word_and_a_live_read() {
+    let mut file = EXAMPLE.clone();
+    file["version"] = json!([1, 2]);
+    let word = u16::from_be_bytes(STORY.bytes()[64..66].try_into().unwrap());
+    file["roles"] = json!([{"address":64,"word":word,"role":"routine","needs":1,
+        "sources":[{"pc":2053,"ordinal":0,"name":"z.loadw"}]}]);
+    let facts = read(&file).unwrap();
+    let (site, needs) = facts.initializers().next().unwrap();
+    assert_eq!(site.role, dezorkify::Role::Routine);
+    assert_eq!(needs.unwrap().assumptions, ["BOUNDS"]);
+    for (field, bad) in [
+        ("/address", json!(u32::MAX)),
+        ("/word", json!(word ^ 1)),
+        ("/needs", json!(3)),
+        ("/sources", json!([])),
+        ("/sources/0/name", json!("z.get")),
+        ("/sources/0/pc", json!(2060)),
+        ("/sources/0/ordinal", json!(1)),
+    ] {
+        let mut broken = file.clone();
+        *broken["roles"][0].pointer_mut(field).unwrap() = bad;
+        assert!(
+            matches!(read(&broken), Err(FactsError::Damaged(_))),
+            "{field}"
+        );
+    }
+    let duplicate = file["roles"][0].clone();
+    file["roles"].as_array_mut().unwrap().push(duplicate);
+    assert!(read(&file).is_err());
 }

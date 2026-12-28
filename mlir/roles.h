@@ -1,0 +1,27 @@
+//===- roles.h - Roles of words read from the story -------------*- C++ -*-===//
+
+#ifndef Z_ROLES_H
+#define Z_ROLES_H
+
+#include "mlir/IR/BuiltinOps.h"
+#include <map>
+
+namespace z {
+
+/// A module analysis of the annotated SSA program. A role describes an
+/// initializer at one byte address, not all occurrences of its value.
+struct Roles {
+  struct Word {
+    unsigned value;
+    llvm::StringRef role;
+    llvm::SmallVector<mlir::Operation *, 1> sources;
+  };
+
+  explicit Roles(mlir::ModuleOp module);
+  std::map<unsigned, Word> words;
+  unsigned needs = 0, conflicts = 0, visits = 0;
+};
+
+} // namespace z
+
+#endif
