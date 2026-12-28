@@ -255,9 +255,108 @@ pub(super) fn compare(files: &[String], emitted: &str) -> Value {
     json!({"original":stats(&original),"recovered":stats(&recovered),"definitions":original.len(),"generated":recovered.len(),"pairs":pairs})
 }
 
+fn pair_index(pairs: &[Value]) -> BTreeMap<(&str, &str), Option<&Value>> {
+    let mut index = BTreeMap::new();
+    for pair in pairs {
+        if let (Some(a), Some(b)) = (pair["original"].as_str(), pair["recovered"].as_str()) {
+            index
+                .entry((a, b))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(pair));
+        }
+    }
+    index
+}
+
+/// Signed changes across unambiguous pairs with the same source measurements.
+pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
+    let (Some(before), Some(after)) = (old["pairs"].as_array(), new["pairs"].as_array()) else {
+        return Value::Null;
+    };
+    let previous = pair_index(before);
+    let mut stable = 0;
+    let mut totals = BTreeMap::<_, i64>::new();
+    let mut changes = vec![];
+    for (key, current) in pair_index(after) {
+        let (Some(Some(a)), Some(b)) = (previous.get(&key), current) else {
+            continue;
+        };
+        let Some(shape) = b["after"].as_object() else {
+            continue;
+        };
+        if a["before"] != b["before"] {
+            continue;
+        }
+        stable += 1;
+        let mut delta = BTreeMap::new();
+        let metrics = shape
+            .iter()
+            .map(|(name, value)| (name.as_str(), &a["after"][name], value))
+            .chain([(
+                "different_subtrees",
+                &a["different_subtrees"],
+                &b["different_subtrees"],
+            )]);
+        for (name, left, right) in metrics {
+            if let (Some(x), Some(y)) = (left.as_i64(), right.as_i64()) {
+                *totals.entry(name).or_default() += y - x;
+                if x != y {
+                    delta.insert(name, y - x);
+                }
+            }
+        }
+        if !delta.is_empty() {
+            changes.push(json!({"original":key.0,"recovered":key.1,"delta":delta}));
+        }
+    }
+    json!({"stable":stable,"lost":before.len()-stable,"gained":after.len()-stable,
+        "delta":totals,"changes":changes})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_compares_only_stable_pairs() {
+        let original = r#"<ROUTINE A () <TELL "a" "b">>
+            <ROUTINE B () <TELL "c">> <ROUTINE C () <TELL "d">>
+            <ROUTINE D () <TELL "e">>"#;
+        let old = compare(
+            &[original.into()],
+            r#"<ROUTINE R1 () <TELL "a"> <TELL "b">>
+            <ROUTINE R2 () <TELL "c">> <ROUTINE R3 () <TELL "d"> <FOO 1 2 3>>"#,
+        );
+        let new = compare(
+            &[original.into()],
+            r#"<ROUTINE R4 () <TELL "e">>
+            <ROUTINE R2 () <TELL "c">> <ROUTINE R1 () <TELL "a" "b">>"#,
+        );
+        let report = quality_delta(&old, &new);
+        assert_eq!(report["stable"], 2);
+        assert_eq!(report["lost"], 1);
+        assert_eq!(report["gained"], 1);
+        assert_eq!(report["delta"]["numbers"], 0);
+        assert_eq!(report["delta"]["forms"], -1);
+        assert_eq!(
+            report["changes"],
+            json!([{"original":"A","recovered":"R1",
+            "delta":{"forms":-1, "different_subtrees":-3}}])
+        );
+    }
+
+    #[test]
+    fn quality_excludes_ambiguous_or_changed_sources() {
+        let routine = r#"<ROUTINE A () <TELL "hello">>"#;
+        let single = compare(&[routine.into()], routine);
+        let pair = &single["pairs"][0];
+        let duplicate = json!({"pairs":[pair,pair]});
+        assert_eq!(quality_delta(&duplicate, &single)["stable"], 0);
+        assert_eq!(quality_delta(&single, &duplicate)["stable"], 0);
+        let changed = compare(&[r#"<ROUTINE A () <F> <TELL "hello">>"#.into()], routine);
+        assert_eq!(quality_delta(&single, &changed)["stable"], 0);
+        assert!(quality_delta(&json!({"pairs":1}), &single).is_null());
+    }
 
     #[test]
     fn literal_routines() {

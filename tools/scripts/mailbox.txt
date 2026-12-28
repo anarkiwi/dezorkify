@@ -1,0 +1,24 @@
+open mailbox
+take leaflet
+read leaflet
+put leaflet in mailbox
+close mailbox
+north
+east
+open window
+enter window
+take sack
+open sack
+take garlic
+inventory
+west
+take lamp
+turn on lamp
+take sword
+move rug
+open trap door
+down
+north
+attack troll with sword
+wait
+inventory

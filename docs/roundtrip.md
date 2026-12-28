@@ -34,11 +34,19 @@ Each run needs a new output directory outside the corpus. Workers process indepe
 | runs | Compare each build with the archive |
 | versus_control | Compare recovered output with the successful source build, including a fallback if used |
 
-Only attempted builds have per-game records. Assisted summary scores use the automatic build whenever it succeeds. A score is 100 times the exact passes divided by all game, script and seed combinations. Failed builds receive zero passes. The two scripts exercise movement and a parser clarification, each with seeds 1, 2 and 3. They do not establish full gameplay equivalence.
+Only attempted builds have per-game records. Assisted summary scores use the automatic build whenever it succeeds. A score is 100 times the exact passes divided by all game, script and seed combinations. Failed builds receive zero passes. The shared scripts exercise movement and a parser clarification. Both editions of Zork I also exercise containers, inventory, light and combat. Both editions of The Hitchhiker’s Guide to the Galaxy exercise clothing, a pocket and a timed sequence. Each script runs with seeds 1, 2 and 3. They do not establish full gameplay equivalence.
 
 Each replay compares the sequence of stops, output text, upper window, window events, input room and typed length, timer interval and errors. It ignores relocated PCs, timer routine addresses and instruction counts. A fault or budget stop in the archive invalidates the run. Either in a rebuild fails the replay. The report lists all differing stop indices, the matching prefix and the fields that first differ where both stops exist. Differences include spelling, whitespace and inventory order.
 
-With `--baseline`, a lost emission or build, fewer emitted instructions or lower object F1 in a recovered build, changed archive transcript, newly different stop, shorter matching prefix, lost pass or new fault or budget stop fails the command. An automatic success replacing a fallback is checked against the earlier fallback as well. Without a baseline the command records discrepancies and exits successfully if measurement completes. Invalid inputs and incompatible baselines are errors.
+With `--baseline`, a lost emission or build, fewer emitted instructions or lower object F1 in a recovered build, changed archive transcript, newly different transcript or object-state stop, shorter matching prefix, lost pass or new fault or budget stop fails the command. An automatic success replacing a fallback is checked against the earlier fallback as well. Without a baseline the command records discrepancies and exits successfully if measurement completes. Invalid inputs and incompatible baselines are errors.
+
+### Paths and object state
+
+Each game's `execution` counts distinct archive routine entries, basic block entries, instructions and conditional branch outcomes visited across all scripts and seeds. The totals include sweep candidates. Each conditional branch contributes two possible outcomes, even if one is unreachable. `undecoded` lists executed PCs absent from the disassembly.
+
+Each run's `objects.mismatches` lists stops with different object state or a missing stop. `first` identifies the first differing object at a shared stop, with values in parent, sibling, child and attribute-bitmask order. The comparison uses object numbers, including unnamed objects. The recovered emitter preserves numbering. A control from another revision can differ in numbering or attribute allocation. The comparison excludes property data and globals, which can contain relocated addresses.
+
+`object_state_passed` counts matching state sequences separately from the transcript score. A baseline containing state measurements gates new differences. Older reports still check the transcript.
 
 ### Diagnostics
 
@@ -49,7 +57,7 @@ With `--baseline`, a lost emission or build, fewer emitted instructions or lower
 
 ## Custom corpus
 
-Put one or more plain-text `*.txt` scripts at the corpus root, one input per line. Each immediate subdirectory is a game. Include one `input.z3` (or another supported story version), a flat `source/` directory of ZIL files and a `root` file with the entry filename. The runner uses every script for every game. Set `--seeds 1,2` and `--budget 1000000` to control replay.
+Put shared plain-text `*.txt` scripts at the corpus root and game-specific scripts under each game's `scripts/` directory, one input per line. Each game needs at least one applicable script. Give shared and local scripts distinct filenames. Each immediate subdirectory is a game. Include one `input.z3` (or another supported story version), a flat `source/` directory of ZIL files and a `root` file with the entry filename. Changing the scripts requires a new baseline. Set `--seeds 1,2` and `--budget 1000000` to control replay.
 
 Optional files apply only on failure. An `assisted/` directory supplies an alternative source tree. A `routine` file supplies one hexadecimal routine header address. A `restore-tabs` marker replaces Unicode replacement characters with tabs in the generated ZIL. Use it only for verified tab corruption.
 

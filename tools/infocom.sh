@@ -122,6 +122,16 @@ for i in "${!games[@]}"; do
         zork1) touch "$dir/restore-tabs" ;;
     esac
 
+    case $game in
+        zork1|zork1-gold) script=mailbox ;;
+        hitchhikersguide|hitchhikersguide-gold) script=bedroom ;;
+        *) script= ;;
+    esac
+    if [[ -n $script ]]; then
+        mkdir "$dir/scripts"
+        cp "$(dirname "$0")/scripts/$script.txt" "$dir/scripts/"
+    fi
+
     # Compatibility fixes for the pinned revisions only.
     fixed=$dir/assisted
     case $game in

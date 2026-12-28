@@ -36,6 +36,7 @@ struct Symbols<'a> {
     types: types::Types,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
+    text_tables: BTreeSet<u32>,
 }
 
 pub(crate) fn packed_code(
@@ -125,6 +126,7 @@ impl<'a> Symbols<'a> {
             types: types::infer(code),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
+            text_tables: BTreeSet::new(),
         })
     }
 }
@@ -164,6 +166,11 @@ fn assign(v: u8, value: &str) -> String {
         1..=15 => format!("<SET L{v} {value}>"),
         _ => format!("<SETG G{} {value}>", v - 16),
     }
+}
+
+enum Form {
+    Expr(String),
+    Tell(String),
 }
 
 struct Writer<'a> {
@@ -279,7 +286,7 @@ impl Writer<'_> {
         }
     }
 
-    fn form(&self, line: &Line, mut stack: Vec<String>) -> Result<String, String> {
+    fn form(&self, line: &Line, mut stack: Vec<String>) -> Result<Form, String> {
         use Op::*;
         let ins = line.insn;
         let op = ins.op;
@@ -341,14 +348,14 @@ impl Writer<'_> {
             }
             CheckArgCount => format!("<ASSIGNED? L{}>", arg()),
             Jump | Nop => String::new(),
-            Print => format!("<TELL {}>", text()),
-            PrintRet => format!("<TELL {} CR> <RTRUE>", text()),
-            PrintNum => format!("<TELL N {}>", arg()),
-            PrintObj => format!("<TELL D {}>", arg()),
-            PrintChar => format!("<TELL C {}>", arg()),
-            PrintPaddr if line.text.is_some() => format!("<TELL {}>", text()),
-            PrintPaddr => format!("<TELL {}>", arg()),
-            NewLine => "<CRLF>".into(),
+            Print => return Ok(Form::Tell(text())),
+            PrintRet => return Ok(Form::Tell(format!("{} CR", text()))),
+            PrintNum => return Ok(Form::Tell(format!("N {}", arg()))),
+            PrintObj => return Ok(Form::Tell(format!("D {}", arg()))),
+            PrintChar => return Ok(Form::Tell(format!("C {}", arg()))),
+            PrintPaddr if line.text.is_some() => return Ok(Form::Tell(text())),
+            PrintPaddr => return Ok(Form::Tell(arg().into())),
+            NewLine => return Ok(Form::Tell("CR".into())),
             RetPopped => format!("<RETURN {}>", pop()),
             Pop => "<POP>".into(),
             Pull if ins.store.is_some() => {
@@ -404,7 +411,7 @@ impl Writer<'_> {
                     _ if ins.has(flag::R0) => {
                         if let Some(at) = line.call {
                             args.remove(0);
-                            return Ok(format!("<R{at:X}{}>", arguments(&args)));
+                            return Ok(Form::Expr(format!("<R{at:X}{}>", arguments(&args))));
                         } else {
                             "APPLY"
                         }
@@ -416,9 +423,9 @@ impl Writer<'_> {
             }
         };
         if self.grammar.as_ref().is_some_and(|g| g.translates(ins)) {
-            return Ok(format!("<GETB ,ACTION-TO-ID {expr}>"));
+            return Ok(Form::Expr(format!("<GETB ,ACTION-TO-ID {expr}>")));
         }
-        Ok(expr)
+        Ok(Form::Expr(expr))
     }
 
     fn forms(&self, r: &Routine) -> Result<Vec<String>, String> {
@@ -431,7 +438,8 @@ impl Writer<'_> {
                 targets.insert(to);
             }
         }
-        let mut forms = Vec::new();
+        let mut forms: Vec<String> = Vec::new();
+        let mut tell: Option<usize> = None;
         let mut pending: Vec<(usize, String, bool)> = Vec::new();
         let mut next = r.entry;
         for l in &r.code {
@@ -449,6 +457,7 @@ impl Writer<'_> {
                             && ins.operands()[0].constant() == Some(0)),
                 );
             if targets.contains(&ins.pc) || next != ins.pc {
+                tell = None;
                 pending.clear();
             }
             next = ins.next;
@@ -485,10 +494,30 @@ impl Writer<'_> {
                 && targets.contains(&ins.pc)
                 && let [Operand::Variable(v @ 1..=15)] = ins.operands()
             {
-                format!("<BTST 0 .L{v}>")
+                Form::Expr(format!("<BTST 0 .L{v}>"))
             } else {
                 self.form(l, stack)?
             };
+            let value = match value {
+                Form::Tell(part) => {
+                    pending.clear();
+                    let index = *tell.get_or_insert(forms.len());
+                    if index == forms.len() {
+                        forms.push("<TELL".into());
+                    } else {
+                        forms[index].pop();
+                        forms.push(String::new());
+                    }
+                    write!(forms[index], " {part}>").unwrap();
+                    if ins.op == Op::PrintRet {
+                        forms[index].push_str(" <RTRUE>");
+                        tell = None;
+                    }
+                    continue;
+                }
+                Form::Expr(value) => value,
+            };
+            tell = None;
             let dst = ins.store.or((ins.op == Op::Push).then_some(0));
             let form = if dst == Some(0) && ins.branch.is_none() {
                 let result = assign(0, &value);
@@ -559,13 +588,16 @@ pub(crate) fn write(
         .filter_map(|w| Some((w.address, word_name(w)?)))
         .collect();
     let tree = story.objects().map_err(|e| e.to_string())?;
-    (symbols.tables, symbols.pointers) = data::tables(
+    let tables = data::tables(
         story,
         &symbols,
         &tree,
         grammar.as_ref().and_then(|g| g.base),
     )
     .map_err(|e| e.to_string())?;
+    symbols.tables = tables.bounds;
+    symbols.pointers = tables.pointers;
+    symbols.text_tables = tables.text_tables;
     let objects = tree.iter().map(data::object_name).collect();
     let writer = Writer {
         story,

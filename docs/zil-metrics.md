@@ -52,3 +52,9 @@ Each recovered build in [roundtrip](roundtrip.md) has a `source.json` file. The 
 For each pair, `before` and `after` count control depth, cognitive complexity, COND forms and arms, REPEAT loops, explicit AGAIN transfers, generated JOIN blocks, logical chains, decimal integer tokens and nested forms. Source counts include local initializers. Names beginning with `.LOOP-` or `.JOIN-` identify generated named transfers for the cognitive count. Decimal integers include intentional constants.
 
 For paired routines, `different_subtrees` counts the unmatched subtrees on both sides, including duplicate occurrences. The comparison preserves the order of children, lists and control operators. It ignores atomic operands, names and distinctions between ordinary calls. Zero indicates the same form structure under those rules. `cognitive_ratio` divides the recovered cognitive complexity by the original and is null when the original has zero complexity.
+
+### Comparing decompiler revisions
+
+Keep the previous build directories alongside the baseline report. With `--baseline`, the runner reads each corresponding `source.json` when present. The build's `quality` summary reports stable, lost and gained pair counts, signed totals in `delta` and a count of changed pairs. The new build's `quality.json` lists the changes by routine.
+
+A stable pair has the same original and recovered names, unique as a pair in both reports, with unchanged original measurements. Only stable pairs contribute to deltas. Positive values mean an increase in the measured count. Lost and gained counts include ambiguous pairs. These diagnostics do not affect the replay gate.

@@ -200,6 +200,7 @@ pub(super) struct PropertyUses {
     called: BTreeSet<u16>,
     vectors: BTreeSet<u16>,
     object_tables: BTreeSet<u8>,
+    text_tables: BTreeSet<u8>,
     dynamic_address: bool,
 }
 
@@ -227,6 +228,9 @@ pub(super) fn property_uses(code: &[crate::Routine]) -> PropertyUses {
                     && let Some((op, id)) = properties[usize::from(v)]
                 {
                     if op == Op::Loadw {
+                        if ins.op == Op::PrintPaddr {
+                            uses.text_tables.insert(id as u8);
+                        }
                         if i == 0
                             && matches!(
                                 ins.op,
@@ -309,12 +313,38 @@ fn pure_end(layout: &crate::Layout, found: &super::Symbols<'_>, at: u32) -> Opti
     (at < end).then_some(end)
 }
 
+// A counted vector follows its length-prefixed rows in declaration order.
+fn counted_rows(memory: crate::layout::Memory<'_>, at: u32, start: u32) -> Option<Vec<u32>> {
+    let word = |address| memory.word(address).ok().map(u32::from);
+    let count = word(at)?;
+    let first = word(at + 2)?;
+    if count == 0 || first < start || first + 2 * count > at {
+        return None;
+    }
+    let mut next = first;
+    let mut rows = Vec::new();
+    for i in 1..=count {
+        if word(at + 2 * i)? != next || next >= at {
+            return None;
+        }
+        rows.push(next);
+        next += 2 + 2 * word(next)?;
+    }
+    (next == at).then_some(rows)
+}
+
+pub(super) struct Tables {
+    pub bounds: BTreeSet<u32>,
+    pub pointers: BTreeSet<u32>,
+    pub text_tables: BTreeSet<u32>,
+}
+
 pub(super) fn tables(
     story: &Story,
     found: &super::Symbols<'_>,
     objects: &[Object],
     limit: Option<u32>,
-) -> Result<(BTreeSet<u32>, BTreeSet<u32>), Error> {
+) -> Result<Tables, Error> {
     let used = used(found, limit, 0);
     let layout = story.layout();
     let memory = story.memory();
@@ -417,6 +447,55 @@ pub(super) fn tables(
             }
         }
     }
+    let mut text_tables = BTreeSet::new();
+    for &v in &uses.text_tables {
+        if u32::from(v) - 16 < used {
+            let base = memory.word(layout.globals + 2 * (u32::from(v) - 16))?;
+            text_tables.insert(u32::from(base));
+        }
+    }
+    // A vector of counted tables follows the last of its children.
+    let mut roots = BTreeSet::new();
+    for root in bounds.range(layout.high..).copied().collect::<Vec<_>>() {
+        let limit = pure_end(layout, found, root).unwrap();
+        let mut group = Vec::new();
+        let mut end = None;
+        let mut cursor = root;
+        while cursor + 2 <= limit {
+            let target = u32::from(memory.word(cursor)?);
+            if target >= root {
+                break;
+            }
+            let Some(rows) = counted_rows(memory, target, layout.high) else {
+                break;
+            };
+            if end.is_some_and(|prev| prev != rows[0])
+                || pure_end(layout, found, rows[0]) != Some(limit)
+            {
+                break;
+            }
+            end = Some(target + 2 + 2 * rows.len() as u32);
+            group.push((cursor, target, rows));
+            if end == Some(root) {
+                roots.insert(root);
+                for (slot, table, rows) in group {
+                    bounds.insert(table);
+                    pointers.insert(slot);
+                    for (i, row) in rows.into_iter().enumerate() {
+                        pointers.insert(table + 2 + 2 * i as u32);
+                        bounds.insert(row);
+                        let count = u32::from(memory.word(row)?);
+                        let data = memory.slice(row + 2, count * 2)?;
+                        if words_in(data).all(|n| n <= 255 || found.strings.contains(&n)) {
+                            text_tables.insert(row);
+                        }
+                    }
+                }
+                break;
+            }
+            cursor += 2;
+        }
+    }
     // Word tables can hold byte addresses of buffers or other tables.
     // Tables are emitted before the vectors naming them. A vector
     // establishes boundaries for earlier, otherwise anonymous, data.
@@ -427,8 +506,39 @@ pub(super) fn tables(
             pure_end(layout, found, at).unwrap()
         };
         let end = bounds.range(at + 1..).next().map_or(end, |&n| n.min(end));
-        for (i, n) in words_in(memory.slice(at, end - at)?).enumerate() {
-            if in_data(&u32::from(n)) {
+        let data = memory.slice(at, end - at)?;
+        let mut items = words_in(data);
+        if let Some(count) = items.next().map(usize::from)
+            && count > 1
+            && 2 + count * 2 <= data.len()
+        {
+            let rows: Vec<_> = items.take(count).map(u32::from).collect();
+            if rows[0] < at
+                && dynamic.contains(&rows[0])
+                && rows[1] > rows[0]
+                && rows
+                    .iter()
+                    .copied()
+                    .skip(1)
+                    .chain([at])
+                    .zip(&rows)
+                    .all(|(end, &row)| end.checked_sub(row) == Some(rows[1] - rows[0]))
+            {
+                for (i, &row) in rows.iter().enumerate() {
+                    bounds.insert(row);
+                    pointers.insert(at + 2 + 2 * i as u32);
+                    for (j, value) in words_in(memory.slice(row, rows[1] - rows[0])?).enumerate() {
+                        if roots.contains(&u32::from(value)) {
+                            pointers.insert(row + 2 * j as u32);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        for (i, n) in words_in(data).enumerate() {
+            if in_data(&u32::from(n)) && !(text_tables.contains(&at) && found.strings.contains(&n))
+            {
                 pointers.insert(at + 2 * i as u32);
                 bounds.insert(u32::from(n));
             }
@@ -454,7 +564,11 @@ pub(super) fn tables(
         pointers.insert(p.address);
         bounds.extend(words_in(&p.data).map(u32::from));
     }
-    Ok((bounds, pointers))
+    Ok(Tables {
+        bounds,
+        pointers,
+        text_tables,
+    })
 }
 
 // Infer byte-valued fields across parallel records. A packed address must
@@ -638,6 +752,11 @@ fn globals(
                     || (layout.version == 6 && i == 0 && 2 + 2 * usize::from(n) == bytes.len())
                 {
                     n.to_string()
+                } else if found.text_tables.contains(&from)
+                    && found.strings.contains(&n)
+                    && let Ok((text, _)) = story.text(layout.string(n))
+                {
+                    quote(&text)
                 } else if let Some(word) = dictionary.get(&u32::from(n)) {
                     format!("<VOC {}>", quote(&word.to_ascii_uppercase()))
                 } else if found.pointers.contains(&(from + 2 * i as u32)) {
@@ -878,8 +997,7 @@ pub(super) fn emit(
                 }
             } else {
                 for n in words_in(&p.data) {
-                    if found.parser.is_some()
-                        && found.properties.printed.contains(&u16::from(p.id))
+                    if found.properties.printed.contains(&u16::from(p.id))
                         && n != 0
                         && found.strings.contains(&n)
                         && let Ok((text, _)) = story.text(story.layout().string(n))
