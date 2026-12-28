@@ -137,17 +137,27 @@ fn branch_on_a_table_backed_global() {
 
 #[test]
 fn omitted_input_device_and_cursor_column() {
+    let ops = [
+        0xf6, 0xff, 16, // READ_CHAR -> G0
+        0xef, 0x7f, 2, // SET_CURSOR 2
+        0xed, 0x57, 1, 2, 3, // ERASE_WINDOW 1 2 3
+        0xeb, 0x5f, 1, 10, // SET_WINDOW 1 10
+        0xef, 0x57, 1, 1, 1, // SET_CURSOR 1 1 1
+        0xf6, 0x55, 1, 0, 0, 0, 17, // READ_CHAR 1 0 0 0 -> G1
+    ];
     let world = game(&format!(
         "go(0)\njz g16 ?done\ninput:\n{}done:\nquit",
-        "rtrue\n".repeat(11)
+        "rtrue\n".repeat(ops.len())
     ));
     let mut bytes = world.story();
     let start = world.address("go.input") as usize;
-    // READ_CHAR -> G0, SET_CURSOR 2, ERASE_WINDOW 1 2 3.
-    bytes[start..start + 11].copy_from_slice(&[0xf6, 0xff, 16, 0xef, 0x7f, 2, 0xed, 0x57, 1, 2, 3]);
+    bytes[start..start + ops.len()].copy_from_slice(&ops);
     let source = recover(bytes);
     assert!(source.contains("<INPUT 1>"));
     assert!(source.contains("<CURSET 2 0>"));
     assert!(source.contains("<CLEAR 1>"));
+    assert!(source.contains("<SCREEN 1>"));
+    assert!(source.contains("<CURSET 1 1>"));
+    assert!(source.contains("<INPUT 1 0 0>"));
     assert_eq!(zap::play(&rebuild(&source), ""), "");
 }

@@ -27,7 +27,8 @@ const PLACES: [u8; 256] = {
 };
 
 /// The characters of ZSCII from 155 when the story has no table of its own (S 3.8.5.3).
-const EXTRA: &str = "äöüÄÖÜß»«ëïÿËÏáéíóúýÁÉÍÓÚÝàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛåÅøØãñõÃÑÕæÆçÇþðÞÐ£œŒ¡¿";
+pub(crate) const EXTRA: &str =
+    "äöüÄÖÜß»«ëïÿËÏáéíóúýÁÉÍÓÚÝàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛåÅøØãñõÃÑÕæÆçÇþðÞÐ£œŒ¡¿";
 
 /// What the next Z-character continues.
 enum Pending {

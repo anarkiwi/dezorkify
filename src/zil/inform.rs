@@ -1,7 +1,10 @@
 //! Inform places the grammar at the start of static memory, before the dictionary.
 use super::{Symbols, symbol};
 use crate::{Insn, Op, Operand, Story, Word};
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 pub(super) fn recognizes(story: &Story) -> bool {
     let l = story.layout();
@@ -18,7 +21,7 @@ pub(super) struct Parser {
     pub source: String,
     has_grammar: bool,
     pub checked: BTreeMap<u32, Op>,
-    pub readable: std::collections::BTreeSet<u32>,
+    pub readable: BTreeSet<u32>,
 }
 
 impl Parser {
@@ -255,4 +258,222 @@ impl Parser {
             _ => None,
         }
     }
+}
+
+// Inform 7 indexes an array of rulebooks with a checked rulebook number.
+// Nonempty lists follow the index and end with -1. Empty lists can share a
+// sentinel elsewhere. Some compiler versions append an extra index word.
+fn rulebooks(
+    memory: crate::layout::Memory<'_>,
+    dynamic: &std::ops::Range<u32>,
+    base: u32,
+    count: u32,
+) -> Option<(u32, BTreeSet<u32>)> {
+    let end = base + 2 * count;
+    if !dynamic.contains(&base) || end >= dynamic.end {
+        return None;
+    }
+    let mut rows = BTreeSet::new();
+    for slot in (base..end).step_by(2) {
+        let row = u32::from(memory.word(slot).ok()?);
+        if row == 0 {
+            continue;
+        }
+        if !dynamic.contains(&row)
+            || (base..end).contains(&row)
+            || (row < base && memory.word(row).ok()? != u16::MAX)
+        {
+            return None;
+        }
+        rows.insert(row);
+    }
+    let mut lists = rows.range(end..);
+    let mut pos = *lists.next()?;
+    if pos != end && pos != end + 2 {
+        return None;
+    }
+    let mut nonempty = false;
+    loop {
+        while memory.word(pos).ok()? != u16::MAX {
+            nonempty = true;
+            pos += 2;
+        }
+        pos += 2;
+        match lists.next() {
+            Some(&next) if next == pos => (),
+            Some(_) => return None,
+            None => break,
+        }
+    }
+    nonempty.then_some((pos, rows))
+}
+
+fn indexed_load(code: &[crate::Line], index: u8, exit: u32) -> Option<u32> {
+    for line in code.iter().take_while(|l| l.insn.pc < exit) {
+        let ins = line.insn;
+        if let (Op::Loadw, [Operand::Large(at), Operand::Variable(j)]) = (ins.op, ins.operands())
+            && index == *j
+        {
+            return Some(u32::from(*at));
+        }
+        if ins.store == Some(index)
+            || !line.successors.contains(&ins.next)
+            || (ins.op == Op::Store && ins.operands()[0].constant() == Some(u16::from(index)))
+        {
+            break;
+        }
+    }
+    None
+}
+
+pub(super) fn rulebook_tables(
+    story: &Story,
+    found: &Symbols<'_>,
+    dynamic: &std::ops::Range<u32>,
+    bounds: &mut BTreeSet<u32>,
+    pointers: &mut BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    let mem = story.memory().until(dynamic.end);
+    let mut records = BTreeSet::new();
+    let routine_array = |start: u32, end: u32, nullable: bool| {
+        (end - start).is_multiple_of(2)
+            && (start..end).step_by(2).all(|slot| {
+                mem.word(slot).is_ok_and(|v| {
+                    if v == 0 {
+                        nullable
+                    } else {
+                        found
+                            .code
+                            .binary_search_by_key(&story.layout().routine(v), crate::Routine::start)
+                            .is_ok()
+                    }
+                })
+            })
+    };
+    for r in found.code {
+        for (index, line) in r.code.iter().enumerate() {
+            let cmp = line.insn;
+            if cmp.op != Op::Jl {
+                continue;
+            }
+            let [Operand::Variable(i), limit] = cmp.operands() else {
+                continue;
+            };
+            let Some(count) = limit.constant().map(u32::from) else {
+                continue;
+            };
+            let Some(crate::Branch { when: false, to }) = cmp.branch else {
+                continue;
+            };
+            let exit = match to {
+                crate::Target::Address(pc) => pc,
+                crate::Target::Return(_) => cmp.next + 1,
+            };
+            // A guarded load can follow tracing calls before dispatch.
+            let Some(base) = indexed_load(&r.code[index + 1..], *i, exit) else {
+                continue;
+            };
+            let end = base + count * 2;
+            if !dynamic.contains(&base)
+                || count == 0
+                || end > dynamic.end
+                || records.contains(&base)
+            {
+                continue;
+            }
+            // Direct dispatch arrays contain packed routine addresses instead
+            // of byte pointers to terminated lists.
+            let direct = routine_array(base, end, false);
+            let (stop, rows) = if direct {
+                (end, BTreeSet::new())
+            } else if let Some(books) = rulebooks(mem, dynamic, base, count) {
+                books
+            } else {
+                continue;
+            };
+            // Do not split a word on inferred packed string or routine values.
+            bounds.retain(|&v| !(base..stop).contains(&v));
+            pointers.retain(|&v| !(base..stop).contains(&v));
+            if stop < dynamic.end {
+                bounds.insert(stop);
+            }
+            bounds.insert(base);
+            bounds.extend(&rows);
+            records.insert(base);
+            records.extend(rows.range(base..));
+            if direct {
+                continue;
+            }
+            for slot in (base..end).step_by(2) {
+                if mem.word(slot).ok() != Some(0) {
+                    pointers.insert(slot);
+                }
+            }
+        }
+    }
+    // Callback loops test a loaded word for zero before dispatch.
+    // All non-null entries must resolve to routine headers.
+    if !records.is_empty() {
+        for pair in found.code.iter().flat_map(|r| r.code.windows(2)) {
+            let [first, check] = pair else { unreachable!() };
+            let (Op::Loadw, [Operand::Large(base), Operand::Variable(_)], Some(dst)) =
+                (first.insn.op, first.insn.operands(), first.insn.store)
+            else {
+                continue;
+            };
+            if check.insn.op != Op::Jz || check.insn.operands() != [Operand::Variable(dst)] {
+                continue;
+            }
+            let base = u32::from(*base);
+            if !dynamic.contains(&base) || !bounds.contains(&base) || records.contains(&base) {
+                continue;
+            }
+            let end = bounds
+                .range(base + 1..dynamic.end)
+                .next()
+                .copied()
+                .unwrap_or(dynamic.end);
+            if routine_array(base, end, true) {
+                pointers.retain(|&v| !(base..end).contains(&v));
+                records.insert(base);
+            }
+        }
+    }
+    records
+}
+
+// Inform's property dispatcher receives an object and a property number,
+// then invokes words loaded from the property's data as packed routines.
+pub(super) fn called_properties(code: &[crate::Routine]) -> BTreeSet<u16> {
+    let mut dispatchers = BTreeSet::new();
+    for r in code {
+        let Some(address) = r.address else { continue };
+        let mut bases = [false; 16];
+        for pair in r.code.windows(2) {
+            let (ins, next) = (pair[0].insn, pair[1].insn);
+            if let (Op::Loadw, [Operand::Variable(v @ 1..=15), _], Some(result)) =
+                (ins.op, ins.operands(), ins.store)
+                && bases[usize::from(*v)]
+                && ins.next == next.pc
+                && next.routine() == Some(Operand::Variable(result))
+            {
+                dispatchers.insert(address);
+                break;
+            }
+            if let Some(v @ 1..=15) = ins.store {
+                bases[usize::from(v)] = ins.op == Op::GetPropAddr
+                    && ins.operands() == [Operand::Variable(1), Operand::Variable(2)];
+            }
+            if ins.op == Op::Store
+                && let Some(v @ 1..=15) = ins.operands()[0].constant()
+            {
+                bases[usize::from(v)] = false;
+            }
+        }
+    }
+    code.iter()
+        .flat_map(|r| &r.code)
+        .filter(|l| l.call.is_some_and(|at| dispatchers.contains(&at)))
+        .filter_map(|l| l.insn.operands().get(2)?.constant())
+        .collect()
 }

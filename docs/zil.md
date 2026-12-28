@@ -21,6 +21,8 @@ The library entry point is `zil(&story, &disassembly)`. Versions 3, 4, 5, 6 and 
 * For version 6 stories with the new parser, the writer restores lexical classes, verb descriptors and counted syntax lines. It follows the LALR state and reduction tables to relocate action lists, goto lists and reduction routines. This depends on recognizing the table layout and direct references to the two indexes.
 * A dominator tree structures forward joins with named PROG exits and backward edges with REPEAT and AGAIN. The algorithm follows [Beyond Relooper](https://www.cs.tufts.edu/~nr/pubs/relooper.pdf). For routines with irreducible loops, a single outer REPEAT routes backward edges to the corresponding named exits. A local variable selects the destination. In an entry point without locals or a routine using all 15 slots, the selector is pushed before AGAIN and popped before the next instruction. Computed jumps remain unsupported.
 * For recognized Inform layouts in versions 5 and 8, the writer reconstructs the encoded dictionary, grammar and action tables. READ and TOKENISE use the relocated dictionary. Property 3 can point to a mutable list of individual properties, including methods. The writer checks record sizes and bounds before relocating it. The runtime can also depend on physical addresses. Recognized region tests use the start of the rebuilt string pool, and checked reads use the new high-memory boundary.
+* A property number passed to a routine that calls a word from that property identifies a potential method. Such properties prefer a known routine when its packed address coincides with a dictionary entry.
+* For Inform 7 dispatch, a checked index bounds a vector of packed routines or pointers to consecutive rulebooks. Each rulebook must end in a negative-one word. A shared empty list may precede the vector. The writer preserves the word boundaries of validated arrays even when a global value coincides with an interior byte. A parallel callback table can also contain null entries.
 * Consecutive output instructions in a basic block share a TELL form. Calls and branch targets separate output runs. Adjacent stack producers are nested in their consumers within a block. Multiple producers are folded together when independent. Explicit PUSH and POP preserve other stack uses. Calls through variables use APPLY. The story does not record which locals were arguments, so locals are optional parameters. Direct calls and argument-count tests can require extra slots. Where multiple stack operands would exceed the local limit, the writer can save popped values in locals that are dead on all successor paths.
 * A jump into another routine keeps the current frame. The writer includes the reachable target instructions in the caller. A direct call to an undecodable address outside the recovered code appears as numeric APPLY. That address cannot be relocated reliably.
 
@@ -39,3 +41,14 @@ For nested read-only tables, the writer checks that each counted vector points t
 The metrics report's `types.literals` histogram counts operand roles, including unknowns and conflicts. `types.object_vectors` counts inferred property and width combinations before validating their contents. These counts describe inference and do not measure how many operands changed spelling.
 
 The control tree combines conditional ladders into multi-arm COND forms and nests short-circuit predicates in evaluation order. A loop with a single guarded back edge can use a RETURN guard and implicit iteration. Named exits remain where a return crosses a block or loop.
+
+## Shared text and custom alphabets
+
+For recognized Inform games the writer compares the encoded length of repeated print literals with the cost of packed references and one aligned copy. It emits shared strings as `IF-STR-` constants where they save space. A custom alphabet becomes three `CHRSET` declarations. The `IF-UNICODE` constant preserves the order of the game's extended character codes.
+
+ZILF 1.10 emits abbreviations before the Unicode translation table. A repeated phrase in an abbreviation can therefore use incorrect characters even when the same letters appear correctly elsewhere. For an Inform game with a custom alphabet and Unicode table, `roundtrip` supplies an abbreviation file that disables this substitution. When compiling a standalone `recovered.zil` containing `IF-UNICODE`, use a fresh directory and create the companion file with the matching basename.
+
+```sh
+printf '\tWORDS=0\n\t.ENDI\n' > recovered_freq.zap
+zilf recovered.zil
+```

@@ -5,6 +5,7 @@ mod grammar;
 mod inform;
 mod lalr;
 pub(crate) mod metrics;
+pub(crate) mod packing;
 mod recovery;
 mod types;
 mod v6;
@@ -41,6 +42,7 @@ struct Symbols<'a> {
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
     text_tables: BTreeSet<u32>,
+    rulebooks: BTreeSet<u32>,
 }
 
 pub(crate) fn packed_code(
@@ -134,6 +136,7 @@ impl<'a> Symbols<'a> {
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
             text_tables: BTreeSet::new(),
+            rulebooks: BTreeSet::new(),
         })
     }
 }
@@ -187,6 +190,7 @@ struct Writer<'a> {
     objects: Vec<String>,
     grammar: Option<grammar::Grammar>,
     soft_globals: bool,
+    pool: packing::Pool<'a>,
 }
 
 impl Writer<'_> {
@@ -366,8 +370,31 @@ impl Writer<'_> {
         {
             return Ok(Form::Expr(form));
         }
+        // Surplus constants have no evaluation side effects. Version 6
+        // accepts an explicit cursor window and single-operand visibility controls.
+        let arity = match op {
+            EraseWindow | SetWindow => 1,
+            ReadChar => 3,
+            SetCursor
+                if self.story.layout().version != 6
+                    && ins.operands().get(2).and_then(|v| v.constant()) == Some(1) =>
+            {
+                2
+            }
+            _ => args.len(),
+        };
+        if args.len() > arity
+            && ins.operands()[arity..]
+                .iter()
+                .all(|x| x.constant().is_some())
+        {
+            args.truncate(arity);
+        }
         let arg = || args.first().map(String::as_str).unwrap_or("");
-        let text = || quote(line.text.as_deref().unwrap_or_default());
+        let text = || {
+            self.pool
+                .reference(line.text.as_deref().unwrap_or_default())
+        };
         let expr = match op {
             // ZAPF writes its own compiler signature in the final eight header bytes.
             Loadb
@@ -390,13 +417,6 @@ impl Writer<'_> {
                     test
                 }
             },
-            // Match interpreter defaults for omitted operands. Surplus
-            // constants to ERASE_WINDOW have no evaluation side effects.
-            EraseWindow
-                if args.len() > 1 && ins.operands()[1..].iter().all(|x| x.constant().is_some()) =>
-            {
-                format!("<CLEAR {}>", arg())
-            }
             ReadChar if args.is_empty() => "<INPUT 1>".into(),
             SetCursor if self.story.layout().version != 6 && args.len() == 1 => {
                 format!("<CURSET {} 0>", arg())
@@ -760,6 +780,7 @@ pub(crate) fn write(
         grammar.as_ref().and_then(|g| g.base),
     )
     .map_err(|e| e.to_string())?;
+    symbols.rulebooks = tables.rulebooks;
     symbols.tables = tables.bounds;
     symbols.pointers = tables.pointers;
     symbols.text_tables = tables.text_tables;
@@ -771,6 +792,7 @@ pub(crate) fn write(
         objects,
         grammar,
         soft_globals: data::soft_globals(&symbols, None, 0),
+        pool: packing::Pool::new(story, symbols.code),
     };
     let mut out = format!(
         "<VERSION {}>\n<CONSTANT RELEASEID {}>\n<SETG PRESERVE-SPACES? T>\n",
@@ -780,6 +802,7 @@ pub(crate) fn write(
     if found.version >= 5 {
         out.push_str("<SETG DO-FUNNY-RETURN? <>>\n");
     }
+    writer.pool.declare(&mut out);
     out.push_str(
         &data::emit(
             story,

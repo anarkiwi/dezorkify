@@ -1,6 +1,7 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
 mod benchmark;
 mod coverage;
+mod relax;
 mod source;
 use super::{hexadecimal, open, play};
 use crate::{Disassembly, Object, Story, disassemble, zil};
@@ -218,7 +219,9 @@ impl Game<'_> {
         fs::create_dir(&dir)?;
         eprintln!("{} {arm}", self.path.display());
         let mut report = json!({"built":false,"runs":{}});
-        let root = if let Some(source) = source {
+        let root = if arm == "relaxed" {
+            "recovered.zil".into()
+        } else if let Some(source) = source {
             for p in files(&self.path.join(source))? {
                 fs::copy(&p, dir.join(p.file_name().unwrap()))?;
             }
@@ -290,6 +293,9 @@ impl Game<'_> {
                 report["tabs_restored"] = json!(text.matches(char::REPLACEMENT_CHARACTER).count());
                 text = text.replace(char::REPLACEMENT_CHARACTER, "\t");
             }
+            if let Some(freq) = zil::packing::frequent_words(&self.story) {
+                fs::write(dir.join("recovered_freq.zap"), freq)?;
+            }
             fs::write(dir.join("recovered.zil"), text)?;
             "recovered.zil".into()
         };
@@ -303,19 +309,33 @@ impl Game<'_> {
             }
             _ => return Err("invalid story serial".into()),
         };
-        let log = fs::File::create(dir.join("build.log"))?;
-        let status = Command::new("timeout")
-            .args(["-k", "10", "300", "zilf", &root])
-            .arg(format!("--asm-options=-r,{release},-s,{serial}"))
-            .current_dir(&dir)
-            .stderr(log.try_clone()?)
-            .stdout(log)
-            .status()?;
-        if !status.success() {
-            let log = fs::read(dir.join("build.log"))?;
-            report["diagnostics"] = json!(benchmark::errors(&String::from_utf8_lossy(&log)));
-            report["error"] = json!(format!("ZILF {status}"));
-            return Ok(report);
+        if arm == "relaxed" {
+            let count = relax::assemble(&dir, release, serial)?;
+            if count == 0 {
+                report["error"] = json!("branch relaxation failed");
+                return Ok(report);
+            }
+            report["expanded_branches"] = json!(count);
+        } else {
+            let log = fs::File::create(dir.join("build.log"))?;
+            let status = Command::new("timeout")
+                .args(["-k", "10", "300", "zilf", &root])
+                .arg(format!("--asm-options=-r,{release},-s,{serial}"))
+                .current_dir(&dir)
+                .stderr(log.try_clone()?)
+                .stdout(log)
+                .status()?;
+            if !status.success() {
+                let log = fs::read(dir.join("build.log"))?;
+                report["diagnostics"] = json!(benchmark::errors(&String::from_utf8_lossy(&log)));
+                if arm == "recovered"
+                    && !relax::overflows(&String::from_utf8_lossy(&log)).is_empty()
+                {
+                    report["branch_overflow"] = json!(true);
+                }
+                report["error"] = json!(format!("ZILF {status}"));
+                return Ok(report);
+            }
         }
         let file = dir.join(root).with_extension(format!("z{}", header[0]));
         let built = match open(&file) {
@@ -377,6 +397,9 @@ impl Game<'_> {
         }
         game["recovered"] = self.build("recovered", None, &found, false, &mut control)?;
         if game["recovered"]["built"] == false {
+            if game["recovered"]["branch_overflow"] == true {
+                game["relaxed"] = self.build("relaxed", None, &found, false, &mut control)?;
+            }
             let hint = self.path.join("routine");
             let tabs = self.path.join("restore-tabs").exists();
             if tabs || hint.exists() {
@@ -409,9 +432,12 @@ fn regressions(old: &Value, new: &Value) -> Vec<String> {
             "recovered",
             "assisted_control",
             "assisted_recovered",
+            "relaxed",
         ] {
             let a = &before[arm];
-            let b = if after[arm].is_null() {
+            let b = if arm == "relaxed" && after["recovered"]["built"] == true {
+                &after["recovered"]
+            } else if after[arm].is_null() {
                 &after[arm.trim_start_matches("assisted_")]
             } else {
                 &after[arm]
@@ -476,6 +502,7 @@ fn summary(games: &Value, total: usize) -> Value {
         "recovered",
         "assisted_control",
         "assisted_recovered",
+        "relaxed",
     ] {
         let mut emitted = 0;
         let mut built = 0;
@@ -662,7 +689,7 @@ pub fn run(options: &Options) -> Result<bool> {
         scores
             .as_object_mut()
             .unwrap()
-            .retain(|key, _| key.ends_with("recovered"));
+            .retain(|key, _| key.ends_with("recovered") || key == "relaxed");
         let cases = games.as_object().unwrap();
         let loaded = cases
             .values()
@@ -781,6 +808,18 @@ mod tests {
             ]
         );
         assert!(regressions(&new, &old).is_empty());
+    }
+
+    #[test]
+    fn direct_recovery_supersedes_relaxation() {
+        let success = json!({"built":true,"runs":{"a":{"pass":true}}});
+        let failed = json!({"built":false});
+        let patched = json!({"game":{"recovered":failed,"relaxed":success}});
+        let fixed = json!({"game":{"recovered":success}});
+        assert!(regressions(&patched, &fixed).is_empty());
+        assert_eq!(regressions(&fixed, &patched), ["game recovered build"]);
+        let regression = json!({"game":{"recovered":failed,"relaxed":failed}});
+        assert_eq!(regressions(&patched, &regression), ["game relaxed build"]);
     }
 
     #[test]
