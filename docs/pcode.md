@@ -171,14 +171,14 @@ How far an access goes from there is derived in this order, and `z.ends` says by
 
 All ends but *Range* need `NEXT`, or `BOUNDS` for a base that comes only from the data of properties. The least end is as far as accesses with a known index certainly go, and the most is the next end by *Format*. An end that is less than the least is not used. A `z.scan` with a constant count says how long its table is. An access has no end if a known number or range of its base has an address in the header, where no table is. Null, which is 0, is not one: an access through it is also outside of every table.
 
-More bases make more starts, so the ends are only known when all bases are. The analysis runs once without ends, takes them from what it found, and runs again with these as they are. Each is an assumption about the accesses that have it, and says where these stay. In the second run
+The first solve has no inferred ends. After writes stabilize, the solver infers bounds for the next solve. It repeats only if the candidate preserves every bounded access and its ordered table starts, never lengthens an interval, and bounds a new access or shortens an interval. The number of operations and the address space are finite, so this process terminates. For example, bounding a vector of pointers can reveal the base of another table and allow its loads to be bounded on the next solve. In each refinement
 
 * a load reads only what is in its tables;
 * a store whose address has a range writes only there, and then `z.apart` has nothing of it;
 * a store without a range writes to what is read through its addresses, which `BOUNDS` says already, and that is before the ends;
-* an access whose base comes from more addresses than the first run found has no end.
+* an access whose base comes from more addresses than the preceding run found has no end.
 
-A base that only the second run knows makes a write count that was assumed to miss. So some facts can be wider. If a dispatch whose routines the first run knows is open in the second one, the facts are those of the first, and `z.ends` still has the ends.
+A newly resolved base can reveal a write previously assumed to miss. If refinement loses the solution or opens a previously resolved dispatch, the solver restores the preceding bounds and writes, replays that solve and stops refining. When the first refinement fails, `z.ends` still reports the independently inferred bounds for diagnostics.
 
 What runs touch never sets a bound, as other inputs can reach further. Runs check the bounds instead: an access outside a range is an error of the lift or of an assumption, and one past the end of its table breaks `NEXT` for that instruction. With its address in `open` it has no ends, and its tables keep only those by *Format* for all others. A changed state of an [exploration](vm.md) can lie outside the facts from its start, so that it only gives leads.
 
@@ -268,7 +268,7 @@ mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" \
 cmp a.json b.json
 ```
 
-* Preparation checks for promotable slots. Only a module that still has slots enters the nested function pass manager for `mem2reg`.
+* Preparation caches the check for promotable slots in the module analysis manager. Only a module that still has slots enters the nested function pass manager for `mem2reg`.
 * The module analysis manager owns dominance, equality and loop information. Dynamic writes and inferred table ends can require another solve on the same structure. A refinement that opens an earlier complete dispatch triggers rollback. The solver schedules dependent operations through its existing queues.
 * A preserved solution key covers assumptions, open instructions, globals, order, basis, closure checking and omitted assumptions. Repeating with only a different destination or tracing setting reuses the solution. Changing inputs replaces the cached solution. Solver results live in a side table. Equality ignores generated attributes and retains semantic attributes. Passes that change the program must invalidate the solution and any dependent analyses.
 * A facts destination requests the role analysis. The backward worklist joins address requirements and numeric uses across SSA copies, block arguments, selects, calls and returns. A new requirement propagates only when the set grows, including through recursive calls. During the final forward traversal the solver records the spans of word reads and marks bytes reached by writes or other reads. Role inference joins these spans with SSA demands, blocking mixed uses and overlapping reads. Export reads the same cached solution for JSON and replaces owned IR annotations, including dispatch targets. It preserves the analyses.

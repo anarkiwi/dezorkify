@@ -65,7 +65,8 @@ public:
     return found == ends.end() ? llvm::ArrayRef<End>() : found->second;
   }
 
-  bool empty() const { return ends.empty(); }
+  /// True if every previous interval survives and at least one bound improves.
+  bool refines(const Ends &previous) const;
 
 private:
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<End, 1>> ends;
