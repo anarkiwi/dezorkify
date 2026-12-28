@@ -27,6 +27,9 @@ fn parser_tables_and_dictionary_roles() {
         let story = Story::new(fs::read(dir.join("verbs.z5")).unwrap()).unwrap();
         let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
         assert!(source.contains("<CONSTANT IF-VERBS"), "{source}");
+        if version == 2 {
+            assert!(source.contains("<GET 0 2>"));
+        }
         fs::write(dir.join("game.zil"), &source).unwrap();
         zap::tool("zilf", &["game.zil"], dir);
         let rebuilt = fs::read(dir.join("game.z5")).unwrap();

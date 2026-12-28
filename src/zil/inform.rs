@@ -32,19 +32,24 @@ impl Parser {
         // #readable_memory_offset before loading through the original arguments.
         for r in found.code {
             let Some(at) = r.address else { continue };
-            for seq in r.code.windows(3) {
-                let [cmp, branch, load] = seq else {
-                    unreachable!()
-                };
+            for seq in r.code.windows(2) {
+                let [cmp, branch] = seq else { unreachable!() };
                 if cmp.call.is_some()
                     && cmp.insn.store == Some(0)
                     && matches!(cmp.insn.operands(), [_,Operand::Variable(_),Operand::Large(n)] if u32::from(*n)==l.high)
                     && branch.insn.op == Op::Jl
                     && branch.insn.operands() == [Operand::Variable(0), Operand::Small(0)]
-                    && matches!(load.insn.op, Op::Loadb | Op::Loadw)
-                    && load.insn.operands() == [Operand::Variable(1), Operand::Variable(2)]
+                    && let Some(test) = branch.insn.branch
+                    && let crate::Target::Address(pc) = (if test.when {
+                        test.to
+                    } else {
+                        crate::Target::Address(branch.insn.next)
+                    })
+                    && let Ok(index) = r.code.binary_search_by_key(&pc, |l| l.insn.pc)
+                    && matches!(r.code[index].insn.op, Op::Loadb | Op::Loadw)
+                    && r.code[index].insn.operands() == [Operand::Variable(1), Operand::Variable(2)]
                 {
-                    parser.checked.insert(at, load.insn.op);
+                    parser.checked.insert(at, r.code[index].insn.op);
                     parser.readable.insert(cmp.insn.pc);
                 }
             }
