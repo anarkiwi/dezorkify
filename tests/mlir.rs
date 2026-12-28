@@ -27,7 +27,6 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
-    sync::Mutex,
     time::Instant,
 };
 
@@ -95,7 +94,7 @@ fn analysis_finds_what_can_be() {
         ("analysis", "GLOBALS", "globals=true"),
         ("ends", "CHECK", ""),
         ("ends", "WITHOUT", others),
-        ("basis", "CHECK", "basis=true"),
+        ("basis", "CHECK", "basis=true closed=true"),
     ] {
         for reverse in [false, true] {
             let options = format!("{options} reverse={reverse}");
@@ -403,12 +402,7 @@ fn run(text: &str, options: &str, print: bool) -> (String, Vec<u8>) {
         true => command.args(["--mlir-print-debuginfo", "--mlir-print-local-scope"]),
         false => command.args(["-o", "/dev/null"]),
     };
-    // One with a basis uses all processors, and memory for all of its runs.
-    static ALONE: Mutex<()> = Mutex::new(());
-    let alone = options.contains("basis=true").then(|| ALONE.lock());
-    let printed = output(command.arg(&lifted));
-    drop(alone);
-    let printed = String::from_utf8(printed).unwrap();
+    let printed = String::from_utf8(output(command.arg(&lifted))).unwrap();
     (printed, std::fs::read(facts).unwrap())
 }
 
@@ -1104,12 +1098,13 @@ fn lacks(whole: &Fact, part: &Fact, after: bool, known: bool) -> Vec<(u8, bool)>
     all
 }
 
-/// Analyze a story with the needs of its facts, and look whether they are those that separate runs
-/// without the assumptions give. `only` picks one of these runs. Returns the number of facts, and of
-/// those that `FOUND` is not enough for.
+/// Analyze a story with the needs of its facts, and look whether they are what no longer holds when
+/// the finished run goes on without each assumption. It fails if one more visit then finds more, so
+/// a fact that does not need an assumption holds without it. `only` picks one of these runs. Returns
+/// the number of facts, and of those that `FOUND` is not enough for.
 fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> (usize, usize) {
     let text = Module::new(story, &[], true).text;
-    let options_of_all = format!("basis=true {options}");
+    let options_of_all = format!("basis=true closed=true {options}");
     let (whole, after) = analyze_twice(name, story, &text, &options_of_all);
     let used = ASSUMPTIONS
         .iter()
@@ -1128,10 +1123,8 @@ fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> 
             continue;
         }
         let place = ASSUMPTIONS.iter().position(|a| a == without);
-        let others = ASSUMPTIONS.iter().filter(|a| *a != without);
-        let others: Vec<&str> = others.copied().collect();
-        let assume = place.map_or("FOUND".into(), |_| others.join(","));
-        let part = analyze(story, &text, &format!("{options} assume={assume}"));
+        let options = format!("{options} without={without} closed=true");
+        let part = analyze(story, &text, &options);
         assert_eq!(&part.assumes, used, "{name} without {without}");
         let known = !part.assumes.is_empty();
         for (key, fact) in &whole.all {
@@ -1165,9 +1158,8 @@ fn needs_hold(name: &str, story: &Story, options: &str, only: Option<usize>) -> 
     (needs.count(), more)
 }
 
-/// What a fact needs is what a run of its own says.
 #[test]
-fn needs_are_those_of_separate_runs() {
+fn needs_are_what_goes_without_the_assumption() {
     let fixtures = (3..=8).map(|v| (format!("play {v}"), play::compile("play", v)));
     let random = (0..90u64).map(|seed| {
         let version = 3 + (seed % 6) as u8;
@@ -1221,7 +1213,7 @@ fn what_is_open_is_open_in_all_runs() {
 /// The same with one of the runs of each story, and without the globals of its blocks.
 #[test]
 #[ignore = "needs fixturecache fetch tests/stories.toml"]
-fn needs_are_those_of_separate_runs_in_published_stories() {
+fn needs_are_what_goes_without_the_assumption_in_published_stories() {
     let manifest = std::fs::read_to_string("tests/stories.toml").unwrap();
     let ids = manifest.lines();
     let ids = ids.filter_map(|l| l.strip_prefix("[fixtures.")?.strip_suffix(']'));
