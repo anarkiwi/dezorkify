@@ -31,7 +31,7 @@ for operation in facts.at(0x4b8c) {
 An operation is named by three things that do not depend on MLIR:
 
 * its routine, by the address, or by none for the code that a story of all versions but 6 starts with. Two routines can share an instruction, and what is known of it can differ;
-* the address of the instruction. What sets up the locals of a routine has the address of the routine, or 0 where that has none;
+* the address of the instruction. What sets up the locals of a routine has the address of the routine, or 0 where that has none. A fault block for a jump outside the image has the attempted address and contains a single `z.stop` operation;
 * its place among the operations of that instruction in that routine, in the order of the text that `lift` writes. Constants and slots do not count, as `mem2reg` removes slots, and passes add and merge constants.
 
 `mem2reg` moves no other operation, so the places are those of `lift`. The name of the operation is there too.

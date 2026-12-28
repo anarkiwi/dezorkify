@@ -431,7 +431,15 @@ impl Facts {
                 format!("{} is twice there", name())
             })?;
             let end = story.bytes().len() as u32;
-            let good = code.iter().all(|all| all.len() > 1 && all[0] < end);
+            // The lifter gives a fault block the PC of the attempted fetch.
+            let good = code.iter().all(|row| match row.as_slice() {
+                [pc, _, ..] if *pc < end => true,
+                [_, n] => file
+                    .facts
+                    .get(*n as usize)
+                    .is_some_and(|f| f.name == "z.stop"),
+                _ => false,
+            });
             check(good && ascends(code.iter().map(|all| all[0])), || {
                 format!("{} has wrong addresses", name())
             })?;
