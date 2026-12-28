@@ -13,6 +13,11 @@
 
 namespace z {
 
+struct Solution;
+
+/// Membership in a known set or strided range.
+bool contains(mlir::Attribute whole, int number);
+
 /// The assumptions that the analysis can go without. Each has the bit of its
 /// place here in `z.needs` and `z.needs_globals`.
 constexpr llvm::StringLiteral Assumptions[] = {
@@ -37,7 +42,8 @@ struct Facts {
 /// Which facts of a module do not hold in runs without some assumptions.
 class Needs {
 public:
-  explicit Needs(mlir::ModuleOp module) : module(module) {}
+  Needs(mlir::ModuleOp module, Solution &solution)
+      : module(module), solution(solution) {}
 
   /// Begin with another run. `bit` is that of the assumption that it is
   /// without, or `Proven` if that is all but `FOUND`.
@@ -50,12 +56,13 @@ public:
   bool look(mlir::Operation &op, const Facts &found);
   /// The run finds nothing.
   void lookAtNothing();
-  /// Write the needs to the module. `found` says whether the run with only
+  /// Record the basis of each fact. `found` says whether the run with only
   /// `FOUND` used it.
   void write(bool found);
 
 private:
   mlir::ModuleOp module;
+  Solution &solution;
   int8_t bit = 0;
   size_t at = 0;
   /// For each fact in order the bits of the runs that lack it.

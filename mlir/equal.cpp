@@ -4,6 +4,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "solution.h"
 #include "z.h"
 #include "llvm/Support/GenericIteratedDominanceFrontier.h"
 #include <map>
@@ -50,7 +51,7 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
         continue;
       Key key{isMemoryEffectFree(&op) ? 0 : version,
               {op.getName().getAsOpaquePointer(),
-               op.getAttrDictionary().getAsOpaquePointer()}};
+               Solution::inputs(op.getAttrDictionary()).getAsOpaquePointer()}};
       for (Value operand : op.getOperands())
         key.second.push_back(first(operand).getAsOpaquePointer());
       // Of the blocks that are done, those that dominate this one are on the

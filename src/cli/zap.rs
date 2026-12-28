@@ -42,9 +42,7 @@ pub fn write(
     let facts = options.facts.as_ref();
     let facts = facts.map(|path| facts::read(path, story)).transpose()?;
     let built = options.built.as_ref().map(open).transpose()?;
-    let roots = facts.iter().flat_map(|facts| facts.operations());
-    let roots: BTreeSet<u32> = roots.filter_map(|operation| operation.routine).collect();
-    let roots = Vec::from_iter(roots);
+    let roots = facts.as_ref().map(crate::Facts::roots).unwrap_or_default();
     let found = show_progress(|step| {
         if options.move_code != 0 && !roots.is_empty() {
             let original = disassemble_with(story, &[], true, step);

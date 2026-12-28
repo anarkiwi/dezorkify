@@ -450,3 +450,17 @@ fn evidence_identifies_a_word_and_a_live_read() {
     file["roles"].as_array_mut().unwrap().push(duplicate);
     assert!(read(&file).is_err());
 }
+
+#[test]
+fn an_origin_uses_the_operation_order_of_its_own_routine() {
+    let mut file = EXAMPLE.clone();
+    file["version"] = json!([1, 2]);
+    // Both routines have an operation at this PC. Only the start has a second.
+    file["routines"][0]["code"][1] = json!([2060, 2, 1]);
+    let word = u16::from_be_bytes(STORY.bytes()[64..66].try_into().unwrap());
+    file["roles"] = json!([{"address":64,"word":word,"role":"table",
+        "sources":[{"pc":2060,"ordinal":1,"name":"z.loadw"}]}]);
+    assert!(read(&file).is_ok());
+    file["roles"][0]["sources"][0]["routine"] = json!(2112);
+    assert!(matches!(read(&file), Err(FactsError::Damaged(_))));
+}

@@ -6,9 +6,12 @@
 #include "mlir/IR/BuiltinOps.h"
 #include <map>
 
+namespace mlir {
+class AnalysisManager;
+}
 namespace z {
 
-/// A module analysis of the annotated SSA program. A role describes an
+/// A module analysis of the solved SSA program. A role describes an
 /// initializer at one byte address, not all occurrences of its value.
 struct Roles {
   struct Word {
@@ -17,7 +20,7 @@ struct Roles {
     llvm::SmallVector<mlir::Operation *, 1> sources;
   };
 
-  explicit Roles(mlir::ModuleOp module);
+  Roles(mlir::ModuleOp module, mlir::AnalysisManager &manager);
   std::map<unsigned, Word> words;
   unsigned needs = 0, conflicts = 0, visits = 0;
 };

@@ -4,19 +4,26 @@ use std::fs;
 
 #[test]
 fn weakening_assumptions_replaces_old_annotations() {
-    let solve = |pipeline: &str| {
+    let solve = |file: &std::path::Path, pipeline: &str| {
         output(
             mlir_opt()
-                .arg("mlir/tests/basis.mlir")
+                .arg(file)
                 .arg("--split-input-file")
                 .arg(format!("--pass-pipeline=builtin.module({pipeline})")),
         )
     };
+    let input = std::path::Path::new("mlir/tests/basis.mlir");
     let weak = "z-analyze{assume=FOUND}";
-    let fresh = solve(weak);
+    let fresh = solve(input, weak);
     let previous = "z-analyze{globals=true basis=true}";
-    assert_ne!(solve(previous), fresh);
-    assert_eq!(solve(&format!("{previous},{weak}")), fresh);
+    let strong = solve(input, previous);
+    assert_ne!(strong, fresh);
+    assert_eq!(solve(input, &format!("{previous},{weak}")), fresh);
+    // Reparse the annotated IR without any preserved analyses.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let stale = dir.path().join("annotated.mlir");
+    fs::write(&stale, strong).unwrap();
+    assert_eq!(solve(&stale, weak), fresh);
 }
 
 #[test]
@@ -58,6 +65,25 @@ fn recovery_is_repeatable() {
     };
     let read = |name| fs::read(path(name)).unwrap();
     run(&first, true);
+    let standalone = format!(
+        "z-analyze{{globals=true basis=true closed=true trace=true facts={}}}",
+        path("plain").display()
+    );
+    let log = run(
+        &format!("func.func(mem2reg),{standalone},{cached},{standalone}"),
+        false,
+    );
+    assert_eq!(log.matches("solution=reused").count(), 2, "{log}");
+    assert_eq!(read("first"), read("cached"));
+    let recovered: serde_json::Value = serde_json::from_slice(&read("cached")).unwrap();
+    let plain: serde_json::Value = serde_json::from_slice(&read("plain")).unwrap();
+    assert!(plain.get("roles").is_none());
+    assert!(!recovered["roles"].as_array().unwrap().is_empty());
+    for key in [
+        "options", "values", "facts", "routines", "globals", "assumes", "without",
+    ] {
+        assert_eq!(plain[key], recovered[key], "{key}");
+    }
     let original = dezorkify::Facts::read(&read("first"), &story).unwrap();
     let pc = original
         .operations()

@@ -1,9 +1,9 @@
 //! What the analysis of p-code found, read from its file (docs/facts.md).
-use crate::Story;
+use crate::{Disassembly, Op, Story, pcode};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value as Json, from_slice};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     fmt,
     ops::Range,
     sync::Arc,
@@ -344,6 +344,8 @@ pub struct About {
 /// The facts of a story.
 pub struct Facts {
     pub about: About,
+    /// Instruction ranges in file order for routines with operations.
+    pub(crate) routines: BTreeMap<Option<u32>, Range<usize>>,
     roles: Vec<Initializer>,
     values: Vec<Value>,
     needs: Vec<Arc<Needs>>,
@@ -454,10 +456,11 @@ impl Facts {
         }
 
         let (mut places, mut operations) = (Vec::new(), Vec::new());
-        let mut routines = HashSet::new();
+        let mut routines = BTreeMap::new();
         for Routine { address, code, .. } in file.routines {
             let name = || address.map_or("the start".into(), |a| format!("routine {a:x}"));
-            check(routines.insert(address), || {
+            let range = places.len()..places.len() + code.len();
+            check(routines.insert(address, range).is_none(), || {
                 format!("{} is twice there", name())
             })?;
             let end = story.bytes().len() as u32;
@@ -485,6 +488,7 @@ impl Facts {
                 });
             }
         }
+        routines.retain(|_, range| range.start < range.end);
         let mut by_address: Vec<u32> = (0..places.len() as u32).collect();
         by_address.sort_by_key(|&n| places[n as usize].pc);
 
@@ -535,6 +539,7 @@ impl Facts {
         )?;
         let facts = Facts {
             about,
+            routines,
             roles,
             values,
             needs,
@@ -552,17 +557,108 @@ impl Facts {
                     && init.needs.is_none_or(|n| n < facts.needs.len())
                     && !init.sources.is_empty()
                     && init.sources.iter().all(|source| {
-                        facts.at(source.pc).any(|op| {
-                            op.routine == source.routine
-                                && op.number == source.ordinal
-                                && op.name() == source.name
-                                && !op.never()
-                        })
+                        facts
+                            .source(source)
+                            .is_some_and(|op| op.name() == source.name && !op.never())
                     }),
                 || format!("invalid initializer evidence at {at:x}"),
             )?;
         }
         Ok(facts)
+    }
+
+    /// Multiple routines can reach the same instruction with different values.
+    fn source(&self, origin: &Origin) -> Option<Operation<'_>> {
+        let places = &self.places[self.routines.get(&origin.routine)?.clone()];
+        let at = places
+            .binary_search_by_key(&origin.pc, |place| place.pc)
+            .ok()?;
+        self.of(&places[at]).nth(origin.ordinal as usize)
+    }
+
+    pub(crate) fn roots(&self) -> Vec<u32> {
+        self.routines.keys().flatten().copied().collect()
+    }
+
+    /// A dispatch without a basis rests on the assumptions of the whole solve.
+    pub(crate) fn proven(&self, needs: Option<&Needs>) -> bool {
+        if !self.about.unknown.is_empty() || !self.about.options.open.is_empty() {
+            return false;
+        }
+        let assumptions = match needs {
+            Some(n) if n.proven && n.others.is_empty() => &n.assumptions,
+            Some(_) => return false,
+            None => &self.about.assumes,
+        };
+        assumptions
+            .iter()
+            .all(|a| matches!(a.as_str(), "LEGAL" | "FOUND"))
+    }
+
+    /// Check the lift backing each initializer and return the extra parameter
+    /// slots required by proven indirect calls. Shared tails belong to every
+    /// routine that can reach them.
+    pub(crate) fn checked_arities(
+        &self,
+        found: &Disassembly,
+    ) -> Result<BTreeMap<u32, usize>, String> {
+        let routines: BTreeMap<_, _> = found.routines.iter().map(|r| (r.address, r)).collect();
+        if self.about.dezorkify != env!("CARGO_PKG_VERSION")
+            || self.about.story.sha256 != found.sha256
+            || routines.keys().ne(self.routines.keys())
+        {
+            return Err("facts do not match this lift".into());
+        }
+        let code = pcode::instructions(found);
+        let mut paths = BTreeMap::new();
+        let mut instruction = |routine: Option<u32>, pc| {
+            let reached = paths
+                .entry(routine)
+                .or_insert_with(|| pcode::reachable(&code, routines[&routine].entry));
+            code.get(&pc).filter(|_| reached.contains(&pc))
+        };
+        for src in self.roles.iter().flat_map(|init| &init.sources) {
+            if !matches!(
+                (
+                    src.name.as_str(),
+                    instruction(src.routine, src.pc).map(|i| i.op)
+                ),
+                (
+                    "z.loadw",
+                    Some(Op::Loadw | Op::Pull | Op::PushStack | Op::PopStack)
+                ) | ("z.prop", Some(Op::GetProp))
+                    | ("z.get", Some(_))
+            ) {
+                return Err(format!("invalid role source at {:x}", src.pc));
+            }
+        }
+        let mut arity = BTreeMap::<u32, usize>::new();
+        for op in self
+            .operations()
+            .filter(|op| op.name() == "z.dispatch" && !op.never())
+        {
+            let Some(targets) = op.targets().filter(|_| self.proven(op.needs())) else {
+                continue;
+            };
+            let Some(call) = instruction(op.routine, op.pc) else {
+                return Err(format!("invalid dispatch at {:x}", op.pc));
+            };
+            // Timed input dispatches its interrupt routine without arguments.
+            if call.routine_place() != Some(0) {
+                continue;
+            }
+            let arguments = call.operands().len().saturating_sub(1);
+            for &target in targets {
+                if let Some(routine) = routines.get(&Some(target))
+                    && routine.entry != found.initial_pc
+                    && arguments > routine.locals.len()
+                {
+                    let count = arity.entry(target).or_default();
+                    *count = (*count).max(arguments);
+                }
+            }
+        }
+        Ok(arity)
     }
 
     /// Original words with their use sites and optional assumption basis.

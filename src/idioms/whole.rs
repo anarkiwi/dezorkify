@@ -107,8 +107,10 @@ impl<'a> Whole<'a> {
         } else {
             State::default
         };
-        let known: BTreeSet<Option<u32>> = facts.operations().map(|o| o.routine).collect();
         let body = |routine: &'a crate::Routine| {
+            if !facts.routines.contains_key(&routine.address) {
+                return None;
+            }
             let code: Code = routine
                 .code
                 .iter()
@@ -116,7 +118,7 @@ impl<'a> Whole<'a> {
                 .collect();
             let runs = |pc: &u32| reached.contains(pc) || !never.contains(pc);
             let code: Code = code.into_iter().filter(|(pc, _)| runs(pc)).collect();
-            (known.contains(&routine.address) && code.contains_key(&routine.entry)).then(|| Body {
+            code.contains_key(&routine.entry).then(|| Body {
                 address: routine.address.unwrap_or(routine.entry),
                 defaults: &routine.locals,
                 entry: routine.entry,

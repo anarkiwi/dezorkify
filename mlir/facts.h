@@ -1,7 +1,6 @@
 //===- facts.h - The file of facts ------------------------------*- C++ -*-===//
 //
-// The facts that the analysis has written to a module, as the JSON of
-// docs/facts.md.
+// Export the solver results in the JSON format of docs/facts.md.
 //
 //===----------------------------------------------------------------------===//
 
@@ -13,6 +12,7 @@
 namespace z {
 
 struct Roles;
+struct Solution;
 
 /// What the analysis was told.
 struct Told {
@@ -24,7 +24,7 @@ struct Told {
 
 /// Write the facts of a module to a file.
 mlir::LogicalResult writeFacts(mlir::ModuleOp module, llvm::StringRef path,
-                               const Told &told);
+                               const Told &told, const Solution &solution);
 
 } // namespace z
 
