@@ -43,6 +43,7 @@ struct Symbols<'a> {
     pointers: BTreeSet<u32>,
     text_tables: BTreeSet<u32>,
     rulebooks: BTreeSet<u32>,
+    experimental_inform: bool,
 }
 
 pub(crate) fn packed_code(
@@ -137,6 +138,7 @@ impl<'a> Symbols<'a> {
             pointers: BTreeSet::new(),
             text_tables: BTreeSet::new(),
             rulebooks: BTreeSet::new(),
+            experimental_inform: false,
         })
     }
 }
@@ -730,12 +732,13 @@ fn arguments(args: &[String]) -> String {
 
 /// Recover ZIL declarations and routines from a disassembly of this story.
 pub fn zil(story: &Story, found: &Disassembly) -> Result<String, String> {
-    Ok(write(story, found)?.0)
+    Ok(write(story, found, false)?.0)
 }
 
 pub(crate) fn write(
     story: &Story,
     found: &Disassembly,
+    experimental_inform: bool,
 ) -> Result<(String, serde_json::Value), String> {
     let mut rows = Vec::new();
     if !matches!(found.version, 3..=6 | 8) {
@@ -753,6 +756,7 @@ pub(crate) fn write(
         }
         symbols.parser = Some(parser);
     }
+    symbols.experimental_inform = experimental_inform;
     symbols.inform = inform::Parser::find(story, &symbols, &dictionary);
     let grammar = if symbols.parser.is_none() && symbols.inform.is_none() {
         grammar::find(story, &symbols, &mut dictionary)
@@ -792,7 +796,11 @@ pub(crate) fn write(
         objects,
         grammar,
         soft_globals: data::soft_globals(&symbols, None, 0),
-        pool: packing::Pool::new(story, symbols.code),
+        pool: if experimental_inform {
+            packing::Pool::new(story, symbols.code)
+        } else {
+            packing::Pool::default()
+        },
     };
     let mut out = format!(
         "<VERSION {}>\n<CONSTANT RELEASEID {}>\n<SETG PRESERVE-SPACES? T>\n",

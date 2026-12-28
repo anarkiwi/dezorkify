@@ -574,7 +574,7 @@ pub(super) fn tables(
         pointers.insert(p.address);
         bounds.extend(words_in(&p.data).map(u32::from));
     }
-    let rulebooks = if found.inform.is_some() {
+    let rulebooks = if found.experimental_inform && found.inform.is_some() {
         super::inform::rulebook_tables(story, found, &dynamic, &mut bounds, &mut pointers)
     } else {
         BTreeSet::new()
@@ -798,7 +798,7 @@ fn globals(
                 } else if let Some(word) = dictionary.get(&u32::from(n)) {
                     format!("<VOC {}>", quote(&word.to_ascii_uppercase()))
                 } else if found.pointers.contains(&(from + 2 * i as u32))
-                    && bounds.contains(&u32::from(n))
+                    && (found.rulebooks.is_empty() || bounds.contains(&u32::from(n)))
                 {
                     format!("T{n:X}")
                 } else {
@@ -904,7 +904,7 @@ pub(super) fn emit(
 ) -> Result<String, Error> {
     let objects = story.objects()?;
     let mut called = found.properties.called.clone();
-    if found.inform.is_some() {
+    if found.experimental_inform && found.inform.is_some() {
         called.extend(super::inform::called_properties(found.code));
     }
     let dictionary: BTreeMap<_, _> = words

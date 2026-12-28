@@ -60,7 +60,14 @@ fn rulebook_dispatch_with_overlapping_global() {
     let base = u16::from_be_bytes([bytes[global], bytes[global + 1]]);
     bytes[global..global + 2].copy_from_slice(&(base + 1).to_be_bytes());
     let story = Story::new(bytes).unwrap();
-    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    fs::write(dir.join("alias.z5"), story.bytes()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .current_dir(dir)
+        .args(["zil", "--experimental-inform", "alias.z5"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let source = String::from_utf8(output.stdout).unwrap();
     assert!(source.contains(&format!("<CONSTANT T{base:X} <TABLE T")));
     fs::write(dir.join("game.zil"), source).unwrap();
     zap::tool("zilf", &["game.zil"], dir);

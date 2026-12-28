@@ -84,6 +84,14 @@ The setup script needs Bash, curl and GNU coreutils. Set `IFARCHIVE_CACHE` to ch
 
 Read `summary.archive` for the number of games loaded and valid reference replays. Unreadable stories appear under `archive_error`, and invalid reference stops under `archive_failures`. These cases remain in the denominator. Read `summary.recovered` for emitted stories, successful builds and exact replays. Inspect each game's `recovered.error` and `recovered/build.log` for failures. See [ZIL recovery](zil.md) for Inform layout support and its limits.
 
+### Comparing experimental Inform recovery
+
+`zil` and `roundtrip` accept `--experimental-inform` to enable extra dispatch and property inference, shared print literals and custom alphabets. These changes can alter mixed data and relocated text. Compare the experiment with a default build on the same inputs. The report records the option as `experimental_inform` at top level, so the same baseline can be used across modes.
+
+```sh
+dezorkify roundtrip --stories-only --experimental-inform out/ifarchive/corpus out/ifarchive/trial --jobs 4 --baseline out/ifarchive/before/report.json
+```
+
 ### Longer archive sessions
 
 Use the same downloaded games to run a separate set of title-specific scripts. They include Space at title prompts in Jigsaw and Break-In, numbered choices in Cavern of Doom, and navigation and object interactions in All Things Devours, Theatre and Weather.

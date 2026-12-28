@@ -36,6 +36,7 @@ Zcharacter "@{0416}@{044F}cdefghijklmnopqrstuvwxyz" "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         .args([
             "roundtrip",
             "--stories-only",
+            "--experimental-inform",
             "--seeds",
             "1",
             "corpus",

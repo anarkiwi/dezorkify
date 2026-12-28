@@ -35,6 +35,9 @@ pub struct Options {
     /// Recover from binaries without compiling or comparing original sources.
     #[arg(long)]
     stories_only: bool,
+    /// Try Inform dispatch inference and text packing.
+    #[arg(long)]
+    experimental_inform: bool,
     /// Fail on lost builds or replay regressions relative to this report.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -237,13 +240,14 @@ impl Game<'_> {
             }
             root
         } else {
-            let (mut text, metrics) = match zil::write(&self.story, found) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    report["error"] = json!(e);
-                    return Ok(report);
-                }
-            };
+            let (mut text, metrics) =
+                match zil::write(&self.story, found, self.options.experimental_inform) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        report["error"] = json!(e);
+                        return Ok(report);
+                    }
+                };
             fs::write(
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
@@ -293,7 +297,9 @@ impl Game<'_> {
                 report["tabs_restored"] = json!(text.matches(char::REPLACEMENT_CHARACTER).count());
                 text = text.replace(char::REPLACEMENT_CHARACTER, "\t");
             }
-            if let Some(freq) = zil::packing::frequent_words(&self.story) {
+            if self.options.experimental_inform
+                && let Some(freq) = zil::packing::frequent_words(&self.story)
+            {
                 fs::write(dir.join("recovered_freq.zap"), freq)?;
             }
             fs::write(dir.join("recovered.zil"), text)?;
@@ -710,7 +716,7 @@ pub fn run(options: &Options) -> Result<bool> {
         scores["archive"] =
             json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
     }
-    let report = json!({"config":config,"games":games,"summary":scores,"regressions":lost,"benchmark":benchmark});
+    let report = json!({"experimental_inform":options.experimental_inform,"config":config,"games":games,"summary":scores,"regressions":lost,"benchmark":benchmark});
     fs::write(
         options.output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,
