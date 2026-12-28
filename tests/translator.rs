@@ -84,7 +84,9 @@ fn a_program_can_go_at_any_time() {
 
 #[test]
 fn a_thread_ends_with_its_program() {
-    let _alone = alone();
+    if std::env::var_os(CHILD).is_none() {
+        return again("a_thread_ends_with_its_program", ":");
+    }
     let program = Program::compiled(story(), 1);
     assert_eq!(translators(), 0);
     let expected = play(&program, 10);
@@ -118,8 +120,7 @@ fn many_programs_at_once() {
     all_end();
 }
 
-/// Run a test of this file again in a process of its own, on its first thread, through a shell that
-/// sets a limit first.
+/// Isolate process-wide thread counts and resource limits.
 fn again(name: &str, limit: &str) {
     let test = std::env::current_exe().unwrap();
     let script = format!("{limit}; exec \"$0\" --exact {name} --test-threads=1");
