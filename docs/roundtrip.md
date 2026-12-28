@@ -11,13 +11,19 @@ dezorkify roundtrip out/infocom out/before --jobs 2
 dezorkify roundtrip out/infocom out/after --jobs 2 --baseline out/before/report.json
 ```
 
-The setup script needs Git, tar and GNU sed. It fetches nine pinned revisions from historicalsource on GitHub and caches them in `.fixturecache/infocom`. Set `INFOCOM_CACHE` to use existing repositories named by game. The source and compiled story in a repository can represent different revisions. Sorcerer and Wishbringer have conflicting build records. Treat these source builds as provisional controls.
+The setup script needs Git, tar, curl, GNU sed and coreutils. It prepares 48 cases from pinned [historicalsource](https://github.com/historicalsource) revisions, covering all 35 published Z-machine titles, five Solid Gold editions, German Zork I, three Mini-Zorks, the Infocom Sampler and three unfinished games. The stories comprise 28 version 3, five version 4, eight version 5 and seven version 6 inputs.
+
+The cache defaults to `.fixturecache/infocom`. Set `INFOCOM_CACHE` to use existing repositories named by game. Arthur and Wishbringer Gold lack bundled stories. The script verifies their SHA-256 digests against pinned values after copying the cached files or downloading them from the [Infocom Catalog](https://eblong.com/infocom/). Some repositories use `.zip` for a raw Z-machine story.
+
+[Checkpoint](https://eblong.com/infocom/#checkpoint) has source but its bundled story belongs to Journey. Setup compiles `spy.zil` with ZILF using synthetic release 1 and serial 000000 as the reference. That case measures recovery from a modern build. Use `bash tools/infocom.sh --archives-only out/infocom` to prepare the 47 archived cases without running a compiler. Both modes work offline with a populated cache.
+
+Source controls are provisional. A repository can contain source and a story from different revisions. Sorcerer and Wishbringer have conflicting build records. Mini-Zork 1982 lacks an entry file, so setup uses the include order in `zork.xzap`. Several version 6 games require [ZilLib](https://eblong.com/infocom/#zillib) files outside their repositories. Their source builds can fail even when the archived story runs.
 
 Each run needs a new output directory outside the corpus. Workers process independent games. The default is one worker. Each ZILF invocation has a five-minute timeout. Use the same version of ZILF, input files, seeds and per-prompt budget for both runs.
 
 ## Read the results
 
-`report.json` contains a corpus fingerprint, settings, per-game results, four summary scores and regressions. For example, to inspect the first parser difference for Zork I, read `games.zork1.assisted_recovered.runs["commands:1"]` and compare the indicated stops in `zork1/archive/commands:1.jsonl` and `zork1/assisted_recovered/commands:1.jsonl`. Stop zero is startup. Stop one follows the first input line, which may answer a key prompt.
+`report.json` contains a corpus fingerprint, settings, per-game results, four summary scores and regressions. For example, to inspect the first parser difference for Zork I, read `games.zork1.recovered.runs["commands:1"]` and compare the indicated stops in `zork1/archive/commands:1.jsonl` and `zork1/recovered/commands:1.jsonl`. Stop zero is startup. Stop one follows the first input line, which may answer a key prompt.
 
 | Result | Meaning |
 | --- | --- |

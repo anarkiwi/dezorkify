@@ -243,7 +243,9 @@ pub(crate) fn decode_with(
     }
     // S 4.5, and `je` takes up to 4.
     let count = operands.count;
-    if slot < opcode::VAR && (count < 2 || count > 2 && form.op != Op::Je) {
+    if slot < opcode::VAR && (count < 2 || count > 2 && form.op != Op::Je)
+        || form.op == Op::Pop && count != 0
+    {
         return Err(ErrorKind::Operands.at(pc));
     }
     let store = if has(flag::S) { Some(byte()?) } else { None };

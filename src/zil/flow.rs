@@ -17,6 +17,8 @@ struct Graph {
     nodes: Vec<Node>,
     order: Vec<usize>,
     edges: Vec<Vec<usize>>,
+    dispatch: Vec<usize>,
+    stack_selector: bool,
 }
 
 impl Graph {
@@ -64,38 +66,38 @@ impl Graph {
             }
         }
 
-        // Without back edges the graph is acyclic. The immediate dominator
-        // is the common ancestor of the forward predecessors.
-        let mut parent = vec![0; order.len()];
-        for i in 1..order.len() {
-            let mut d = nodes[i].incoming[0];
-            for &p in &nodes[i].incoming[1..] {
-                let mut q = p;
-                while d != q {
-                    if d > q {
-                        d = parent[d];
-                    } else {
-                        q = parent[q];
-                    }
-                }
-            }
-            parent[i] = d;
-            if nodes[i].incoming.len() > 1 {
-                nodes[d].joins.push(i);
-            }
-        }
-        for (i, targets) in edges.iter().enumerate() {
-            for &j in targets.iter().filter(|&&j| j <= i) {
+        let mut parent = Self::dominators(&nodes);
+        let mut dispatch = Vec::new();
+        let irreducible = edges.iter().enumerate().any(|(i, targets)| {
+            targets.iter().any(|&j| {
                 let mut d = i;
                 while d > j {
                     d = parent[d];
                 }
-                if d != j {
-                    return Err(format!(
-                        "irreducible loop at {:x}",
-                        r.code[order[j]].insn.pc
-                    ));
+                j <= i && d != j
+            })
+        });
+        if irreducible {
+            // Route back edges through a single loop at entry. Each additional
+            // entry edge must participate in dominance and join placement.
+            nodes[0].repeat = true;
+            dispatch.push(0);
+            for (j, node) in nodes.iter_mut().enumerate().skip(1) {
+                if node.repeat {
+                    node.repeat = false;
+                    node.named = true;
+                    node.incoming.push(0);
+                    dispatch.push(j);
                 }
+            }
+            if dispatch.len() > 1 << 16 {
+                return Err("too many loop destinations".into());
+            }
+            parent = Self::dominators(&nodes);
+        }
+        for i in 1..nodes.len() {
+            if nodes[i].incoming.len() > 1 {
+                nodes[parent[i]].joins.push(i);
             }
         }
         // A subtree that cannot reach a forward join needs no ELSE.
@@ -108,7 +110,30 @@ impl Graph {
             nodes,
             order,
             edges,
+            stack_selector: !dispatch.is_empty() && (r.address.is_none() || r.locals.len() == 15),
+            dispatch,
         })
+    }
+
+    fn dominators(nodes: &[Node]) -> Vec<usize> {
+        // Without back edges the graph is acyclic. The immediate dominator
+        // is the common ancestor of the forward predecessors.
+        let mut parent = vec![0; nodes.len()];
+        for i in 1..nodes.len() {
+            let mut d = nodes[i].incoming[0];
+            for &p in &nodes[i].incoming[1..] {
+                let mut q = p;
+                while d != q {
+                    if d > q {
+                        d = parent[d];
+                    } else {
+                        q = parent[q];
+                    }
+                }
+            }
+            parent[i] = d;
+        }
+        parent
     }
 
     fn terminates(&self, step: &Step) -> bool {
@@ -121,7 +146,17 @@ impl Graph {
 
     fn branch(&mut self, from: usize, to: usize, next: usize) -> Step {
         if to <= from {
-            Step::Form(format!("<AGAIN .LOOP-{to}>"))
+            if self.dispatch.is_empty() {
+                Step::Form(format!("<AGAIN .LOOP-{to}>"))
+            } else {
+                let selector = self.dispatch.binary_search(&to).unwrap() as i16;
+                let set = if self.stack_selector {
+                    "PUSH"
+                } else {
+                    "SET ROUTE"
+                };
+                Step::Form(format!("<{set} {selector}> <AGAIN .LOOP-0>"))
+            }
         } else if to == next {
             Step::Skip
         } else if self.nodes[to].incoming.len() > 1 {
@@ -219,7 +254,16 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
         let insn = r.code[line].insn;
         let form = &forms[line];
         if g.nodes[i].repeat {
-            lines.push(Line::Open(format!("<REPEAT LOOP-{i} ()")));
+            let bindings = if g.stack_selector {
+                lines.push(Line::Form("<PUSH 0>".into()));
+                "()"
+            } else if !g.dispatch.is_empty() {
+                m.added_variables += 1;
+                "((ROUTE 0))"
+            } else {
+                "()"
+            };
+            lines.push(Line::Open(format!("<REPEAT LOOP-{i} {bindings}")));
             steps.push(Step::End(">"));
             next = i;
         }
@@ -230,6 +274,27 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
             // Defer the opening form until the branch destinations are known.
             lines.push(Line::Join(j, true));
             next = j;
+        }
+        if i == 0 {
+            for (id, j) in g.dispatch.iter().enumerate().skip(1) {
+                let last = id + 1 == g.dispatch.len();
+                let selector = match (g.stack_selector, last) {
+                    (false, _) => ".ROUTE",
+                    (true, false) => "<VALUE 0>",
+                    (true, true) => "<POP>",
+                };
+                lines.push(Line::Open(format!(
+                    "<COND (<EQUAL? {selector} {}>",
+                    id as i16
+                )));
+                if g.stack_selector && !last {
+                    // ZILF elides an unused POP unless CLEAN-STACK? is set.
+                    lines.push(Line::Form("<ZERO? <POP>>".into()));
+                }
+                lines.push(Line::Form(format!("<RETURN 0 .JOIN-{j}>")));
+                lines.push(Line::Close(")>"));
+                m.decisions += 1;
+            }
         }
         let targets = &g.edges[i];
         if let Some(b) = insn.branch {
@@ -312,7 +377,11 @@ pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics)
             }
             Line::Else => m.cognitive += 1,
             Line::Close(_) => nesting -= 1,
-            Line::Form(s) if s.starts_with("<AGAIN ") || s.starts_with("<RETURN 0 .JOIN-") => {
+            Line::Form(s)
+                if s.starts_with("<AGAIN ")
+                    || s.ends_with(" <AGAIN .LOOP-0>")
+                    || s.starts_with("<RETURN 0 .JOIN-") =>
+            {
                 m.cognitive += 1
             }
             _ => (),
@@ -495,13 +564,18 @@ mod tests {
                 .unwrap_err()
                 .contains("missing target")
         );
-        assert!(
-            body(
-                &[0x90, 0, 0xc5, 0x8c, 0, 2, 0x8c, 0xff, 0xfc],
-                &["<A>", "", ""]
-            )
-            .unwrap_err()
-            .contains("irreducible")
-        );
+    }
+
+    #[test]
+    fn multiple_entries() {
+        let (text, metrics) = measured(
+            &[0x90, 0, 0xc5, 0x8c, 0, 2, 0x8c, 0xff, 0xfc],
+            &["<A>", "", ""],
+        )
+        .unwrap();
+        assert_eq!(metrics.instructions, 3);
+        assert_eq!(text.matches("<A>").count(), 1);
+        assert!(text.contains("<PUSH 1> <AGAIN .LOOP-0>"));
+        assert!(text.contains("<RETURN 0 .JOIN-2>"));
     }
 }

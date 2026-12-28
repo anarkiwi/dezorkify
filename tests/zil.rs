@@ -1,4 +1,8 @@
 //! Decompile, compile and replay games written for these tests.
+#[path = "common/make.rs"]
+mod make;
+#[path = "common/world.rs"]
+mod world;
 #[path = "common/zap.rs"]
 mod zap;
 use dezorkify::{Config, Input, Machine, Program, Stop, Story, disassemble, zil};
@@ -42,6 +46,89 @@ fn rebuild(bytes: &[u8], version: u8) -> Vec<u8> {
             > 0
     );
     compile(&source, version)
+}
+
+#[test]
+fn irreducible_loop_preserves_stack() {
+    for locals in [1, 15] {
+        let bytes = world::World {
+            version: 3,
+            code: format!(
+                "go(0)
+            call @run -> g18
+            quit
+            run({locals})
+            push 77
+            jz g16 ?right
+            left:
+            print_char 65
+            right:
+            print_char 66
+            inc_chk 16 3 ?second
+            jump left
+            second:
+            print_char 67
+            inc_chk 17 1 ?done
+            jump second
+            done:
+            print_num sp
+            rtrue"
+            ),
+            texts: vec![],
+            objects: vec![(0, vec![])],
+            words: vec![("test", vec![0; 3])],
+        }
+        .story();
+        assert_eq!(zap::play(&bytes, ""), "BABABABCC77");
+        assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "BABABABCC77");
+    }
+}
+
+#[test]
+fn call_completes_before_global_read() {
+    let bytes = world::World {
+        version: 3,
+        code: "go(0)
+            call @run -> g18
+            print_num g18
+            quit
+            run(15)
+            call @change -> sp
+            add g16 sp -> l1
+            ret l1
+            change(0)
+            store 16 4
+            ret 7"
+            .into(),
+        texts: vec![],
+        objects: vec![(0, vec![])],
+        words: vec![("test", vec![0; 3])],
+    }
+    .story();
+    assert_eq!(zap::play(&bytes, ""), "11");
+    assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "11");
+}
+
+#[test]
+fn inline_property_table_addresses() {
+    let bytes = compile(
+        r#"<VERSION 5>
+<CONSTANT FIRST <TABLE 41>>
+<CONSTANT SECOND <TABLE 77>>
+<CONSTANT THIRD <TABLE 93>>
+<OBJECT MENU (CHOICES FIRST SECOND)>
+<OBJECT EXTRA (CHOICES SECOND THIRD) (ALTERNATIVES FIRST THIRD)>
+<GLOBAL SELECTOR P?ALTERNATIVES>
+<ROUTINE GO ()
+    <TELL N <GET ,FIRST 0> CR>
+    <TELL N <GET <GET <GETPT ,MENU ,P?CHOICES> 1> 0> CR>
+    <TELL N <GET <GET <GETPT ,EXTRA ,P?CHOICES> 1> 0> CR>
+    <TELL N <GET <GET <GETPT ,EXTRA ,SELECTOR> 0> 0> CR>
+    <QUIT>>"#,
+        5,
+    );
+    assert_eq!(zap::play(&bytes, ""), "41\n77\n93\n41\n");
+    assert_eq!(zap::play(&rebuild(&bytes, 5), ""), "41\n77\n93\n41\n");
 }
 
 #[test]
@@ -100,7 +187,7 @@ fn indirect_calls_and_text() {
 
 #[test]
 fn versions() {
-    for version in [3, 4, 5, 8] {
+    for version in [3, 4, 5, 6, 8] {
         let source = format!(
             r#"<VERSION {version}>
 <GLOBAL G 2>
@@ -124,7 +211,7 @@ fn syntax_dispatch() {
     let bytes = zap::compile("grammar");
     let story = Story::new(bytes.clone()).unwrap();
     let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
-    assert!(source.contains("<SYNTAX VIEW OBJECT (FIND FLAG31) (HELD MANY) WITH OBJECT ="));
+    assert!(source.contains("<SYNTAX VIEW OBJECT (FIND FLAG31) (HELD MANY) WITH OBJECT (HELD CARRIED IN-ROOM ON-GROUND) ="));
     assert_eq!(zap::play(&compile(&source, 3), ""), "item\nroom\n");
 }
 
@@ -261,4 +348,53 @@ fn table_passed_to_a_routine() {
     let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
     assert!(source.contains("<TABLE 19 27"));
     assert_eq!(zap::play(&compile(&source, 5), ""), "27");
+}
+
+#[test]
+fn indexed_properties_and_header_signature() {
+    let mut original = compile(
+        r#"<VERSION 3>
+<OBJECT CLOCK (TIMES <TABLE 7 21>)>
+<ROUTINE GO () <PUT <GETP ,CLOCK ,P?TIMES> 0 11>
+  <TELL N <GET <GETP ,CLOCK ,P?TIMES> 0> " " N <GETB 0 56> CR>
+  <QUIT>>"#,
+        3,
+    );
+    original[56] = 0;
+    assert_eq!(zap::play(&original, ""), "11 0\n");
+    assert_eq!(zap::play(&rebuild(&original, 3), ""), "11 0\n");
+}
+
+#[test]
+fn verb_numbers_and_shared_action_routine() {
+    let original = compile(
+        r#"<VERSION 3>
+<SETG COMPACT-SYNTAXES? T>
+<SYNTAX SEARCH OBJECT = CHECK <> SEARCH-ITEM>
+<SYNTAX VIEW = CHECK <> LOOK-AROUND>
+<ROUTINE CHECK () <RTRUE>>
+<ROUTINE GO () <TELL N <GETB ,W?SEARCH 5> " " N <GETB ,W?VIEW 5> " " N <GETB <GET ,VERBS 0> 1> CR> <QUIT>>"#,
+        3,
+    );
+    let rebuilt = rebuild(&original, 3);
+    assert_eq!(zap::play(&original, ""), "255 254 64\n");
+    assert_eq!(zap::play(&rebuilt, ""), zap::play(&original, ""));
+}
+
+#[test]
+fn print_table_preserves_bytes_that_encode_a_routine() {
+    let bytes = compile(
+        r#"<VERSION 5>
+<CONSTANT LABEL <TABLE CHECK>>
+<ROUTINE CHECK () <RTRUE>>
+<ROUTINE GO () <PRINTT ,LABEL 2> <CHECK> <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<TABLE (BYTE)"));
+    assert_eq!(
+        zap::play(&compile(&source, 5), ""),
+        zap::play(story.bytes(), "")
+    );
 }

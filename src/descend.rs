@@ -579,16 +579,16 @@ impl<'a> Sweep<'a> {
         }
         let (entry, _) = decoder.layout.header(decoder.memory, address).ok()?;
         let nodes = self.reach(header, entry - self.base, in_order)?;
-        self.cover(address, entry);
         self.found.routines.insert(address, entry);
         let mut end = 0;
         for node in nodes {
             let insn = decoder.decode(self.base + node).ok()?;
-            self.cover(insn.pc, insn.next);
             calls.extend(insn.routine_address(decoder.layout));
             end = insn.next - self.base;
             self.found.insns.insert(insn.pc, insn);
         }
+        // A branch can skip dead bytes. A header there would split this routine.
+        self.cover(address, self.base + end);
         Some(end)
     }
 

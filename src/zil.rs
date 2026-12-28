@@ -2,7 +2,9 @@
 mod data;
 mod flow;
 mod grammar;
+mod lalr;
 pub(crate) mod metrics;
+mod v6;
 
 use crate::{Disassembly, Line, Op, Operand, Routine, Story, Target, opcode::flag};
 use std::{
@@ -25,6 +27,10 @@ struct Symbols<'a> {
     found: &'a Disassembly,
     code: &'a [Routine],
     strings: BTreeSet<u16>,
+    parser: Option<v6::Parser>,
+    args: BTreeMap<(u32, usize), v6::Argument>,
+    lalr: Option<[u32; 2]>,
+    properties: data::PropertyUses,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
 }
@@ -37,18 +43,45 @@ impl<'a> Symbols<'a> {
         let mut end = all.iter().rposition(root).unwrap() + 1;
         let layout = story.layout();
         let limit = |r: &Routine| r.code.last().map_or(r.entry, |l| l.insn.next);
-        let adjacent =
-            |i: usize| layout.string_from(limit(&all[i - 1])).map(|p| p.0) == all[i].address;
-        while first > 0 && adjacent(first) {
-            first -= 1;
+        let adjacent = |i: usize| layout.routines_from(limit(&all[i - 1])).next() == all[i].address;
+        // A direct call can bridge padding or dead code between runs of routines.
+        let mut pending = vec![(first, end)];
+        while let Some((start, stop)) = pending.pop() {
+            let (lo, hi) = (first, end);
+            for line in all[start..stop].iter().flat_map(|r| &r.code) {
+                if let Some(at) = line.insn.routine_address(layout)
+                    && (at < all[first].start() || at > all[end - 1].start())
+                    && let Ok(i) = all.binary_search_by_key(&at, Routine::start)
+                {
+                    first = first.min(i);
+                    end = end.max(i + 1);
+                }
+            }
+            while first > 0 && adjacent(first) {
+                first -= 1;
+            }
+            while end < all.len() && adjacent(end) {
+                end += 1;
+            }
+            if first < lo {
+                pending.push((first, lo));
+            }
+            if end > hi {
+                pending.push((hi, end));
+            }
         }
-        while end < all.len() && adjacent(end) {
-            end += 1;
+        let mut pool = limit(&all[end - 1]);
+        if layout.version == 6
+            && let Some((count, start)) = v6::string_pool(layout, &all[first..])
+            && first + count >= end
+        {
+            end = first + count;
+            pool = start;
         }
         let code = &all[first..end];
         let mut strings = BTreeSet::new();
         let start = code[0].address.unwrap_or(code[0].entry);
-        for (mut at, until) in [(layout.high, start), (limit(&all[end - 1]), layout.length)] {
+        for (mut at, until) in [(layout.high, start), (pool, layout.length)] {
             while let Some((address, n)) = layout.string_from(at) {
                 if address >= until {
                     break;
@@ -64,6 +97,14 @@ impl<'a> Symbols<'a> {
             found,
             code,
             strings,
+            parser: None,
+            args: if layout.version == 6 {
+                v6::arguments(code)
+            } else {
+                BTreeMap::new()
+            },
+            lalr: None,
+            properties: data::property_uses(code),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
         })
@@ -82,7 +123,7 @@ fn symbol(story: &Story, symbols: &Symbols<'_>, n: u16) -> Option<String> {
             format!("R{at:X}")
         });
     }
-    if !symbols.strings.contains(&n) {
+    if n == 0 || !symbols.strings.contains(&n) {
         return None;
     }
     story
@@ -118,12 +159,17 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn operand(&self, op: Op, i: usize, x: Operand) -> String {
         use Op::*;
+        if (data::address_operand(op, i) || op == Add)
+            && let Some(name) = self.grammar.as_ref().and_then(|g| g.table(x))
+        {
+            return format!(",{name}");
+        }
         let n = match x {
             Operand::Variable(v) => {
                 return self
                     .grammar
                     .as_ref()
-                    .and_then(|g| g.global(v))
+                    .and_then(|g| g.table(x))
                     .map_or_else(|| variable(v), |name| format!(",{name}"));
             }
             Operand::Small(n) => u16::from(n),
@@ -146,7 +192,18 @@ impl Writer<'_> {
             (GetProp | GetPropAddr | PutProp | GetNextProp, 1) if n != 0 => {
                 return format!(",P?PROP{n}");
             }
-            (TestAttr | SetAttr | ClearAttr, 1) => return format!(",FLAG{n}"),
+            (TestAttr | SetAttr | ClearAttr, 1) => {
+                let count = if self.story.layout().version == 3 {
+                    32
+                } else {
+                    48
+                };
+                return if n < count {
+                    format!(",FLAG{n}")
+                } else {
+                    n.to_string()
+                };
+            }
             (
                 GetParent | GetChild | GetSibling | RemoveObj | PrintObj | TestAttr | SetAttr
                 | ClearAttr | GetProp | GetPropAddr | PutProp | GetNextProp,
@@ -162,7 +219,9 @@ impl Writer<'_> {
             _ => {}
         }
         if matches!(x, Operand::Large(_)) {
-            if self.found.tables.contains(&u32::from(n)) {
+            if self.found.tables.contains(&u32::from(n))
+                || self.found.lalr.is_some_and(|a| a.contains(&u32::from(n)))
+            {
                 return format!(",T{n:X}");
             }
             if let Some(word) = self.words.get(&u32::from(n)) {
@@ -185,6 +244,7 @@ impl Writer<'_> {
         let op = ins.op;
         let required = match op {
             Store | IncChk | DecChk => 2,
+            Pull if ins.store.is_some() => 0,
             Load | Pull | Inc | Dec | Push | CheckArgCount => 1,
             _ => 0,
         };
@@ -199,6 +259,22 @@ impl Writer<'_> {
             .map(|(i, &x)| {
                 if x == Operand::Variable(0) {
                     pop()
+                } else if let Operand::Large(n) = x
+                    && let Some(callee) = line.call
+                    && let Some(kind) = self.found.args.get(&(callee, i))
+                    && n != 0
+                {
+                    match kind {
+                        v6::Argument::Object if usize::from(n) <= self.objects.len() => {
+                            format!(",{}", self.objects[usize::from(n) - 1])
+                        }
+                        v6::Argument::Text if self.found.strings.contains(&n) => self
+                            .story
+                            .text(self.story.layout().string(n))
+                            .map(|(text, _)| quote(&text))
+                            .unwrap_or_else(|_| self.operand(op, i, x)),
+                        _ => self.operand(op, i, x),
+                    }
                 } else {
                     self.operand(op, i, x)
                 }
@@ -213,6 +289,13 @@ impl Writer<'_> {
         let arg = || args.first().map(String::as_str).unwrap_or("");
         let text = || quote(line.text.as_deref().unwrap_or_default());
         let expr = match op {
+            // ZAPF writes its own compiler signature in the final eight header bytes.
+            Loadb
+                if ins.operands()[0].constant() == Some(0)
+                    && let Some(offset @ 56..=63) = ins.operands()[1].constant() =>
+            {
+                self.story.bytes()[usize::from(offset)].to_string()
+            }
             CheckArgCount => format!("<ASSIGNED? L{}>", arg()),
             Jump | Nop => String::new(),
             Print => format!("<TELL {}>", text()),
@@ -220,14 +303,26 @@ impl Writer<'_> {
             PrintNum => format!("<TELL N {}>", arg()),
             PrintObj => format!("<TELL D {}>", arg()),
             PrintChar => format!("<TELL C {}>", arg()),
+            PrintPaddr if line.text.is_some() => format!("<TELL {}>", text()),
             PrintPaddr => format!("<TELL {}>", arg()),
             NewLine => "<CRLF>".into(),
             RetPopped => format!("<RETURN {}>", pop()),
             Pop => "<POP>".into(),
+            Pull if ins.store.is_some() => {
+                if args.is_empty() {
+                    pop()
+                } else {
+                    format!("<POP {}>", arg())
+                }
+            }
             Push => args.remove(0),
             Load if ins.operands()[0].constant().is_none() => format!("<VALUE {}>", arg()),
             Store if ins.operands()[0].constant().is_none() => {
                 format!("<SETG {} {}>", arg(), args[1])
+            }
+            Inc | Dec if matches!(ins.operands()[0], Operand::Variable(1..)) => {
+                let sign = if op == Inc { "+" } else { "-" };
+                format!("<SETG {0} <{sign} <VALUE {0}> 1>>", arg())
             }
             Store | Pull | Inc | Dec | IncChk | DecChk | Load => {
                 let v = ins.operands()[0]
@@ -304,7 +399,9 @@ impl Writer<'_> {
                 .filter(|&&v| v == Operand::Variable(0))
                 .count()
                 + usize::from(
-                    matches!(ins.op, Op::RetPopped | Op::Pull | Op::Pop)
+                    matches!(ins.op, Op::RetPopped | Op::Pop)
+                        || (ins.op == Op::Pull
+                            && (ins.store.is_none() || ins.operands().is_empty()))
                         || (matches!(ins.op, Op::Inc | Op::Dec)
                             && ins.operands()[0].constant() == Some(0)),
                 );
@@ -318,10 +415,17 @@ impl Writer<'_> {
                 Op::Loadw | Op::Loadb | Op::Add | Op::Sub | Op::Mul | Op::Push
             );
             if reads > 0 {
-                // Z-machine pops left to right. Only reorder independent reads.
+                // A folded call after a global operand would read the global
+                // before the call and force ZILF to save it in a temporary.
+                let global_first = ins
+                    .operands()
+                    .iter()
+                    .take_while(|&&v| v != Operand::Variable(0))
+                    .any(|v| matches!(v, Operand::Variable(16..)));
                 if reads <= pending.len()
                     && ins.op != Op::Pop
-                    && (reads == 1 || pending[pending.len() - reads..].iter().all(|x| x.2))
+                    && ((reads == 1 && !global_first)
+                        || pending[pending.len() - reads..].iter().all(|x| x.2))
                 {
                     for (i, value, safe) in pending.drain(pending.len() - reads..) {
                         forms[i] = String::new();
@@ -333,7 +437,15 @@ impl Writer<'_> {
                     pure = false;
                 }
             }
-            let value = self.form(l, stack)?;
+            // Keep a join's zero test independent of the preceding arm's final SET.
+            let value = if ins.op == Op::Jz
+                && targets.contains(&ins.pc)
+                && let [Operand::Variable(v @ 1..=15)] = ins.operands()
+            {
+                format!("<BTST 0 .L{v}>")
+            } else {
+                self.form(l, stack)?
+            };
             let dst = ins.store.or((ins.op == Op::Push).then_some(0));
             let form = if dst == Some(0) && ins.branch.is_none() {
                 let result = assign(0, &value);
@@ -374,23 +486,43 @@ pub(crate) fn write(
     found: &Disassembly,
 ) -> Result<(String, serde_json::Value), String> {
     let mut rows = Vec::new();
-    if !matches!(found.version, 3 | 4 | 5 | 8) {
+    if !matches!(found.version, 3..=6 | 8) {
         return Err(format!("unsupported ZIL version {}", found.version));
     }
     if story.sha256() != found.sha256 {
         return Err("disassembly belongs to another story".into());
     }
-    let dictionary = story.dictionary().map_err(|e| e.to_string())?;
+    let mut dictionary = story.dictionary().map_err(|e| e.to_string())?;
     let mut symbols = Symbols::new(story, found)?;
-    let grammar = grammar::find(story, &symbols, &dictionary);
+    if let Some(mut parser) = v6::parser(story, symbols.code, &dictionary) {
+        if let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary) {
+            symbols.lalr = Some(addresses);
+            parser.source.push_str(&source);
+        }
+        symbols.parser = Some(parser);
+    }
+    let grammar = if symbols.parser.is_none() {
+        grammar::find(story, &symbols, &mut dictionary)
+    } else {
+        None
+    };
+    let word_name = if symbols.parser.is_some() {
+        v6::word_name
+    } else {
+        data::word_name
+    };
     let words = dictionary
         .iter()
-        .filter_map(|w| Some((w.address, data::word_name(w)?)))
+        .filter_map(|w| Some((w.address, word_name(w)?)))
         .collect();
     let tree = story.objects().map_err(|e| e.to_string())?;
-    (symbols.tables, symbols.pointers) =
-        data::tables(story, &symbols, &tree, grammar.as_ref().map(|g| g.base))
-            .map_err(|e| e.to_string())?;
+    (symbols.tables, symbols.pointers) = data::tables(
+        story,
+        &symbols,
+        &tree,
+        grammar.as_ref().and_then(|g| g.base),
+    )
+    .map_err(|e| e.to_string())?;
     let objects = tree.iter().map(data::object_name).collect();
     let writer = Writer {
         story,
@@ -411,8 +543,8 @@ pub(crate) fn write(
         &data::emit(
             story,
             &symbols,
-            writer.grammar.as_ref().map(|g| g.base),
-            writer.grammar.as_ref().is_some_and(|g| g.compact),
+            &dictionary,
+            writer.grammar.as_ref().and_then(|g| g.base),
         )
         .map_err(|e| e.to_string())?,
     );
@@ -432,7 +564,11 @@ pub(crate) fn write(
                 if n == 0 {
                     write!(out, " L{}", i + 1).unwrap();
                 } else {
-                    write!(out, " (L{} {})", i + 1, n as i16).unwrap();
+                    if symbols.tables.contains(&u32::from(n)) {
+                        write!(out, " (L{} ,T{n:X})", i + 1).unwrap();
+                    } else {
+                        write!(out, " (L{} {})", i + 1, n as i16).unwrap();
+                    }
                 }
             }
         }
@@ -473,4 +609,29 @@ pub(crate) fn write(
     let decoded: usize = found.routines.iter().map(|r| r.code.len()).sum();
     report["coverage"] = serde_json::json!({"emitted":instructions,"decoded":decoded,"excluded_candidates":found.routines.len()-symbols.code.len(),"share":instructions as f64/decoded as f64});
     Ok((out, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routine_runs_follow_calls_across_gaps() {
+        let mut bytes = vec![0; 0x500];
+        bytes[0] = 6;
+        bytes[4..8].copy_from_slice(&[4, 0, 1, 4]);
+        bytes[0x28..0x2c].copy_from_slice(&[0, 0, 0, 0x90]);
+        bytes[0x410..0x412].copy_from_slice(&[0, 0xba]);
+        for (at, to) in [(0x414, 0x0c), (0x430, 0x00)] {
+            bytes[at..at + 5].copy_from_slice(&[0, 0x8f, 1, to, 0xb0]);
+        }
+        for at in [0x400, 0x404, 0x480] {
+            bytes[at..at + 2].copy_from_slice(&[0, 0xb0]);
+        }
+        let story = Story::new(bytes).unwrap();
+        let found = crate::disassemble(&story, &[], true);
+        let symbols = Symbols::new(&story, &found).unwrap();
+        let starts: Vec<_> = symbols.code.iter().map(Routine::start).collect();
+        assert_eq!(starts, [0x400, 0x404, 0x410, 0x414, 0x430]);
+    }
 }

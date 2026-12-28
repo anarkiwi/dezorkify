@@ -24,8 +24,8 @@ pub(super) fn word_name(word: &Word) -> Option<String> {
     (text.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '$' | '#'))
         && text
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'$' | b'#')))
-    .then(|| format!("W?{}", text.to_ascii_uppercase()))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'$' | b'#' | b'\'')))
+    .then(|| format!("W?{}", atom(word)))
 }
 
 // The low bits of an old-parser entry select the role stored first (ZILF Guide, VOC).
@@ -44,7 +44,14 @@ pub(super) fn role(word: &Word, bit: u8) -> Option<u8> {
     (bits & bit != 0).then_some(if primary == bit { first } else { second })
 }
 
-fn vocabulary(out: &mut String, words: &[Word], names: &mut [String], reverse_verbs: bool) {
+pub(super) fn atom(word: &Word) -> String {
+    word.text
+        .to_ascii_uppercase()
+        .replace('#', "\\#")
+        .replace('\'', "\\'")
+}
+
+fn vocabulary(out: &mut String, words: &[Word], names: &mut [String]) {
     let mut defined = BTreeSet::new();
     for word in words {
         if role(word, 128).is_some() && word.data[0] & 3 == 0 {
@@ -74,43 +81,53 @@ fn vocabulary(out: &mut String, words: &[Word], names: &mut [String], reverse_ve
         }
         if bit == 16 {
             let mut list = Vec::new();
-            for id in (1..names.len()).rev() {
-                let Some(group) = groups.get(&id) else {
-                    break;
-                };
-                names[id] = group[0].text.to_ascii_uppercase();
+            // ZILF assigns consecutive property numbers starting at the maximum.
+            let first = groups
+                .keys()
+                .copied()
+                .find(|&n| n > 0)
+                .unwrap_or(names.len());
+            for id in (first..names.len()).rev() {
+                if let Some(group) = groups.get(&id) {
+                    names[id] = atom(group[0]);
+                }
                 list.push(names[id].clone());
             }
             if !list.is_empty() {
                 writeln!(out, "<DIRECTIONS {}>", list.join(" ")).unwrap();
+                for id in first..names.len() {
+                    if !groups.contains_key(&id) {
+                        writeln!(out, "<PUTPROP PROP{id} PROPSPEC>").unwrap();
+                    }
+                }
             }
         }
-        // An adjective defined before it becomes a synonym leaves its old number
-        // vacant. Reserve those slots so the adjective bytes in properties still match.
+        // A word defined before it becomes a synonym leaves its old number
+        // vacant. Reserve those slots so literal IDs still match.
         let mut aliases: Vec<&str> = Vec::new();
         let mut previous = 256;
         let mut synonyms = String::new();
-        let mut groups = groups.into_iter();
-        while let Some((id, group)) = if bit == 64 && reverse_verbs {
-            groups.next()
-        } else {
-            groups.next_back()
-        } {
-            if bit == 32 {
+        for (id, group) in groups.into_iter().rev() {
+            if matches!(bit, 32 | 8 | 64) {
                 for _ in id + 1..previous {
                     let Some(alias) = aliases.pop() else { break };
-                    writeln!(out, "<VOC {} ADJ>", quote(&alias.to_ascii_uppercase())).unwrap();
+                    writeln!(out, "<VOC {} {kind}>", quote(&alias.to_ascii_uppercase())).unwrap();
                 }
                 previous = id;
                 aliases.extend(group[1..].iter().map(|w| w.text.as_str()));
             }
-            let main = group[0].text.to_ascii_uppercase();
+            let main = atom(group[0]);
             if bit == 16 {
                 if names.get(id) != Some(&main) {
                     continue;
                 }
             } else {
-                writeln!(out, "<VOC {} {kind}>", quote(&main)).unwrap();
+                writeln!(
+                    out,
+                    "<VOC {} {kind}>",
+                    quote(&group[0].text.to_ascii_uppercase())
+                )
+                .unwrap();
             }
             defined.insert(group[0].address);
             for synonym in &group[1..] {
@@ -122,12 +139,7 @@ fn vocabulary(out: &mut String, words: &[Word], names: &mut [String], reverse_ve
                     )
                     .unwrap();
                 } else {
-                    writeln!(
-                        synonyms,
-                        "<{kind}-SYNONYM {main} {}>",
-                        synonym.text.to_ascii_uppercase()
-                    )
-                    .unwrap();
+                    writeln!(synonyms, "<{kind}-SYNONYM {main} {}>", atom(synonym)).unwrap();
                 }
                 defined.insert(synonym.address);
             }
@@ -181,6 +193,122 @@ pub(super) fn address_operand(op: Op, i: usize) -> bool {
     )
 }
 
+#[derive(Default)]
+pub(super) struct PropertyUses {
+    printed: BTreeSet<u16>,
+    indexed: BTreeSet<u16>,
+    called: BTreeSet<u16>,
+    vectors: BTreeSet<u16>,
+    object_tables: BTreeSet<u8>,
+    dynamic_address: bool,
+}
+
+// Follow GETP and GETPT results along fallthrough edges until a local is
+// overwritten or a stack result is consumed.
+pub(super) fn property_uses(code: &[crate::Routine]) -> PropertyUses {
+    let mut uses = PropertyUses::default();
+    let word_readers: BTreeSet<_> = code
+        .iter()
+        .filter_map(|r| {
+            let ins = r.code.first()?.insn;
+            (ins.op == Op::Loadw && ins.operands().first() == Some(&Operand::Variable(1)))
+                .then_some(r.address?)
+        })
+        .collect();
+    for routine in code {
+        let mut properties = [None; 16];
+
+        for line in &routine.code {
+            let ins = line.insn;
+            uses.dynamic_address |= ins.op == Op::GetPropAddr
+                && matches!(ins.operands().get(1), Some(Operand::Variable(_)));
+            for (i, &operand) in ins.operands().iter().enumerate() {
+                if let Operand::Variable(v @ 0..=15) = operand
+                    && let Some((op, id)) = properties[usize::from(v)]
+                {
+                    if op == Op::Loadw {
+                        if i == 0
+                            && matches!(
+                                ins.op,
+                                Op::TestAttr
+                                    | Op::SetAttr
+                                    | Op::ClearAttr
+                                    | Op::GetProp
+                                    | Op::GetPropAddr
+                                    | Op::PutProp
+                                    | Op::PrintObj
+                            )
+                        {
+                            uses.object_tables.insert(id as u8);
+                        }
+                    } else if op == Op::GetPropAddr {
+                        if i == 0 && matches!(ins.op, Op::Loadw | Op::CopyTable) {
+                            uses.vectors.insert(id);
+                        }
+                    } else if ins.op == Op::PrintPaddr {
+                        uses.printed.insert(id);
+                    } else if address_operand(ins.op, i) {
+                        uses.indexed.insert(id);
+                    } else if i == 0 && ins.routine().is_some() {
+                        uses.called.insert(id);
+                    }
+                    if v == 0 {
+                        properties[0] = None;
+                    }
+                }
+            }
+            if matches!(
+                ins.op,
+                Op::Store | Op::Inc | Op::Dec | Op::IncChk | Op::DecChk | Op::Pull
+            ) && let Some(v @ 0..=15) = ins.operands().first().and_then(|op| op.constant())
+            {
+                properties[usize::from(v)] = None;
+            }
+            properties[0] = None;
+            if let Some(v @ 0..=15) = ins.store {
+                let vector = if ins.op == Op::Loadw {
+                    ins.operands().first()
+                } else if line.call.is_some_and(|at| word_readers.contains(&at)) {
+                    ins.operands().get(1)
+                } else {
+                    None
+                };
+                properties[usize::from(v)] = if let Some(Operand::Variable(base @ 16..)) = vector {
+                    Some((Op::Loadw, u16::from(*base)))
+                } else if matches!(ins.op, Op::GetProp | Op::GetPropAddr) {
+                    ins.operands()
+                        .get(1)
+                        .and_then(|op| op.constant())
+                        .map(|id| (ins.op, id))
+                } else {
+                    None
+                };
+            }
+            if !line.successors.contains(&ins.next) {
+                properties.fill(None);
+            }
+        }
+    }
+    uses
+}
+
+// Read-only tables may also occupy the space between two runs of code.
+fn pure_end(layout: &crate::Layout, found: &super::Symbols<'_>, at: u32) -> Option<u32> {
+    let i = found
+        .code
+        .partition_point(|r| r.address.unwrap_or(r.entry) <= at);
+    let next = found.code.get(i)?;
+    let end = next.address.unwrap_or(next.entry.saturating_sub(1));
+    if i > 0 {
+        let previous = &found.code[i - 1];
+        let limit = previous.code.last()?.insn.next;
+        if at < limit || layout.routines_from(limit).next()? >= end {
+            return None;
+        }
+    }
+    (at < end).then_some(end)
+}
+
 pub(super) fn tables(
     story: &Story,
     found: &super::Symbols<'_>,
@@ -200,13 +328,29 @@ pub(super) fn tables(
         .unwrap_or(table.entries.1)
         .max(layout.globals + used * 2);
     let dynamic = start..layout.static_base;
-    let first = &found.code[0];
-    let pure = layout.high..first.address.unwrap_or(first.entry.saturating_sub(1));
-    let in_data = |at: &u32| dynamic.contains(at) || pure.contains(at);
+    let in_data = |at: &u32| {
+        dynamic.contains(at) || (*at >= layout.high && pure_end(layout, found, *at).is_some())
+    };
     let mut bounds: BTreeSet<_> = words_in(values).map(u32::from).filter(in_data).collect();
+    if layout.version == 6 {
+        bounds.extend(
+            super::v6::computed_bases(found.code)
+                .into_iter()
+                .filter(in_data),
+        );
+    }
+    bounds.extend(
+        found
+            .code
+            .iter()
+            .flat_map(|r| r.locals.iter().copied())
+            .map(u32::from)
+            .filter(in_data),
+    );
     let mut words = BTreeSet::new();
+    let mut byte_indexed = BTreeSet::new();
     // A table used at routine entry also types the corresponding call argument.
-    let mut parameters = BTreeSet::new();
+    let mut parameters = BTreeMap::new();
     for routine in found.code {
         let (Some(at), Some(first)) = (routine.address, routine.code.first()) else {
             continue;
@@ -215,16 +359,15 @@ pub(super) fn tables(
             if let Operand::Variable(v @ 1..=15) = arg
                 && address_operand(first.insn.op, i)
             {
-                parameters.insert((at, usize::from(*v)));
+                parameters.insert((at, usize::from(*v)), first.insn.op);
             }
         }
     }
     for line in found.code.iter().flat_map(|r| &r.code) {
         let ins = line.insn;
         for (i, &op) in ins.operands().iter().enumerate() {
-            if !address_operand(ins.op, i)
-                && !line.call.is_some_and(|at| parameters.contains(&(at, i)))
-            {
+            let access = line.call.and_then(|at| parameters.get(&(at, i)));
+            if !address_operand(ins.op, i) && access.is_none() {
                 continue;
             }
             let at = match op {
@@ -237,8 +380,39 @@ pub(super) fn tables(
             let at = u32::from(at);
             if in_data(&at) {
                 bounds.insert(at);
-                if ins.op == Op::Loadw {
+                if access == Some(&Op::Loadb) {
+                    byte_indexed.insert(at);
+                }
+                if ins.op == Op::Loadw || access == Some(&Op::Loadw) {
                     words.insert(at);
+                }
+            }
+        }
+    }
+    let uses = &found.properties;
+    let mut pointers = BTreeSet::new();
+    for p in objects.iter().flat_map(|object| &object.properties) {
+        if p.data.len() == 2 && uses.indexed.contains(&u16::from(p.id)) {
+            let address = u32::from(number(&p.data));
+            if in_data(&address) {
+                bounds.insert(address);
+                pointers.insert(p.address);
+            }
+        }
+    }
+    // An index byte followed by a pointer into a length-prefixed word table.
+    for at in byte_indexed {
+        if dynamic.contains(&at) && bounds.range(at + 1..).next() == Some(&(at + 3)) {
+            let index = u32::from(memory.byte(at)?);
+            let target = u32::from(memory.word(at + 1)?);
+            if target >= layout.high
+                && let Some(end) = pure_end(layout, found, target)
+                && target + 2 <= end
+            {
+                let count = u32::from(memory.word(target)?);
+                if (1..=count).contains(&index) && target + 2 + 2 * count <= end {
+                    bounds.insert(target);
+                    pointers.insert(at + 1);
                 }
             }
         }
@@ -246,12 +420,11 @@ pub(super) fn tables(
     // Word tables can hold byte addresses of buffers or other tables.
     // Tables are emitted before the vectors naming them. A vector
     // establishes boundaries for earlier, otherwise anonymous, data.
-    let mut pointers = BTreeSet::new();
     for at in words.into_iter().rev() {
-        let end = if pure.contains(&at) {
-            pure.end
-        } else {
+        let end = if dynamic.contains(&at) {
             dynamic.end
+        } else {
+            pure_end(layout, found, at).unwrap()
         };
         let end = bounds.range(at + 1..).next().map_or(end, |&n| n.min(end));
         for (i, n) in words_in(memory.slice(at, end - at)?).enumerate() {
@@ -261,13 +434,84 @@ pub(super) fn tables(
             }
         }
     }
+    if layout.version == 6 {
+        super::v6::vectors(story, found.code[0].start(), &mut bounds, &mut pointers);
+    }
+    // Shared table bases identify inline pointer vectors by property number.
+    // Other instances can name tables that have no direct references.
+    let vectors = objects.iter().flat_map(|o| &o.properties).filter(|p| {
+        p.data.len() > 2
+            && p.data.len().is_multiple_of(2)
+            && (uses.dynamic_address || uses.vectors.contains(&u16::from(p.id)))
+            && words_in(&p.data).all(|n| in_data(&u32::from(n)))
+    });
+    let ids: BTreeSet<_> = vectors
+        .clone()
+        .filter(|p| words_in(&p.data).any(|n| bounds.contains(&u32::from(n))))
+        .map(|p| p.id)
+        .collect();
+    for p in vectors.filter(|p| ids.contains(&p.id)) {
+        pointers.insert(p.address);
+        bounds.extend(words_in(&p.data).map(u32::from));
+    }
     Ok((bounds, pointers))
+}
+
+// Infer byte-valued fields across parallel records. A packed address must
+// resolve in every non-null row, even when some byte values also name strings.
+fn scalar_fields(
+    story: &Story,
+    found: &super::Symbols<'_>,
+    objects: &[Object],
+) -> Result<BTreeSet<u32>, Error> {
+    let mut groups = BTreeMap::<u8, BTreeSet<u32>>::new();
+    for p in objects.iter().flat_map(|o| &o.properties) {
+        if p.data.len() > 2 && found.pointers.contains(&p.address) {
+            groups
+                .entry(p.id)
+                .or_default()
+                .extend(words_in(&p.data).map(u32::from));
+        }
+    }
+    let mut fields = BTreeSet::new();
+    let layout = story.layout();
+    for rows in groups.values().filter(|rows| rows.len() > 1) {
+        let width = rows
+            .iter()
+            .map(|&at| {
+                let stop = pure_end(layout, found, at).unwrap_or(layout.static_base);
+                found
+                    .tables
+                    .range(at + 1..)
+                    .next()
+                    .map_or(stop, |&n| n.min(stop))
+                    - at
+            })
+            .min()
+            .unwrap();
+        for i in 0..width / 2 {
+            let mut numeric = false;
+            for &at in rows {
+                let n = story.memory().word(at + 2 * i)?;
+                if n > u16::from(u8::MAX) {
+                    numeric = false;
+                    break;
+                }
+                numeric |= n != 0 && symbol(story, found, n).is_none();
+            }
+            if numeric {
+                fields.extend(rows.iter().map(|&at| at + 2 * i));
+            }
+        }
+    }
+    Ok(fields)
 }
 
 fn globals(
     out: &mut String,
     story: &Story,
     found: &super::Symbols<'_>,
+    objects: &[Object],
     limit: Option<u32>,
     required: u32,
 ) -> Result<(), Error> {
@@ -281,19 +525,67 @@ fn globals(
     let layout = story.layout();
     let memory = story.memory();
     let values = memory.slice(layout.globals, used * 2)?;
+    // PRINTT consumes literal ZSCII bytes, even when pairs resemble packed addresses.
+    let printed: BTreeSet<_> = found
+        .code
+        .iter()
+        .flat_map(|r| &r.code)
+        .filter(|line| line.insn.op == Op::PrintTable)
+        .filter_map(|line| line.insn.operands().first()?.constant().map(u32::from))
+        .collect();
+    let numeric: BTreeSet<_> = found
+        .code
+        .iter()
+        .flat_map(|r| &r.code)
+        .filter_map(|l| match (l.insn.op, l.insn.operands()) {
+            (
+                Op::PrintNum
+                | Op::GetParent
+                | Op::GetChild
+                | Op::GetSibling
+                | Op::RemoveObj
+                | Op::PrintObj
+                | Op::TestAttr
+                | Op::SetAttr
+                | Op::ClearAttr
+                | Op::GetProp
+                | Op::GetPropAddr
+                | Op::PutProp
+                | Op::GetNextProp
+                | Op::Jl
+                | Op::Jg
+                | Op::Div
+                | Op::Mod
+                | Op::Mul,
+                [Operand::Variable(v), ..],
+            ) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    let fields = scalar_fields(story, found, objects)?;
+    let mut object_tables = BTreeSet::new();
     for (i, n) in words_in(values).enumerate() {
-        let value = if bounds.contains(&u32::from(n)) {
+        if found.properties.object_tables.contains(&((i + 16) as u8)) {
+            object_tables.insert(u32::from(n));
+        }
+        let value = if numeric.contains(&((i + 16) as u8)) {
+            n.to_string()
+        } else if bounds.contains(&u32::from(n))
+            || found
+                .parser
+                .as_ref()
+                .is_some_and(|p| p.actions.contains(&u32::from(n)))
+        {
             format!("T{n:X}")
         } else {
             symbol(story, found, n).unwrap_or_else(|| n.to_string())
         };
         writeln!(out, "<GLOBAL G{i} {value}>").unwrap();
     }
-    let first = &found.code[0];
     for &from in bounds {
         let pure = from >= layout.high;
         let stop = if pure {
-            first.address.unwrap_or(first.entry.saturating_sub(1))
+            pure_end(layout, found, from).unwrap()
         } else {
             layout.static_base
         };
@@ -302,14 +594,19 @@ fn globals(
             .next()
             .map_or(stop, |&n| n.min(stop));
         let bytes = memory.slice(from, end - from)?;
+        let object_vector = object_tables.contains(&from)
+            && words_in(bytes).all(|n| usize::from(n) <= objects.len());
         write!(out, "<CONSTANT T{from:X} ").unwrap();
-        if !pure
+        if !pure && bytes.len() == 3 && found.pointers.contains(&(from + 1)) {
+            write!(out, "<TABLE <BYTE {}> T{:X}", bytes[0], number(&bytes[1..])).unwrap();
+        } else if !pure
             && bytes[0] != 0
             && bytes.len() == usize::from(bytes[0]) * 2 + 1
             && bytes[1..].iter().all(|&n| n == 0)
         {
             write!(out, "<ITABLE BYTE {}", bytes[0]).unwrap();
-        } else if bytes.len() == 1
+        } else if printed.contains(&from)
+            || bytes.len() == 1
             || (bytes[0] as usize + 1 == bytes.len() && bytes[1..].is_ascii())
         {
             out.push_str(if pure {
@@ -323,7 +620,12 @@ fn globals(
         } else {
             out.push_str(if pure { "<TABLE (PURE)" } else { "<TABLE" });
             for (i, n) in words_in(bytes).enumerate() {
-                let item = if let Some(word) = dictionary.get(&u32::from(n)) {
+                let item = if object_vector
+                    || fields.contains(&(from + 2 * i as u32))
+                    || (layout.version == 6 && i == 0 && 2 + 2 * usize::from(n) == bytes.len())
+                {
+                    n.to_string()
+                } else if let Some(word) = dictionary.get(&u32::from(n)) {
                     format!("<VOC {}>", quote(&word.to_ascii_uppercase()))
                 } else if found.pointers.contains(&(from + 2 * i as u32)) {
                     format!("T{n:X}")
@@ -395,11 +697,11 @@ fn exit(
 pub(super) fn emit(
     story: &Story,
     found: &super::Symbols<'_>,
+    words: &[Word],
     limit: Option<u32>,
-    reverse_verbs: bool,
 ) -> Result<String, Error> {
     let objects = story.objects()?;
-    let words = story.dictionary()?;
+    let called = &found.properties.called;
     let dictionary: BTreeMap<_, _> = words
         .iter()
         .filter_map(|w| Some((u16::try_from(w.address).ok()?, w.text.to_ascii_uppercase())))
@@ -412,7 +714,11 @@ pub(super) fn emit(
         (48, 63)
     };
     let mut names: Vec<_> = (0..=properties).map(|i| format!("PROP{i}")).collect();
-    vocabulary(&mut out, &words, &mut names, reverse_verbs);
+    if let Some(parser) = &found.parser {
+        out.push_str(&parser.source);
+    } else {
+        vocabulary(&mut out, words, &mut names);
+    }
     out.push_str("<ORDER-OBJECTS? DEFINED>\n<ORDER-TREE? REVERSE-DEFINED>\n<ORDER-FLAGS? LAST");
     for id in (1..flags).rev() {
         write!(out, " FLAG{id}").unwrap();
@@ -427,7 +733,13 @@ pub(super) fn emit(
     let mut directions: Vec<_> = names
         .iter()
         .enumerate()
-        .map(|(i, name)| name != &format!("PROP{i}"))
+        .map(|(i, name)| {
+            name != &format!("PROP{i}")
+                || found
+                    .parser
+                    .as_ref()
+                    .is_some_and(|p| p.directions.contains(&(i as u8)))
+        })
         .collect();
     for prop in objects.iter().flat_map(|o| &o.properties) {
         let id = usize::from(prop.id);
@@ -440,7 +752,10 @@ pub(super) fn emit(
         }
         bytes[id] |= prop.data.len() % 2 != 0;
     }
-    globals(&mut out, story, found, limit, required)?;
+    if used(found, limit, required) > 236 {
+        out.push_str("<FUNNY-GLOBALS?>\n");
+    }
+    globals(&mut out, story, found, &objects, limit, required)?;
     for id in (1..=properties).rev() {
         let n = story
             .memory()
@@ -456,7 +771,20 @@ pub(super) fn emit(
             directions[id] = false;
         }
         write!(out, "<PROPDEF {name} {default}").unwrap();
-        if bytes[id] {
+        if directions[id] {
+            write!(
+                out,
+                r#"
+ ({name} TO R:OBJECT = <OBJECT .R>)
+ ({name} S:STRING = <STRING .S> <BYTE 0>)
+ ({name} PER F:FCN = <WORD .F> <WORD 0>)
+ ({name} TO R:OBJECT IF G:GLOBAL "OPT" ELSE S:STRING =
+   <OBJECT .R> <STRING .S> <GLOBAL .G>)
+ ({name} TO R:OBJECT IF D:OBJECT IS OPEN "OPT" ELSE S:STRING =
+   <OBJECT .R> <OBJECT .D> <STRING .S>)"#
+            )
+            .unwrap();
+        } else if bytes[id] {
             write!(out, " ({name} \"MANY\" B:FIX = \"MANY\" <BYTE .B>)").unwrap();
         }
         out.push_str(">\n");
@@ -486,13 +814,38 @@ pub(super) fn emit(
             write!(out, "\n  ({}", names[usize::from(p.id)]).unwrap();
             if directions[usize::from(p.id)] {
                 write!(out, " {}", exits[&p.address]).unwrap();
+            } else if !bytes[usize::from(p.id)] && found.pointers.contains(&p.address) {
+                for n in words_in(&p.data) {
+                    write!(out, " T{n:X}").unwrap();
+                }
+            } else if found.parser.is_some()
+                && p.data.len() > 2
+                && !bytes[usize::from(p.id)]
+                && found.properties.vectors.contains(&u16::from(p.id))
+                && words_in(&p.data).all(|n| (1..=objects.len()).contains(&usize::from(n)))
+            {
+                for n in words_in(&p.data) {
+                    write!(out, " {n}").unwrap();
+                }
             } else if bytes[usize::from(p.id)] {
                 for n in &p.data {
                     write!(out, " {n}").unwrap();
                 }
             } else {
                 for n in words_in(&p.data) {
-                    if let Some(word) = dictionary.get(&n) {
+                    if found.parser.is_some()
+                        && found.properties.printed.contains(&u16::from(p.id))
+                        && n != 0
+                        && found.strings.contains(&n)
+                        && let Ok((text, _)) = story.text(story.layout().string(n))
+                    {
+                        write!(out, " {}", quote(&text)).unwrap();
+                    } else if called.contains(&u16::from(p.id))
+                        && let Some(name) = symbol(story, found, n)
+                        && name.starts_with('R')
+                    {
+                        write!(out, " {name}").unwrap();
+                    } else if let Some(word) = dictionary.get(&n) {
                         write!(out, " <VOC {}>", quote(word)).unwrap();
                     } else {
                         let value = symbol(story, found, n).unwrap_or_else(|| n.to_string());
@@ -614,7 +967,7 @@ mod tests {
         ];
         let mut names = vec![String::new(); 32];
         let mut out = String::new();
-        vocabulary(&mut out, &words, &mut names, false);
+        vocabulary(&mut out, &words, &mut names);
         assert_eq!(&names[30..], ["INSIDE", "NORTH"]);
         assert!(out.contains("<DIRECTIONS NORTH INSIDE>"));
         assert!(out.contains("<DIR-SYNONYM NORTH N>"));

@@ -95,6 +95,18 @@ fn every_opcode_in_every_version() {
 }
 
 #[test]
+fn clean_stack_pop() {
+    let pop = decode(4, &[0xbe, 21, 0xff]).unwrap();
+    assert_eq!(pop.op, dezorkify::Op::Pop);
+    assert_eq!(pop.next, CODE as u32 + 3);
+    assert!(decode(4, &[0xbe, 21, 0x7f, 1]).is_err());
+    assert_eq!(
+        decode(6, &[0xbe, 21, 0x7f, 1]).unwrap().op,
+        dezorkify::Op::PopStack
+    );
+}
+
+#[test]
 fn operand_forms() {
     let operands = |version, code: &[u8]| decode(version, code).unwrap().operands().to_vec();
     assert_eq!(operands(3, &[0x54, 1, 2, 0]), [Variable(1), Small(2)]);
