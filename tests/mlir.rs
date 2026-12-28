@@ -1004,7 +1004,8 @@ fn facts_hold_in_published_stories() {
 fn idioms_hold_in_published_stories() {
     // The story, the lines before play, and the least number of exits and of forms of lines that
     // play shows.
-    let all: [(&str, &[&str], usize, usize); 5] = [
+    let all: [(&str, &[&str], usize, usize); 6] = [
+        ("arthur", &["#13", "#110"], 1, 1),
         ("zork2", &[], 150, 200),
         ("trinity", &[], 600, 500),
         ("sherlock", &["knock on door"], 200, 500),
@@ -1032,6 +1033,25 @@ fn idioms_hold_in_published_stories() {
         println!("{id}: {}", grammar::row(&found.grammar, &played));
         assert_eq!(played.wrong, [""; 0], "{id}");
         assert!(played.forms.0 >= forms, "{id}");
+        if id == "arthur" {
+            assert_eq!(played.forms.0, played.forms.1);
+            for line in found.grammar.verbs.iter().flat_map(|verb| &verb.lines) {
+                for index in 0..u32::from(line.objects.unwrap()) {
+                    let at = line.at + 4 * (index + 1);
+                    let number = u16::from(story.bytes()[at as usize]);
+                    if number != 0 {
+                        assert!(
+                            line.attributes.iter().any(|a| {
+                                a.at == at
+                                    && a.place == Some(index as usize + 1)
+                                    && a.number == number
+                            }),
+                            "{line:?}"
+                        );
+                    }
+                }
+            }
+        }
         let wants = grammar::wants(story.bytes(), &found.grammar, lines, &played.nouns);
         println!("{id}: {wants}");
         assert_eq!(wants.wrong, Default::default(), "{id}");
