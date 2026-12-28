@@ -48,6 +48,9 @@ enum Command {
     Zil {
         #[command(flatten)]
         code: Code,
+        /// Try Inform dispatch inference and text packing.
+        #[arg(long)]
+        experimental_inform: bool,
         /// Write per-routine quality measures and distributions as JSON.
         #[arg(long, value_name = "FILE")]
         metrics: Option<PathBuf>,
@@ -157,12 +160,13 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
         Command::Idioms(options) => idioms::name(options, &open(&options.story)?, &mut out)?,
         Command::Zap(options) => zap::write(options, &open(&options.story)?, &mut out)?,
         Command::Zil {
+            experimental_inform,
             code,
             metrics,
             built,
         } => {
             let (story, found) = code.find()?;
-            let (text, mut report) = crate::zil::write(&story, &found)?;
+            let (text, mut report) = crate::zil::write(&story, &found, *experimental_inform)?;
             if let Some(path) = built {
                 report["comparison"] = crate::zil::metrics::compare(&story, &found, &open(path)?)?;
             }

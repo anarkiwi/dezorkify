@@ -31,6 +31,7 @@ Each run needs a new output directory outside the corpus. Workers process indepe
 | recovered | Decompile the story with the default sweep and compile the result |
 | assisted_control | Use a separate compatibility copy if the source build fails |
 | assisted_recovered | Retry failed recovery with an explicit routine or text repair |
+| relaxed | Assemble a copy with expanded conditional branches after a ZAPF range failure |
 | runs | Compare each build with the archive |
 | versus_control | Compare recovered output with the successful source build, including a fallback if used |
 
@@ -47,6 +48,12 @@ Each game's `execution` counts distinct archive routine entries, basic block ent
 Each run's `objects.mismatches` lists stops with different object state or a missing stop. `first` identifies the first differing object at a shared stop, with values in parent, sibling, child and attribute-bitmask order. The comparison uses object numbers, including unnamed objects. The recovered emitter preserves numbering. A control from another revision can differ in numbering or attribute allocation. The comparison excludes property data and globals, which can contain relocated addresses.
 
 `object_state_passed` counts matching state sequences separately from the transcript score. A baseline containing state measurements gates new differences. Older reports still check the transcript.
+
+### Long branches
+
+When ZAPF reports an out-of-range conditional branch in automatic recovery, the runner copies the assembly into a separate `relaxed/` directory. It inverts the branch over an unconditional jump to the original target and reruns ZAPF. Subsequent layout passes can expose additional long branches. Inspect `expanded_branches`, the resulting assembly and `build.log` in the relaxed case. The original source, assembly and compiler diagnostics stay in `recovered/`.
+
+`summary.relaxed` counts only this additional route to a working story. It uses the same scripts, seeds and total scheduled replay denominator. A relaxed build never contributes to `benchmark.total.built` or `exact`. A baseline with successful relaxed builds checks them against either direct recovery or the new relaxed build.
 
 ### Title results
 
@@ -76,6 +83,25 @@ The setup script needs Bash, curl and GNU coreutils. Set `IFARCHIVE_CACHE` to ch
 `--stories-only` skips source builds and source comparisons. It needs no `source/` or `root`. The runner uses a shared interpreted program and fresh machine state per replay. In this mode a line is limited to the remaining character capacity of the current prompt. The shared script starts with two returns and tries short commands. The second script uses commands selected by collection. A game can use a different language or require menu choices. Exact matches can cover only the introductory screens.
 
 Read `summary.archive` for the number of games loaded and valid reference replays. Unreadable stories appear under `archive_error`, and invalid reference stops under `archive_failures`. These cases remain in the denominator. Read `summary.recovered` for emitted stories, successful builds and exact replays. Inspect each game's `recovered.error` and `recovered/build.log` for failures. See [ZIL recovery](zil.md) for Inform layout support and its limits.
+
+### Comparing experimental Inform recovery
+
+`zil` and `roundtrip` accept `--experimental-inform` to enable extra dispatch and property inference, shared print literals and custom alphabets. These changes can alter mixed data and relocated text. Compare the experiment with a default build on the same inputs. The report records the option as `experimental_inform` at top level, so the same baseline can be used across modes.
+
+```sh
+dezorkify roundtrip --stories-only --experimental-inform out/ifarchive/corpus out/ifarchive/trial --jobs 4 --baseline out/ifarchive/before/report.json
+```
+
+### Longer archive sessions
+
+Use the same downloaded games to run a separate set of title-specific scripts. They include Space at title prompts in Jigsaw and Break-In, numbered choices in Cavern of Doom, and navigation and object interactions in All Things Devours, Theatre and Weather.
+
+```sh
+bash tools/ifarchive-paths.sh out/ifarchive/corpus out/ifarchive/paths
+dezorkify roundtrip --stories-only out/ifarchive/paths out/ifarchive/paths-before --jobs 4
+```
+
+Check the archived transcripts for which actions succeeded. Compare this set only to its own baseline. These extra scripts leave the full corpus fingerprint unchanged.
 
 ## Custom corpus
 

@@ -342,6 +342,7 @@ pub(super) struct Tables {
     pub bounds: BTreeSet<u32>,
     pub pointers: BTreeSet<u32>,
     pub text_tables: BTreeSet<u32>,
+    pub rulebooks: BTreeSet<u32>,
 }
 
 pub(super) fn tables(
@@ -573,7 +574,13 @@ pub(super) fn tables(
         pointers.insert(p.address);
         bounds.extend(words_in(&p.data).map(u32::from));
     }
+    let rulebooks = if found.experimental_inform && found.inform.is_some() {
+        super::inform::rulebook_tables(story, found, &dynamic, &mut bounds, &mut pointers)
+    } else {
+        BTreeSet::new()
+    };
     Ok(Tables {
+        rulebooks,
         bounds,
         pointers,
         text_tables,
@@ -744,7 +751,9 @@ fn globals(
             write!(out, "<ITABLE BYTE {}", bytes[0]).unwrap();
         } else if printed.contains(&from)
             || bytes.len() == 1
-            || (bytes[0] as usize + 1 == bytes.len() && bytes[1..].is_ascii())
+            || (!found.rulebooks.contains(&from)
+                && bytes[0] as usize + 1 == bytes.len()
+                && bytes[1..].is_ascii())
         {
             out.push_str(if pure {
                 "<TABLE (PURE BYTE)"
@@ -758,7 +767,15 @@ fn globals(
             out.push_str(if pure { "<TABLE (PURE)" } else { "<TABLE" });
             for (i, n) in words_in(bytes).enumerate() {
                 let field = found.types.field(from, i);
-                let item = if (field == Kind::Object || object_vector && field == Kind::Unknown)
+                let item = if found.rulebooks.contains(&from) {
+                    if found.pointers.contains(&(from + 2 * i as u32)) {
+                        format!("T{n:X}")
+                    } else {
+                        symbol(story, found, n)
+                            .filter(|name| name.starts_with('R'))
+                            .unwrap_or_else(|| n.to_string())
+                    }
+                } else if (field == Kind::Object || object_vector && field == Kind::Unknown)
                     && let Some(name) = object_ref(objects, n)
                 {
                     name
@@ -780,7 +797,9 @@ fn globals(
                     name.clone()
                 } else if let Some(word) = dictionary.get(&u32::from(n)) {
                     format!("<VOC {}>", quote(&word.to_ascii_uppercase()))
-                } else if found.pointers.contains(&(from + 2 * i as u32)) {
+                } else if found.pointers.contains(&(from + 2 * i as u32))
+                    && (found.rulebooks.is_empty() || bounds.contains(&u32::from(n)))
+                {
                     format!("T{n:X}")
                 } else {
                     symbol(story, found, n).unwrap_or_else(|| n.to_string())
@@ -884,7 +903,10 @@ pub(super) fn emit(
     limit: Option<u32>,
 ) -> Result<String, Error> {
     let objects = story.objects()?;
-    let called = &found.properties.called;
+    let mut called = found.properties.called.clone();
+    if found.experimental_inform && found.inform.is_some() {
+        called.extend(super::inform::called_properties(found.code));
+    }
     let dictionary: BTreeMap<_, _> = words
         .iter()
         .filter_map(|w| Some((u16::try_from(w.address).ok()?, w.text.to_ascii_uppercase())))

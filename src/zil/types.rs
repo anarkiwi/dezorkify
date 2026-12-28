@@ -369,6 +369,23 @@ mod tests {
     }
 
     #[test]
+    fn property_calls_through_dispatcher() {
+        let caller = routine(64, &[0xe0, 0x57, 64, 9, 27, 0, 0xb0]);
+        let dispatch = routine(
+            128,
+            &[
+                0x72, 1, 2, 3, // get_prop_addr L1 L2 -> L3
+                0x4f, 3, 0, 0, // loadw L3 0 -> sp
+                0xe0, 0xbf, 0, 1, 0xb0, // call sp -> L1
+            ],
+        );
+        let mut code = [caller, dispatch];
+        assert_eq!(crate::zil::inform::called_properties(&code), [27].into());
+        code[1].code.remove(0);
+        assert!(crate::zil::inform::called_properties(&code).is_empty());
+    }
+
+    #[test]
     fn definitions_do_not_share_a_local_type() {
         let r = routine(
             64,
