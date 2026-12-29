@@ -36,9 +36,7 @@ struct Symbols<'a> {
     string_bounds: BTreeSet<u32>,
     parser: Option<v6::Parser>,
     inform: Option<inform::Parser>,
-    args: BTreeMap<(u32, usize), v6::Argument>,
     lalr: Option<[u32; 2]>,
-    properties: data::PropertyUses,
     types: types::Types,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
@@ -127,14 +125,8 @@ impl<'a> Symbols<'a> {
             strings,
             parser: None,
             inform: None,
-            args: if layout.version == 6 {
-                v6::arguments(code)
-            } else {
-                BTreeMap::new()
-            },
             lalr: None,
-            properties: data::property_uses(code),
-            types: types::infer(code),
+            types: types::Types::default(),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
             text_tables: BTreeSet::new(),
@@ -341,22 +333,6 @@ impl Writer<'_> {
                     pop()
                 } else if let Some(s) = self.literal(line, i, x) {
                     s
-                } else if let Operand::Large(n) = x
-                    && let Some(callee) = line.call
-                    && let Some(kind) = self.found.args.get(&(callee, i))
-                    && n != 0
-                {
-                    match kind {
-                        v6::Argument::Object if usize::from(n) <= self.objects.len() => {
-                            format!(",{}", self.objects[usize::from(n) - 1])
-                        }
-                        v6::Argument::Text if self.found.strings.contains(&n) => self
-                            .story
-                            .text(self.story.layout().string(n))
-                            .map(|(text, _)| quote(&text))
-                            .unwrap_or_else(|_| self.operand(op, i, x)),
-                        _ => self.operand(op, i, x),
-                    }
                 } else {
                     self.operand(op, i, x)
                 }
@@ -733,25 +709,35 @@ fn arguments(args: &[String]) -> String {
 
 /// Recover ZIL declarations and routines from a disassembly of this story.
 pub fn zil(story: &Story, found: &Disassembly) -> Result<String, String> {
-    Ok(write(story, found, false, None)?.0)
+    Ok(write(story, found, false)?.0)
 }
 
 pub(crate) fn write(
     story: &Story,
     found: &Disassembly,
     experimental_inform: bool,
-    input: Option<(&crate::Facts, bool)>,
 ) -> Result<(String, serde_json::Value), String> {
-    let mut evidence = evidence::Evidence::new(input, found)?;
-    let mut rows = Vec::new();
     if !matches!(found.version, 3..=6 | 8) {
         return Err(format!("unsupported ZIL version {}", found.version));
     }
     if story.sha256() != found.sha256 {
         return Err("disassembly belongs to another story".into());
     }
+    let facts = crate::mlir::recover(story, found)?;
+    emit(story, found, experimental_inform, &facts)
+}
+
+pub(crate) fn emit(
+    story: &Story,
+    found: &Disassembly,
+    experimental_inform: bool,
+    facts: &crate::Facts,
+) -> Result<(String, serde_json::Value), String> {
+    let mut rows = Vec::new();
+    let mut evidence = evidence::Evidence::new(facts, found)?;
     let mut dictionary = story.dictionary().map_err(|e| e.to_string())?;
     let mut symbols = Symbols::new(story, found)?;
+    symbols.types = types::Types::read(symbols.code, facts)?;
     if let Some(mut parser) = v6::parser(story, symbols.code, &dictionary) {
         if let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary) {
             symbols.lalr = Some(addresses);
@@ -828,24 +814,20 @@ pub(crate) fn write(
         out.push_str(&g.syntax);
     }
     // Surplus arguments are evaluated and count for CHECK_ARG_COUNT.
-    let mut arity = if input.is_some_and(|(_, apply)| apply) {
-        evidence.arity.clone()
-    } else {
-        BTreeMap::new()
-    };
-    for line in symbols.code.iter().flat_map(|r| &r.code) {
-        if let Some(at) = line.call {
-            let count = arity.entry(at).or_default();
-            *count = (*count).max(line.insn.operands().len() - 1);
-        }
+    let mut arity = facts.arities.clone();
+    for (&at, &extra) in &evidence.arity {
+        let count = arity.entry(at).or_default();
+        *count = (*count).max(extra);
     }
     let mut shared = 0;
-    for r in symbols.code {
-        let expanded = recovery::shared_tail(r, symbols.code);
-        if let Some(body) = &expanded {
-            shared += body.code.len() - r.code.len();
-        }
-        let r = expanded.as_ref().unwrap_or(r);
+    let lines: BTreeMap<_, _> = symbols
+        .code
+        .iter()
+        .flat_map(|r| r.code.iter().map(move |l| (l.insn.pc, (l, r.locals.len()))))
+        .collect();
+    for original in symbols.code {
+        let graph = &facts.flow[&original.address];
+        let r = &flow::routine(original, graph, &lines, &mut shared)?;
         let entry = r.entry == found.initial_pc;
         let callable = entry && r.address.is_some_and(|at| arity.contains_key(&at));
         if callable {
@@ -894,7 +876,7 @@ pub(crate) fn write(
             }
         }
         let (body, mut row) =
-            flow::measure(r, &writer.forms(r)?).map_err(|e| format!("{name}: {e}"))?;
+            flow::measure(r, &writer.forms(r)?, graph).map_err(|e| format!("{name}: {e}"))?;
         row.variables = r.locals.len();
         row.added_variables += slots - r.locals.len();
         for l in &r.code {
@@ -940,14 +922,13 @@ pub(crate) fn write(
     }
     report["types"] = serde_json::json!({
         "literals":counts.into_iter().map(|(k,v)|(format!("{k:?}"),v)).collect::<BTreeMap<_,_>>(),
+        "parameters":symbols.types.parameters.len(),
         "object_vectors":symbols.types.vectors.values().filter(|&&kind|kind==Kind::Object).count(),
     });
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
     report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions - shared);
     report["coverage"]["shared_instructions"] = serde_json::json!(shared);
-    if input.is_some() {
-        report["roles"] = evidence.report();
-    }
+    report["roles"] = evidence.report();
     Ok((out, report))
 }
 

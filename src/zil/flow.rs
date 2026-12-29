@@ -2,6 +2,47 @@
 //! a named PROG exit, a backward destination is a REPEAT activation.
 use super::metrics::Metrics;
 use crate::{Op, Routine, Target};
+use std::collections::BTreeMap;
+
+/// Bind the MLIR function to the original encodings, including shared tails.
+pub(super) fn routine(
+    original: &Routine,
+    graph: &[Vec<u32>],
+    lines: &BTreeMap<u32, (&crate::Line, usize)>,
+    shared: &mut usize,
+) -> Result<Routine, String> {
+    if graph.first().map(|row| row[0]) != Some(original.entry) {
+        return Err(format!("wrong MLIR entry at {:x}", original.entry));
+    }
+    let mut result = Routine {
+        code: Vec::with_capacity(graph.len()),
+        address: original.address,
+        entry: original.entry,
+        locals: original.locals.clone(),
+        basis: original.basis,
+        ground: original.ground,
+    };
+    for row in graph {
+        let pc = row[0];
+        let &(line, locals) = lines
+            .get(&pc)
+            .ok_or_else(|| format!("missing target {pc:x}"))?;
+        if line.successors != row[2..] {
+            return Err(format!("MLIR successors differ at {pc:x}"));
+        }
+        if original
+            .code
+            .binary_search_by_key(&pc, |l| l.insn.pc)
+            .is_err()
+        {
+            *shared += 1;
+            result.locals.resize(result.locals.len().max(locals), 0);
+        }
+        result.code.push(line.clone());
+    }
+    result.code.sort_unstable_by_key(|l| l.insn.pc);
+    Ok(result)
+}
 
 #[derive(Default)]
 struct Node {
@@ -23,27 +64,16 @@ struct Graph {
 }
 
 impl Graph {
-    fn new(r: &Routine) -> Result<Self, String> {
+    fn new(r: &Routine, graph: &[Vec<u32>]) -> Result<Self, String> {
         let index = |pc| {
             r.code
                 .binary_search_by_key(&pc, |l| l.insn.pc)
                 .map_err(|_| format!("missing target {pc:x}"))
         };
-        let mut order = Vec::new();
-        let mut visited = vec![false; r.code.len()];
-        let mut stack = vec![(index(r.entry)?, false)];
-        while let Some((i, done)) = stack.pop() {
-            if done {
-                order.push(i);
-            } else if !visited[i] {
-                visited[i] = true;
-                stack.push((i, true));
-                for &pc in &r.code[i].successors {
-                    stack.push((index(pc)?, false));
-                }
-            }
-        }
-        order.reverse();
+        let order = graph
+            .iter()
+            .map(|row| index(row[0]))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut rank = vec![0; r.code.len()];
         let mut nodes = Vec::new();
         for (i, &line) in order.iter().enumerate() {
@@ -56,7 +86,7 @@ impl Graph {
             if l.insn.op == Op::Jump && l.successors.is_empty() {
                 return Err(format!("variable jump at {:x}", l.insn.pc));
             }
-            for &pc in &l.successors {
+            for &pc in &graph[i][2..] {
                 let j = rank[index(pc)?];
                 edges[i].push(j);
                 if j <= i {
@@ -67,7 +97,14 @@ impl Graph {
             }
         }
 
-        let mut parent = Self::dominators(&nodes);
+        let mut parent = Vec::with_capacity(graph.len());
+        for (i, row) in graph.iter().enumerate() {
+            let owner = rank[index(row[1])?];
+            if i != 0 && owner >= i {
+                return Err(format!("invalid MLIR dominator at {:x}", row[0]));
+            }
+            parent.push(owner);
+        }
         let mut dispatch = Vec::new();
         let irreducible = edges.iter().enumerate().any(|(i, targets)| {
             targets.iter().any(|&j| {
@@ -94,7 +131,7 @@ impl Graph {
             if dispatch.len() > 1 << 16 {
                 return Err("too many loop destinations".into());
             }
-            parent = Self::dominators(&nodes);
+            parent = Self::routed_dominators(&nodes);
         }
         for i in 1..nodes.len() {
             if nodes[i].incoming.len() > 1 {
@@ -121,7 +158,7 @@ impl Graph {
         })
     }
 
-    fn dominators(nodes: &[Node]) -> Vec<usize> {
+    fn routed_dominators(nodes: &[Node]) -> Vec<usize> {
         // Without back edges the graph is acyclic. The immediate dominator
         // is the common ancestor of the forward predecessors.
         let mut parent = vec![0; nodes.len()];
@@ -366,8 +403,12 @@ impl<'a> Tree<'a> {
     }
 }
 
-pub(super) fn measure(r: &Routine, forms: &[String]) -> Result<(String, Metrics), String> {
-    let mut g = Graph::new(r)?;
+pub(super) fn measure(
+    r: &Routine,
+    forms: &[String],
+    graph: &[Vec<u32>],
+) -> Result<(String, Metrics), String> {
+    let mut g = Graph::new(r, graph)?;
     let mut m = Metrics {
         entry: r.entry,
         instructions: g.order.len(),
@@ -608,6 +649,7 @@ mod tests {
     fn measured(code: &[u8], forms: &[&str]) -> Result<(String, Metrics), String> {
         let mut bytes = vec![0; 64];
         bytes[0] = 3;
+        bytes[7] = 64;
         bytes.extend(code);
         let story = Story::new(bytes).unwrap();
         let mut pc = 64;
@@ -623,16 +665,20 @@ mod tests {
             pc = insn.next;
         }
         assert_eq!(lines.len(), forms.len());
+        let mut found = crate::disassemble(&story, &[], false);
+        found.routines = vec![Routine {
+            address: None,
+            entry: 64,
+            locals: Vec::new(),
+            basis: Basis::Decoded,
+            code: lines,
+            ground: Ground::Reached,
+        }];
+        let facts = crate::mlir::recover(&story, &found)?;
         measure(
-            &Routine {
-                address: None,
-                entry: 64,
-                locals: Vec::new(),
-                basis: Basis::Decoded,
-                code: lines,
-                ground: Ground::Reached,
-            },
+            &found.routines[0],
             &forms.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &facts.flow[&None],
         )
     }
 

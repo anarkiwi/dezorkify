@@ -441,39 +441,3 @@ pub(super) fn rulebook_tables(
     }
     records
 }
-
-// Inform's property dispatcher receives an object and a property number,
-// then invokes words loaded from the property's data as packed routines.
-pub(super) fn called_properties(code: &[crate::Routine]) -> BTreeSet<u16> {
-    let mut dispatchers = BTreeSet::new();
-    for r in code {
-        let Some(address) = r.address else { continue };
-        let mut bases = [false; 16];
-        for pair in r.code.windows(2) {
-            let (ins, next) = (pair[0].insn, pair[1].insn);
-            if let (Op::Loadw, [Operand::Variable(v @ 1..=15), _], Some(result)) =
-                (ins.op, ins.operands(), ins.store)
-                && bases[usize::from(*v)]
-                && ins.next == next.pc
-                && next.routine() == Some(Operand::Variable(result))
-            {
-                dispatchers.insert(address);
-                break;
-            }
-            if let Some(v @ 1..=15) = ins.store {
-                bases[usize::from(v)] = ins.op == Op::GetPropAddr
-                    && ins.operands() == [Operand::Variable(1), Operand::Variable(2)];
-            }
-            if ins.op == Op::Store
-                && let Some(v @ 1..=15) = ins.operands()[0].constant()
-            {
-                bases[usize::from(v)] = false;
-            }
-        }
-    }
-    code.iter()
-        .flat_map(|r| &r.code)
-        .filter(|l| l.call.is_some_and(|at| dispatchers.contains(&at)))
-        .filter_map(|l| l.insn.operands().get(2)?.constant())
-        .collect()
-}

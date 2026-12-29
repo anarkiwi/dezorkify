@@ -84,7 +84,11 @@ impl Lifter<'_> {
         Some(depths)
     }
 
-    pub(super) fn function(&self, routine: &Routine) -> String {
+    pub(super) fn function(
+        &self,
+        routine: &Routine,
+        source: Option<&std::collections::BTreeMap<u32, crate::Insn>>,
+    ) -> String {
         let entry = self.starts[&routine.entry];
         let depths = self.depths(entry).filter(|_| !self.by_value);
         let explicit = match (self.by_value, &depths) {
@@ -103,6 +107,12 @@ impl Lifter<'_> {
         for end in ends {
             if let End::Go(Edge { to, argument: None }) = *end {
                 joined[to] = ways[to] == 1;
+            }
+        }
+        // Keep a distinct MLIR block at each source instruction boundary.
+        if source.is_some() {
+            for &at in self.starts.values() {
+                joined[at] = false;
             }
         }
         let mut text = Text {
@@ -150,8 +160,18 @@ impl Lifter<'_> {
             Basis::Decoded => "decoded",
             Basis::Candidate => "candidate",
         };
+        let mut attrs = explicit.to_owned();
+        if let Some(code) = source {
+            let next = self
+                .starts
+                .keys()
+                .map(|pc| code.get(pc).map_or(0, |i| i.next).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(attrs, ", z.source = array<i32: {next}>").unwrap();
+        }
         let mut head = format!(
-            "func.func @{}({arguments}) -> i16 attributes {{{}z.basis = \"{basis}\"{explicit}}} {{\n",
+            "func.func @{}({arguments}) -> i16 attributes {{{}z.basis = \"{basis}\"{attrs}}} {{\n",
             name(routine),
             address.unwrap_or_default(),
         );

@@ -4,7 +4,7 @@ A file of facts has what the [analysis](pcode.md#analysis) of p-code found of on
 
 ```
 dezorkify pcode story.z5 > story.mlir
-mlir-opt --load-dialect-plugin=z.so --load-pass-plugin=z.so -o /dev/null \
+mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" -o /dev/null \
     '--pass-pipeline=builtin.module(func.func(mem2reg),z-analyze{globals=true basis=true facts=story.json})' story.mlir
 dezorkify facts story.z5 story.json 4b8c
 ```
@@ -153,15 +153,16 @@ With `globals` and `basis`, for three published stories:
 
 ## Initializer roles
 
-[Adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
+On ordinary p-code, [adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. [ZIL recovery](pcode.md#zil-recovery) uses a private format 1.3 file with additional control flow and direct call arities. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
 
-The basis for a relocation includes the assumptions of the entire solve because other accesses must also stay disjoint. A proven dispatch target alone does not justify replacing a word. Unbounded aliases, writes, mixed numeric uses and overlapping reads can prevent recovery. Missing roles leave the ordinary writer in control. `Facts::initializers()` yields each initializer and its resolved basis.
+The basis for a relocation includes the assumptions of the entire solve because other accesses must also stay disjoint. A proven dispatch target alone does not justify replacing a word. Unbounded aliases, writes, mixed numeric uses and overlapping reads can prevent recovery. Where the analysis finds no role, the writer uses its local inference. `Facts::initializers()` yields each initializer and its resolved basis.
 
-```sh
-dezorkify zil story.z5 --facts a.json --metrics shadow.json > original.zil
-dezorkify zil story.z5 --facts a.json --apply-facts --metrics applied.json > trial.zil
-```
-
-Use facts from a trusted run with the same lift and tool version. The reader checks story identity, original word and operation references. The writer checks routine coverage and reachable source instructions, including shared tails. These checks cannot authenticate an analysis result. Shadow mode records choices without changing output. Application requires a known destination, a proven role under the standard LEGAL and FOUND conditions and no open instructions or unknown extensions. The metrics include the original choice, proposed choice, provenance and status at each site.
+ZIL recovery generates its own facts for the story. The reader checks story identity, original words and operation references. The writer checks routine coverage and reachable source instructions, including shared tails. A relocation requires a known destination, a proven role under the standard LEGAL and FOUND conditions and no open instructions or unknown extensions. See `roles.sites` in the metrics for the original choice, candidate, provenance and status at each site.
 
 Proven indirect dispatches also supply the maximum number of arguments observed at call sites for each possible target. The writer can extend the optional parameter list when callers supply more arguments than the original locals. It keeps the indirect call and its argument evaluations intact. Timed input callbacks supply no arguments. See `roles.arity` in the metrics report.
+
+### Source demands
+
+In the private ZIL lift an `arith.constant` can carry a `z.operand` index. The story location and operand index distinguish identical integers passed to different parameters. The `types` rows in format 1.3 contain a storage class, identifier, field and demand mask. A literal uses the instruction PC and operand index. A parameter uses the routine address and one-based parameter number. Field records use a table base and word index, with -1 for a variable index. Vector records distinguish word and byte elements.
+
+The low bits 1, 2, 4, 8, 16, 32 and 64 denote routine, text, table, number, object, property and attribute demands respectively. Multiple demands on a value produce a conflict. The SSA worklist follows copies, joins, function arguments, returns and storage cells. Element demands propagate from a load to its base. A routine demand on a property vector can reach its property-number argument through calls. These source classifications are separate from the proof required for initializer relocation.

@@ -392,7 +392,7 @@ r840 841.1 func.return
     let about: Json = serde_json::from_str(&text).unwrap();
     assert!(good && about["story"] == EXAMPLE["story"]);
 
-    let mut newer = with("/version", json!([1, 3]));
+    let mut newer = with("/version", json!([1, 4]));
     newer["later"] = json!(1);
     let (good, _, errors) = run(&newer, &[]);
     assert!(good && errors.contains("does not know later of the facts"));

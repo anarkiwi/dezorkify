@@ -56,57 +56,6 @@ pub(super) fn computed_bases(code: &[Routine], checked: &BTreeMap<u32, Op>) -> B
     bases
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Argument {
-    Object,
-    Text,
-}
-
-/// Type direct-call arguments from uses of the original parameter value.
-pub(super) fn arguments(code: &[Routine]) -> BTreeMap<(u32, usize), Argument> {
-    let mut args = BTreeMap::new();
-    for routine in code {
-        let Some(at) = routine.address else { continue };
-        let mut changed = [false; 16];
-        for line in &routine.code {
-            let ins = line.insn;
-            let first = ins.operands().first();
-            if let Some(Operand::Variable(v @ 1..=15)) = first
-                && !changed[usize::from(*v)]
-            {
-                let kind = match ins.op {
-                    Op::TestAttr
-                    | Op::SetAttr
-                    | Op::ClearAttr
-                    | Op::GetProp
-                    | Op::PutProp
-                    | Op::GetPropAddr
-                    | Op::GetParent
-                    | Op::GetSibling
-                    | Op::GetChild
-                    | Op::PrintObj => Some(Argument::Object),
-                    Op::PrintPaddr => Some(Argument::Text),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
-                    args.entry((at, usize::from(*v))).or_insert(kind);
-                }
-            }
-            if let Some(v @ 1..=15) = ins.store {
-                changed[usize::from(v)] = true;
-            }
-            if matches!(
-                ins.op,
-                Op::Store | Op::Inc | Op::Dec | Op::IncChk | Op::DecChk | Op::Pull
-            ) && let Some(v @ 1..=15) = first.and_then(|op| op.constant())
-            {
-                changed[usize::from(v)] = true;
-            }
-        }
-    }
-    args
-}
-
 /// A length-prefixed vector of earlier pure tables can be indexed indirectly.
 pub(super) fn vectors(
     story: &Story,
@@ -376,8 +325,17 @@ mod tests {
         let story = Story::new(bytes).unwrap();
         let found = crate::disassemble(&story, &[], true);
         assert_eq!(
-            arguments(&found.routines),
-            [((0x400, 1), Argument::Object), ((0x400, 2), Argument::Text)].into()
+            crate::zil::types::Types::read(
+                &found.routines,
+                &crate::mlir::recover(&story, &found).unwrap()
+            )
+            .unwrap()
+            .parameters,
+            [
+                ((0x400, 1), crate::zil::Kind::Object),
+                ((0x400, 2), crate::zil::Kind::Text)
+            ]
+            .into()
         );
     }
 
@@ -447,7 +405,15 @@ mod tests {
             [0x300].into()
         );
         let p = parser(&story, &found.routines, &story.dictionary().unwrap()).unwrap();
-        assert_eq!(arguments(&found.routines)[&(0x410, 1)], Argument::Object);
+        assert_eq!(
+            crate::zil::types::Types::read(
+                &found.routines,
+                &crate::mlir::recover(&story, &found).unwrap()
+            )
+            .unwrap()
+            .parameters[&(0x410, 1)],
+            crate::zil::Kind::Object
+        );
         assert!(p.source.contains("<LEXEME \"A\" 1 VERB-200>"));
         assert!(p.source.contains("<LEXEME \"C\" 64 63>"));
         assert!(
