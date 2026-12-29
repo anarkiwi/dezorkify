@@ -972,11 +972,14 @@ private:
   std::optional<z::Objects> objects;
   DominanceInfo &dominance;
   std::unique_ptr<Cycles> cycles;
-  /// Matching loads and stores within a block. A load's partition lives
-  /// through this visit only, including across intervening writes.
+  /// A store uses the field values at its dominating load. The partition
+  /// can grow even when the union of all the fields stays the same.
+  struct Partition : Tracked {
+    SmallVector<std::pair<Any, Any>, 0> parts;
+  };
   DenseMap<Operation *, Operation *> copies, stores;
   Operation *lastStore(Operation *load);
-  DenseMap<Operation *, SmallVector<std::pair<Any, Any>, 0>> fields;
+  DenseMap<Operation *, Partition> fields;
   const z::Equals &equals;
   const DenseMap<Block *, z::Loop> &loops;
 
@@ -1299,7 +1302,7 @@ LogicalResult Analyzer::initialize() {
         if (!isa<z::Storeb, z::Storew>(op))
           continue;
         Operation *source = first(op.getOperand(0)).getDefiningOp();
-        if (source && source->getBlock() == block &&
+        if (source && dominance.properlyDominates(source, &op) &&
             (isa<z::Storeb>(op) ? isa<z::Loadb>(source)
                                 : isa<z::Loadw>(source)) &&
             first(source->getOperand(1)) == first(op.getOperand(2))) {
@@ -3501,18 +3504,25 @@ bool Analyzer::act(Operation *op) {
         accesses[op] = {in[0], in[1], isOpen(op)};
         int width = isa<z::Loadw>(op) ? 2 : 1;
         auto found = fields.find(op);
-        if (found != fields.end())
-          found->second.clear();
         if (found == fields.end() || in[1]->few.size() < 2) {
+          if (found != fields.end() && !found->second.parts.empty()) {
+            found->second.parts.clear();
+            change(found->second, true);
+          }
           give(op.getValue(), load(op, 0, in[0], in[1], width));
           return true;
         }
         Any joined = nullptr;
+        SmallVector<std::pair<Any, Any>, 0> parts;
         for (int n : in[1]->few) {
           Any index = sets.of(n);
           Any value = load(op, 0, in[0], index, width);
-          found->second.emplace_back(index, value);
+          parts.emplace_back(index, value);
           joined = sets.join(joined, value);
+        }
+        if (found->second.parts != parts) {
+          found->second.parts = std::move(parts);
+          change(found->second, true);
         }
         give(op.getValue(), joined);
         return true;
@@ -3521,7 +3531,7 @@ bool Analyzer::act(Operation *op) {
         accesses[op] = {in[1], in[2], isOpen(op)};
         int width = isa<z::Storew>(op) ? 2 : 1;
         if (Operation *source = copies.lookup(op)) {
-          auto &parts = fields[source];
+          const auto &parts = read(fields[source]).parts;
           // A strong update of a global requires a unique destination.
           auto where = span(in[1], in[2], width);
           if (!parts.empty() && where &&
