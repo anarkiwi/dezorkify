@@ -157,7 +157,15 @@ An effect is a place or a set of places, and there is no place "anything":
 
 Line input and tokenisation write the token count and four-byte records. Each record contains a dictionary address, a length and an input offset. An immutable dictionary supplies a finite list of possible addresses. Unknown words can supply zero or leave an existing record untouched. Program writes can still change individual fields. A load of the first header word combines the story version with an unknown flags byte.
 
-When a load and store share an SSA index, each copied field retains its possible values. A read after an equal-index store can use the stored value across a unique predecessor path with no intervening writes. Equal ranges on independent indices do not imply equality.
+When a load and store share an SSA index, each copied field retains its possible values. Equal ranges on independent indices do not imply equality.
+
+### Reaching stores
+
+The equality analysis numbers memory versions at writes and joins. For each load, the solver follows those versions backwards to the last store on each incoming path. It joins the stored values, including their pointer origins, when every path defines the whole cell. A byte store contributes the low byte. A word with one dominating source can also stand for that source in later addresses.
+
+The address comparison keeps the SSA base and scaled index separate from the constant byte displacement modulo 65536. It can skip writes to disjoint fields of the same record even if the record address is unknown. A partial overlap, a possible alias or a path reaching routine entry without a definition leaves the load to the ordinary memory analysis. At a loop join, each symbolic address term must be defined strictly before the join.
+
+Direct calls substitute their own arguments into simple summaries. The solver can forward through a routine that preserves memory or has one unconditional field store and no other shared writes. It can specialize a returned argument or a field read in a routine that preserves memory. An indirect call blocks forwarding across the call. A forwarded word used as the target still participates in dispatch resolution.
 
 ## Bounds
 
@@ -181,7 +189,7 @@ A count-controlled loop can reveal a vector of word pointers in fixed memory. It
 
 A cursor can share a value with boolean flags. The analysis retains a separate congruence for values other than zero and one. A successful load rules out the flags for dominated uses only when the displacement from either flag misses every candidate table under the active assumptions. Word indices wrap at 32768. The low bits of the effective address come from both operands even if the access can wrap.
 
-Under `LEGAL`, a successful byte or word access fits in the story's readable window for a load, or in dynamic memory for a store. The analysis restricts operand ranges in `z.in` even when no table is known. It lifts the memory interval through every possible wrap of the signed sum `base + width * index`, subtracts the range of the other term and intersects with the operand's stride. The join of those intervals can still span the full domain. A store with constant index also restricts the same SSA base on paths dominated by the store. These limits do not identify an allocation or establish that an access succeeds.
+Under `LEGAL`, a successful byte or word access fits in the story's readable window for a load, or in dynamic memory for a store. The analysis restricts operand ranges in `z.in` even when no table is known. It lifts the memory interval through every possible wrap of the signed sum `base + width * index`, subtracts the range of the other term and intersects with the operand's stride. The join of those intervals can still span the full domain. A dominating store also restricts uses of the same pointer through constant displacements and proven copies. A direct call supplies this restriction for a store through an argument if the store dominates every normal return and the routine cannot catch a throw. These restrictions apply to solved operands, leaving table discovery independent of the writable window. These limits do not identify an allocation or establish that an access succeeds.
 
 When the possible bases are enumerated and a structural table bound is active, the analysis can restrict an index range at the access. It solves `start <= (base + width * index) mod 65536 <= end - width` for every relevant base and table, unions the solutions and intersects them with the incoming index. The result in `z.in` is conditional on that access staying in its table. An independent checker must test the actual address against `z.ends` before validating this operand. Opening the access removes its assumption. Source recovery must distinguish this set of permitted indices from a choice of literal fields in the code.
 

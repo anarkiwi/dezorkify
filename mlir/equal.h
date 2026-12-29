@@ -8,7 +8,7 @@
 #ifndef Z_EQUAL_H
 #define Z_EQUAL_H
 
-#include "mlir/IR/Dominance.h"
+#include "memory.h"
 
 namespace z {
 
@@ -23,6 +23,7 @@ frameCopies(mlir::Region &body);
 
 class Equals {
 public:
+  MemoryFlow memory;
   /// Find the equal values of a routine.
   void add(mlir::Region &body, mlir::DominanceInfo &dominance);
 

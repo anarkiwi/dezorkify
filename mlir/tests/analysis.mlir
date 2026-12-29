@@ -3718,3 +3718,200 @@ func.func @writable() -> i16 {
   return %word : i16
 }
 }
+
+// -----
+
+// Each incoming path must define the whole field through the same pointer.
+module attributes {z.version = 3 : i32, z.entry = @fields} {
+// CHECK-LABEL: func.func @fields
+func.func @fields() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %a = arith.constant 1000 : i16
+  %b = arith.constant 1100 : i16
+  %p = z.loadw %zero[%one]
+  %choice = z.loadw %zero[%zero]
+  %test = arith.cmpi eq, %choice, %zero : i16
+  cf.cond_br %test, ^left, ^right
+^left:
+  z.storew %a, %p[%zero]
+  z.storew %one, %p[%one]
+  cf.br ^join
+^right:
+  z.storew %b, %p[%zero]
+  cf.br ^join
+^join:
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1000, 1100>]
+  %ptr = z.loadw %p[%zero]
+  // CHECK-NEXT: z.loadw{{.*}}{z.in = [unit, #z.numbers<1>]}
+  %partial = z.loadw %p[%one]
+  // CHECK-NEXT: z.storeb
+  z.storeb %one, %p[%one]
+  // CHECK-NEXT: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %overlap = z.loadw %p[%zero]
+  // CHECK: z.loadb{{.*}}z.in = [#z.numbers<1000, 1100>, #z.numbers<0>]
+  %byte = z.loadb %ptr[%zero]
+  return %byte : i16
+}
+}
+
+// -----
+
+// The store on the back edge targets the previous iteration's base.
+module attributes {z.version = 3 : i32, z.entry = @moving} {
+// CHECK-LABEL: func.func @moving
+func.func @moving() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %p = z.loadw %zero[%one]
+  z.storew %one, %p[%zero]
+  cf.br ^head(%p : i16)
+^head(%cursor: i16):
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %next = z.loadw %cursor[%zero]
+  z.storew %one, %cursor[%zero]
+  %more = arith.cmpi ne, %next, %zero : i16
+  cf.cond_br %more, ^head(%next : i16), ^done
+^done:
+  return %next : i16
+}
+}
+
+// -----
+
+// Formal fields and returned arguments are instantiated at each call site.
+module attributes {z.version = 3 : i32, z.entry = @caller} {
+// CHECK-LABEL: func.func @caller
+func.func @caller() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %a = arith.constant 1000 : i16
+  %b = arith.constant 2000 : i16
+  %p = z.loadw %zero[%one]
+  %slot = arith.addi %p, %two : i16
+  %x = func.call @put(%p, %a) : (i16, i16) -> i16
+  // CHECK: call @fetch{{.*}}z.out = [#z.numbers<1000>]
+  %first = func.call @fetch(%slot) : (i16) -> i16
+  // CHECK: call @put{{.*}}z.out = [#z.numbers<2000>]
+  %y = func.call @put(%p, %b) : (i16, i16) -> i16
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2000>]
+  %written = z.loadw %slot[%zero]
+  // CHECK: call @fetch{{.*}}z.out = [#z.numbers<2000>]
+  %second = func.call @fetch(%slot) : (i16) -> i16
+  // CHECK: z.loadb{{.*}}z.in = [#z.numbers<1000>, #z.numbers<0>]
+  %byte = z.loadb %first[%zero]
+  %maybe = func.call @conditional(%p, %a) : (i16, i16) -> i16
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<1>]}
+  %unknown = z.loadw %p[%one]
+  return %second : i16
+}
+func.func @put(%p: i16, %value: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  cf.br ^write
+^write:
+  z.storew %value, %p[%one]
+  return %value : i16
+}
+func.func @fetch(%slot: i16) -> i16 {
+  %zero = arith.constant 0 : i16
+  %loaded = z.loadw %slot[%zero]
+  return %loaded : i16
+}
+func.func @conditional(%p: i16, %value: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  %test = arith.cmpi eq, %p, %value : i16
+  cf.cond_br %test, ^write, ^done
+^write:
+  z.storew %value, %p[%one]
+  cf.br ^done
+^done:
+  return %value : i16
+}
+}
+
+// -----
+
+// A loop-invariant field can have definitions both before and inside a loop.
+module attributes {z.version = 3 : i32, z.entry = @stable} {
+// CHECK-LABEL: func.func @stable
+func.func @stable() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %alias = arith.constant -32768 : i16
+  %a = arith.constant 1000 : i16
+  %b = arith.constant 1100 : i16
+  %p = z.loadw %zero[%one]
+  z.storew %a, %p[%alias]
+  cf.br ^head
+^head:
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1000, 1100>]
+  %next = z.loadw %p[%zero]
+  z.storew %b, %p[%zero]
+  %more = arith.cmpi ne, %next, %b : i16
+  cf.cond_br %more, ^head, ^done
+^done:
+  return %next : i16
+}
+}
+
+// -----
+
+// A stored pointer survives a reload. A callee writes through the displaced
+// pointer on every normal exit, even when other fields may also change.
+module attributes {z.version = 3 : i32, z.entry = @relative, z.dynamic_end = 1024 : i32} {
+// CHECK-LABEL: func.func @relative
+func.func @relative() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %slot = arith.constant 128 : i16
+  %p = z.loadw %zero[%one]
+  z.storew %p, %slot[%zero]
+  %q = z.loadw %slot[%zero]
+  %next = arith.addi %one, %q : i16
+  %r = func.call @update(%next) : (i16) -> i16
+  // CHECK: z.loadw{{.*}}z.in = [#z.range<-3 to 1019 by 1>, #z.numbers<0>]
+  %word = z.loadw %p[%zero]
+  return %word : i16
+}
+func.func @update(%ptr: i16) -> i16 {
+  %one = arith.constant 1 : i16
+  z.storew %one, %ptr[%one]
+  %check = arith.cmpi eq, %ptr, %one : i16
+  cf.cond_br %check, ^extra, ^exit
+^extra:
+  %two = arith.constant 2 : i16
+  z.storew %one, %ptr[%two]
+  cf.br ^exit
+^exit:
+  return %one : i16
+}
+}
+
+// -----
+
+// A reaching word can resolve a dispatch. An indirect call may clobber
+// that word even when the same pointer is used again.
+module attributes {z.version = 3 : i32, z.entry = @invoke} {
+// CHECK-LABEL: func.func @invoke
+func.func @invoke() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %target = arith.constant 1000 : i16
+  %p = z.loadw %zero[%one]
+  z.storew %target, %p[%zero]
+  %address = z.loadw %p[%zero]
+  // CHECK: z.dispatch{{.*}} [@handler] complete
+  %x = z.dispatch %address() []
+  z.storew %target, %p[%zero]
+  %unknown = z.loadw %zero[%zero]
+  %y = z.dispatch %unknown() []
+  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  %after = z.loadw %p[%zero]
+  return %after : i16
+}
+func.func @handler() -> i16 attributes {z.address = 2000 : i32} {
+  %done = arith.constant 1 : i16
+  return %done : i16
+}
+}
