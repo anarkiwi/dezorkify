@@ -326,6 +326,7 @@ impl Game<'_> {
                     .map(|p| Ok(String::from_utf8_lossy(&fs::read(p)?).into_owned()))
                     .collect::<Result<Vec<_>>>()?;
                 let mut comparison = source::compare(&originals, &text);
+                source::identify(&mut comparison, &metrics["types"]["named_handlers"]);
                 fs::write(
                     dir.join("source.json"),
                     serde_json::to_vec_pretty(&comparison)?,

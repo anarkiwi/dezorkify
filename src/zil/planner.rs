@@ -152,7 +152,10 @@ impl Plan {
 
     /// Relocatable addresses have no equivalent numeric spelling.
     pub fn literal(&mut self, ins: Insn, index: usize, role: Kind, n: u16, name: String) -> String {
-        if !matches!(role, Kind::Attribute | Kind::Property | Kind::Object) {
+        if !matches!(
+            role,
+            Kind::Action | Kind::Attribute | Kind::Property | Kind::Object
+        ) {
             return name;
         }
         let number = n.to_string();

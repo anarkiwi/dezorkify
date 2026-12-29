@@ -1,7 +1,10 @@
 //! Old parser tables shared by Infocom and ZILF.
-use super::{data, symbol};
+use super::{data, routine_symbol};
 use crate::{Insn, Op, Operand, Story, Word};
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 const SEARCH: [(u8, &str); 8] = [
     (128, "HELD"),
@@ -22,6 +25,88 @@ pub(super) struct Grammar {
     dispatch: Vec<u8>,
 }
 
+#[derive(Default)]
+pub(super) struct Actions {
+    global: Option<u8>,
+    names: BTreeMap<u16, String>,
+    pub player: Option<u16>,
+    pub property: Option<u16>,
+    pub handlers: BTreeMap<u32, String>,
+}
+
+impl Actions {
+    pub fn new(story: &Story, actions: u32, labels: BTreeMap<u16, (&str, bool)>) -> Option<Self> {
+        let mut names = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        let mut handlers = BTreeMap::new();
+        for (id, (verb, unique)) in labels {
+            let name = if unique && used.insert(verb) {
+                verb.to_owned()
+            } else {
+                format!("{verb}-{id}")
+            };
+            let packed = story.memory().word(actions + 2 * u32::from(id)).ok()?;
+            if packed != 0 {
+                handlers
+                    .entry(story.layout().routine(packed))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(format!("V-{name}")));
+            }
+            names.insert(id, name);
+        }
+        let handlers: BTreeMap<_, _> = handlers
+            .into_iter()
+            .filter_map(|(at, name)| Some((at, name?)))
+            .collect();
+        Some(Self {
+            names,
+            handlers,
+            ..Self::default()
+        })
+    }
+
+    pub fn bind(mut self, found: &mut super::Symbols<'_>, table: (bool, u32), syntax: &mut String) {
+        let action_global = found
+            .types
+            .dispatch
+            .get(&table)
+            .filter(|vars| vars.len() == 1)
+            .and_then(|vars| vars.first().copied())
+            .filter(|&v| v >= 16);
+        if let Some(v) = action_global {
+            found.global_names.insert(v, "PRSA");
+            if let Some([direct, indirect]) = found.types.parser_objects(v) {
+                found.global_names.insert(direct, "PRSO");
+                found.global_names.insert(indirect, "PRSI");
+            }
+            if let Some((actor, room, player, property)) = found.types.actor(v)
+                && !found.global_names.contains_key(&actor)
+                && !found.global_names.contains_key(&room)
+            {
+                found.global_names.insert(actor, "WINNER");
+                found.global_names.insert(room, "HERE");
+                self.player = Some(player);
+                self.property = Some(property);
+                writeln!(syntax, "<CONSTANT P?ACTION {property}>").unwrap();
+            }
+            for (id, name) in &self.names {
+                writeln!(syntax, "<CONSTANT ACT-{name} {id}>").unwrap();
+            }
+        }
+        self.global = action_global;
+        found.actions = self;
+    }
+
+    pub fn action_name(&self, operands: &[Operand], i: usize, id: u16) -> Option<&str> {
+        let global = Operand::Variable(self.global?);
+        // JE compares its first operand with each alternative independently.
+        if operands.first() == Some(&global) || (i == 0 && operands.get(1..) == Some(&[global])) {
+            self.names.get(&id).map(String::as_str)
+        } else {
+            None
+        }
+    }
+}
 impl Grammar {
     pub fn translates(&self, ins: Insn) -> bool {
         ins.op == Op::Loadb
@@ -88,7 +173,7 @@ fn names(words: &[Word], bit: u8) -> BTreeMap<u8, String> {
 
 pub(super) fn find(
     story: &Story,
-    found: &super::Symbols<'_>,
+    found: &mut super::Symbols<'_>,
     words: &mut [Word],
     facts: &crate::Facts,
 ) -> Option<Grammar> {
@@ -214,7 +299,8 @@ pub(super) fn find(
     if packed {
         syntax.push_str("<SETG COMPACT-SYNTAXES? T>\n");
     }
-    let mut seen = [false; 256];
+    let mut rows = Vec::new();
+    let mut labels = BTreeMap::new();
     let mut old = Vec::new();
     let mut null_action = false;
     // ZILF prepends lines and numbers actions by first appearance.
@@ -237,69 +323,79 @@ pub(super) fn find(
                 .0
                 .to_vec()
         };
+        // A verb with a single action identifies it independently of its objects.
+        let unique = lines.windows(2).all(|pair| pair[0][7] == pair[1][7])
+            && verb.bytes().all(|b| b.is_ascii_alphanumeric());
         for line in lines.into_iter().rev() {
-            if line[0] > 2 {
-                return None;
-            }
-            write!(syntax, "<SYNTAX {verb}").unwrap();
-            for i in 0..usize::from(line[0]) {
-                let (prep, flag, mask) = (line[1 + i], line[3 + i], line[5 + i]);
-                if prep != 0 {
-                    write!(syntax, " {}", preps.get(&prep)?).unwrap();
-                }
-                syntax.push_str(" OBJECT");
-                if flag != 0 {
-                    write!(syntax, " (FIND FLAG{flag})").unwrap();
-                }
-                if mask != 0 {
-                    syntax.push_str(" (");
-                    let options: Vec<_> = SEARCH
-                        .iter()
-                        .filter_map(|&(bit, name)| (mask & bit != 0).then_some(name))
-                        .collect();
-                    syntax.push_str(&options.join(" "));
-                    syntax.push(')');
-                }
-            }
-            syntax.push_str(" =");
             let action = line[7];
-            let offset = 2 * u32::from(action);
-            if actions + offset >= before {
+            if line[0] > 2 || actions + 2 * u32::from(action) >= before {
                 return None;
             }
-            for start in [actions, before] {
-                let n = memory.word(start + offset).ok()?;
-                if n == 0 {
-                    if start == before {
-                        syntax.push_str(" <>");
-                    } else {
-                        null_action = true;
-                        syntax.push_str(" NULL-ACTION");
-                    }
-                    continue;
-                }
-                let name = symbol(story, found, n)?;
-                if !name.starts_with('R') {
-                    return None;
-                }
-                write!(syntax, " {name}").unwrap();
-            }
-            if !std::mem::replace(&mut seen[usize::from(action)], true) {
+            let label = labels.entry(u16::from(action)).or_insert_with(|| {
                 old.push(action);
+                (verb.as_str(), unique)
+            });
+            if unique && !label.1 {
+                *label = (verb.as_str(), true);
             }
-            // Several actions may share the same implementation.
-            writeln!(syntax, " ACT{action}>").unwrap();
+            rows.push((verb, line));
         }
+    }
+    let names = Actions::new(story, actions, labels)?;
+    for (verb, line) in rows {
+        write!(syntax, "<SYNTAX {verb}").unwrap();
+        for i in 0..usize::from(line[0]) {
+            let (prep, flag, mask) = (line[1 + i], line[3 + i], line[5 + i]);
+            if prep != 0 {
+                write!(syntax, " {}", preps.get(&prep)?).unwrap();
+            }
+            syntax.push_str(" OBJECT");
+            if flag != 0 {
+                write!(syntax, " (FIND FLAG{flag})").unwrap();
+            }
+            if mask != 0 {
+                syntax.push_str(" (");
+                let options: Vec<_> = SEARCH
+                    .iter()
+                    .filter_map(|&(bit, name)| (mask & bit != 0).then_some(name))
+                    .collect();
+                syntax.push_str(&options.join(" "));
+                syntax.push(')');
+            }
+        }
+        syntax.push_str(" =");
+        let action = line[7];
+        let offset = 2 * u32::from(action);
+        for start in [actions, before] {
+            let n = memory.word(start + offset).ok()?;
+            if n == 0 {
+                if start == before {
+                    syntax.push_str(" <>");
+                } else {
+                    null_action = true;
+                    syntax.push_str(" NULL-ACTION");
+                }
+                continue;
+            }
+            let name = routine_symbol(story, found, n)?;
+            write!(
+                syntax,
+                " {}",
+                names.handlers.get(&layout.routine(n)).unwrap_or(&name)
+            )
+            .unwrap();
+        }
+        // Several actions may share the same implementation.
+        writeln!(syntax, " ACT{action}>").unwrap();
     }
     if null_action {
         syntax.push_str("<ROUTINE NULL-ACTION () <RFALSE>>\n");
     }
+    let action = base.map_or((false, actions), |n| (true, n + 17));
+    let globals = found.types.dispatch.get(&action);
     let mut dispatch = Vec::new();
     if old.iter().enumerate().any(|(i, &n)| i != usize::from(n)) {
-        // The dispatcher saves its action argument in the same global that
-        // the parser sets from the last byte of an eight-byte syntax record.
-        let action = base.map_or((false, actions), |n| (true, n + 17));
-        if let Some(globals) = found.types.dispatch.get(&action) {
+        if let Some(globals) = globals {
             dispatch.extend(globals.iter().copied());
         }
         let mut new = vec![0; ((before - actions) / 2) as usize];
@@ -314,6 +410,7 @@ pub(super) fn find(
             syntax.push_str(">>\n");
         }
     }
+    names.bind(found, action, &mut syntax);
     Some(Grammar {
         base,
         addresses: [prep, actions, before, table],

@@ -408,7 +408,11 @@ fn verb_numbers_and_shared_action_routine() {
 <ROUTINE GO () <TELL N <GETB ,W?SEARCH 5> " " N <GETB ,W?VIEW 5> " " N <GETB <GET ,VERBS 0> 1> CR> <QUIT>>"#,
         3,
     );
-    let rebuilt = rebuild(&original, 3);
+    let story = Story::new(original.clone()).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(!source.contains("<ROUTINE V-"));
+    assert!(!source.contains("<GLOBAL PRSA "));
+    let rebuilt = compile(&source, 3);
     assert_eq!(zap::play(&original, ""), "255 254 64\n");
     assert_eq!(zap::play(&rebuilt, ""), zap::play(&original, ""));
 }
@@ -653,4 +657,73 @@ fn dictionary_before_short_verb_array() {
         bytes[at..at + 2].copy_from_slice(&(n as u16).to_be_bytes());
     }
     assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "item\nroom\n");
+}
+
+#[test]
+fn action_comparisons_use_original_numbers() {
+    let mut original = compile(
+        r#"<VERSION 3>
+<GLOBAL CURRENT 0>
+<SYNTAX TASTE OBJECT = SAMPLE>
+<SYNTAX WAIT = PAUSE>
+<SYNTAX TASTE = SAMPLE-ALL>
+<ROUTINE GO () <PERFORM 1> <PERFORM 2> <PAUSE> <QUIT>>
+<ROUTINE PERFORM (N)
+  <SETG CURRENT .N>
+  <APPLY <GET ,ACTIONS .N>>>
+<ROUTINE SAMPLE () <TELL "sample">>
+<ROUTINE SAMPLE-ALL () <TELL "all">>
+<ROUTINE PAUSE ()
+  <COND (<EQUAL? ,CURRENT 1 2 99> <TELL "pause" N ,CURRENT>)>>"#,
+        3,
+    );
+    // Interchange action IDs independently of ZILF's declaration order.
+    let word = |at: usize| usize::from(u16::from_be_bytes([original[at], original[at + 1]]));
+    let actions = word(word(12) + 4);
+    let verbs = word(word(12) + 8);
+    let (taste, wait) = (word(verbs), word(verbs + 2));
+    original.swap(taste + 8, wait + 8);
+    original[actions + 2..actions + 6].rotate_left(2);
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<GLOBAL PRSA 0>"), "{source}");
+    assert!(source.contains("<SETG PRSA .L1>"));
+    assert!(source.contains("<CONSTANT ACT-WAIT 1>"));
+    assert!(source.contains("<GET ,ACTIONS <GETB ,ID-TO-ACTION .L1>>"));
+    assert!(source.contains("<ROUTINE V-WAIT ()"));
+    assert!(source.contains("<V-WAIT>"));
+    assert!(
+        source.contains("<EQUAL? ,PRSA ,ACT-WAIT ,ACT-TASTE-2 99>"),
+        "{source}"
+    );
+    assert_eq!(
+        zap::play(&compile(&source, 3), ""),
+        zap::play(story.bytes(), "")
+    );
+}
+
+#[test]
+fn parser_object_arguments_keep_distinct_globals() {
+    let bytes = compile(
+        r#"<VERSION 3>
+<GLOBAL CURRENT 0>
+<GLOBAL DIRECT 0>
+<GLOBAL INDIRECT 0>
+<SYNTAX OFFER OBJECT TO OBJECT = GIVE>
+<OBJECT COIN (DESC "coin")>
+<OBJECT BOX (DESC "box")>
+<ROUTINE GO () <PERFORM 0 ,COIN ,BOX> <QUIT>>
+<ROUTINE PERFORM (N A B)
+  <SETG CURRENT .N>
+  <SETG DIRECT .A>
+  <SETG INDIRECT .B>
+  <APPLY <GET ,ACTIONS .N>>>
+<ROUTINE GIVE () <TELL D ,DIRECT " to " D ,INDIRECT>>"#,
+        3,
+    );
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<SETG PRSO .L2>"), "{source}");
+    assert!(source.contains("<SETG PRSI .L3>"));
+    assert_eq!(zap::play(&compile(&source, 3), ""), "coin to box");
 }

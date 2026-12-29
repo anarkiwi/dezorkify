@@ -1,5 +1,5 @@
 //! Compare relocation choices at original word addresses.
-use super::{Symbols, quote, symbol};
+use super::{Symbols, quote, routine_symbol};
 use crate::{Disassembly, Facts, Initializer, Needs, Role, Story};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ impl Site<'_> {
         match key {
             "original" => self.original.clone(),
             "numeric" => Some(n.to_string()),
-            "routine" if n != 0 => symbol(story, found, n).filter(|s| s.starts_with('R')),
+            "routine" if n != 0 => routine_symbol(story, found, n),
             "text" if n != 0 && found.strings.contains(&n) => story
                 .text(story.layout().string(n))
                 .ok()

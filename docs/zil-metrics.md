@@ -17,6 +17,8 @@ The JSON report has a `routines` array keyed by `entry` (the byte address of the
 | `forms` | Forms in the emitted body, including nested calls, expressions and control forms. Excludes the ROUTINE declaration, the false literal and delimiters inside quoted text |
 | `forms_per_instruction` | Forms divided by instructions |
 
+The `types` section includes `named_globals` keyed by raw variable number and `named_handlers` keyed by routine address. The optional `player` and `action_property` fields are numeric IDs. `comparison_contexts` counts comparison operands with a more specific role than the storage-wide demand. The literal planner records which symbols were emitted.
+
 ## Emission plan
 
 `planner.signatures` records each routine's entry address, encoded local count, maximum direct and proven indirect call arities, highest possible argument slot tested and selected frame size. A null call count means no observed call of that kind. Zero denotes a call without arguments. The smallest frame satisfying all four bounds preserves surplus arguments and dynamic argument-count tests.
@@ -34,7 +36,7 @@ The control planner works bottom-up after normalizing loop exits. A single condi
 
 `planner.discarded_call_results` lists pairs of routine entry and call PC. `planner.branch_only_results` lists object tests that need no saved stack value. `planner.conditional_values` records routine entry, test PC and consumer PC for inline conditional expressions. `planner.stack_inputs` counts operands linked to producers and operands materialized through stack access. `roles.sites[].authority` identifies the MLIR proof, explicit override or fallback used for each selected initializer. A null value means the writer did not select a form. The separate `uncovered` count includes words with no initializer record.
 
-Stack folding only consumes adjacent values within a straight-line region while preserving effect order and local capacity. Literal alternatives cover known object, property and attribute IDs. Relocatable routine, table and string addresses require separate evidence.
+Stack folding only consumes adjacent values within a straight-line region while preserving effect order and local capacity. Literal alternatives cover known object, action, property and attribute IDs. Relocatable routine, table and string addresses require separate evidence.
 
 ## Cognitive complexity
 
@@ -70,13 +72,32 @@ Each recovered build in [roundtrip](roundtrip.md) has a `source.json` file. The 
 
 For each pair, `before` and `after` count control depth, cognitive complexity, COND forms and arms, REPEAT loops, explicit AGAIN transfers, generated JOIN blocks, logical chains, decimal integer tokens and nested forms. Source counts include local initializers. Names beginning with `.LOOP-` or `.JOIN-` identify generated named transfers for the cognitive count. Decimal integers include intentional constants.
 
+The `comparison_*` fields count each value compared with a global or local in
+`EQUAL?` and each argument to `PRSO?`, `PRSI?`, `ROOM?` and `VERB?`. For example,
+`<EQUAL? ,PRSO ,BOX 7>` contributes one object and one number if the same
+source set declares `BOX`. Each side uses its own declarations.
+
+| Field | Operands |
+| --- | --- |
+| `comparison_numbers` | Decimal integers, including intentional constants |
+| `comparison_properties` | Property references beginning with `,P?`, including directions |
+| `comparison_actions` | References beginning with `,V?` or `,ACT-` and bare verb names in `VERB?` |
+| `comparison_objects` | Remaining global references or bare names matching a literal `OBJECT` or `ROOM` declaration |
+| `comparison_other` | Other operands, including locals and nested expressions |
+
+The scanner recognizes these uppercase spellings without expanding macros.
+Counts measure visible symbols. They cannot establish whether a particular
+symbol is correct, match individual comparisons across builds or determine
+which remaining numbers denote objects. Older baselines contribute deltas
+only for the measurements they contain.
+
 For paired routines, `different_subtrees` counts the unmatched subtrees on both sides, including duplicate occurrences. The comparison preserves the order of children, lists and control operators. It ignores atomic operands, names and distinctions between ordinary calls. Zero indicates the same form structure under those rules. `cognitive_ratio` divides the recovered cognitive complexity by the original and is null when the original has zero complexity.
 
 ### Comparing decompiler revisions
 
 Keep the previous build directories alongside the baseline report. With `--baseline`, the runner reads each corresponding `source.json` when present. The build's `quality` summary reports stable, lost and gained pair counts, signed totals in `delta` and a count of changed pairs. The new build's `quality.json` lists the changes by routine.
 
-A stable pair has the same original and recovered names, unique as a pair in both reports, with unchanged original measurements. Only stable pairs contribute to deltas. Positive values mean an increase in the measured count. Lost and gained counts include ambiguous pairs. These diagnostics do not affect the replay gate.
+For renamed handlers `address_name` preserves the routine’s address-based identifier. A stable pair has the same original and recovered identifiers, using this address when available, unique as a pair in both reports, with unchanged original measurements. Only stable pairs contribute to deltas. Positive values mean an increase in the measured count. Lost and gained counts include ambiguous pairs. These diagnostics do not affect the replay gate.
 
 ### Expression evidence
 

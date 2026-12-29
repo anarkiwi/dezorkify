@@ -1,5 +1,5 @@
 //! Inform places the grammar at the start of static memory, before the dictionary.
-use super::{Symbols, symbol};
+use super::{Symbols, routine_symbol};
 use crate::{Insn, Op, Operand, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -102,11 +102,7 @@ impl Parser {
         let l = story.layout();
         let mem = story.memory().until(l.dictionary);
         let word = |at| mem.word(at).ok().map(u32::from);
-        let routine = |n| {
-            symbol(story, found, n)
-                .filter(|s| s.starts_with('R'))
-                .unwrap_or_else(|| n.to_string())
-        };
+        let routine = |n| routine_symbol(story, found, n).unwrap_or_else(|| n.to_string());
         let base = l.static_base;
         let mut pos = word(base)?;
         let width = pos.checked_sub(base)?;

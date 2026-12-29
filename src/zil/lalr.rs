@@ -40,8 +40,9 @@ pub(super) fn emit(
             .ok()?;
         write!(
             out,
-            "<CONSTANT T{record:X} <TABLE (PURE) {} R{routine:X}",
-            word(record)?
+            "<CONSTANT T{record:X} <TABLE (PURE) {} {}",
+            word(record)?,
+            found.routine_name(routine)
         )
         .unwrap();
         for at in (record + 4..record + stride).step_by(2) {
