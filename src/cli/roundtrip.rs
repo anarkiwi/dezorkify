@@ -198,7 +198,7 @@ fn overlap<T: Ord>(expected: Vec<T>, actual: Vec<T>) -> Value {
             matched += 1;
         }
     }
-    json!({"expected":a,"actual":b,"matched":matched,"f1":(a+b>0).then(||2.*matched as f64/(a+b) as f64)})
+    json!({"expected":a,"actual":b,"matched":matched,"f1":zil::metrics::ratio(2.*matched as f64,a+b)})
 }
 
 fn objects(expected: &[Object], actual: &[Object]) -> Value {

@@ -1,5 +1,5 @@
 //! Compare literal ROUTINE definitions without expanding macros or running the compiler.
-use crate::zil::metrics::distributions;
+use crate::zil::metrics::{distributions, ratio};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -246,7 +246,7 @@ pub(super) fn compare(files: &[String], emitted: &str) -> Value {
             pairs.push(
                 json!({"original":a.name,"recovered":b.name,"before":a.shape,"after":b.shape,
                 "different_subtrees":difference(a,b),
-                "cognitive_ratio":(a.shape.cognitive>0).then(|| b.shape.cognitive as f64 / a.shape.cognitive as f64)}),
+                "cognitive_ratio":ratio(b.shape.cognitive as f64,a.shape.cognitive)}),
             );
         }
     }
