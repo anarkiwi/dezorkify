@@ -28,9 +28,14 @@ public:
     mlir::Value index;
     int offset, width;
   };
+  struct Run {
+    llvm::SmallVector<Write, 1> writes;
+  };
   /// Stores through the same pointer, at displacements relative to value.
-  void writesThrough(mlir::Value value, const Equals &equals,
-                     llvm::function_ref<void(Write)> visit) const;
+  void writesThrough(
+      mlir::Value value, const Equals &equals, mlir::Operation *use,
+      mlir::DominanceInfo &dominance,
+      llvm::function_ref<void(llvm::ArrayRef<Write>, int)> visit) const;
   mlir::Value copyOf(mlir::Value value) const { return copies.lookup(value); }
 
   void summarize(mlir::ModuleOp module, mlir::DominanceInfo &dominance);
@@ -57,7 +62,8 @@ private:
   llvm::DenseMap<mlir::StringAttr, Summary> summaries;
   llvm::DenseMap<mlir::StringAttr, llvm::SmallVector<mlir::Operation *, 1>>
       required;
-  llvm::DenseMap<mlir::Value, llvm::SmallVector<Write, 1>> stores;
+  llvm::DenseMap<mlir::Value, llvm::SmallVector<Run, 1>> stores;
+  mutable llvm::DenseMap<mlir::Value, std::pair<mlir::Value, uint16_t>> bases;
   llvm::DenseMap<mlir::Value, mlir::Value> copies;
   llvm::DenseMap<mlir::Operation *, Sources> definitions;
   llvm::DenseMap<mlir::Operation *, mlir::Operation *> candidates;

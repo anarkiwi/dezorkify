@@ -38,6 +38,7 @@
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -93,7 +94,7 @@ struct Version {
   /// none.
   Version *same = nullptr;
   /// Where it goes to.
-  SmallVector<const struct Edge *, 0> next;
+  llvm::TinyPtrVector<const struct Edge *> next;
 
   Version(unsigned variable) : variable(variable) {}
 };
@@ -184,6 +185,7 @@ struct Program : Tracked {
 struct Limits {
   SmallVector<int, 0> numbers;
   SmallVector<Value, 0> values;
+  SmallVector<Value, 0> dependent;
   bool empty() const { return numbers.empty() && values.empty(); }
 };
 
@@ -448,7 +450,10 @@ Cycles::Cycles(ModuleOp module,
       component[member] = part->front();
   for (auto [limits, member] : representatives)
     llvm::erase_if(limits->values, [&](Value value) {
-      return component.lookup(node(value)) == component.lookup(member);
+      if (component.lookup(node(value)) != component.lookup(member))
+        return false;
+      limits->dependent.push_back(value);
+      return true;
     });
 }
 
@@ -615,7 +620,10 @@ struct State {
   std::map<std::vector<unsigned>, Gate *> gatesByTargets;
   /// What is loose where each block starts.
   std::vector<Loose> looseAt;
-  DenseMap<Operation *, SmallVector<Any, 2>> widened;
+  struct Widening {
+    SmallVector<Any, 2> bounds, projected;
+  };
+  DenseMap<Operation *, Widening> widened;
   /// For each root of a loop the arguments that its runs do not tell.
   DenseMap<Block *, SmallVector<llvm::BitVector, 1>> opens;
   /// The origins of the writes without a known end that went to all cells they
@@ -718,8 +726,9 @@ private:
   // Values.
   Any anyOf(Type type) { return type.isInteger(1) ? sets.truth : sets.all; }
   Any at(Value value) { return tested(read(stateOf(value)).value(), value); }
-  Any tested(Any any, Value value);
-  Any limit(Any any, Value value, Value test, bool holds);
+  Any tested(Any any, Value value, const Limits *bounds = nullptr);
+  Any limit(Any any, Value value, Value test, bool holds,
+            const Limits *bounds = nullptr);
   Any compared(Any any, arith::CmpIPredicate how, Any other);
   void writeProperty(const z::Objects::Cell &cell, Any value);
   Any withProperty(Any any, z::Prop get, arith::CmpIPredicate how, Any other);
@@ -1454,9 +1463,9 @@ bool Analyzer::assume(Operation *op, StringRef what) {
 //===----------------------------------------------------------------------===//
 
 /// What the tests that hold in the visited block leave of a value.
-Any Analyzer::tested(Any any, Value value) {
+Any Analyzer::tested(Any any, Value value, const Limits *bounds) {
   for (auto [test, holds] : testsOf(blocks[here], value))
-    any = limit(any, value, test, holds);
+    any = limit(any, value, test, holds, bounds);
   return any;
 }
 
@@ -1553,7 +1562,8 @@ Any Analyzer::withProperty(Any any, z::Prop get, arith::CmpIPredicate how,
 }
 
 /// What is left of a value if a test holds or not.
-Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
+Any Analyzer::limit(Any any, Value value, Value test, bool holds,
+                    const Limits *bounds) {
   if (first(test) == first(value))
     return any ? sets.meet(any, sets.of(holds)) : nullptr;
   Operation *op = test.getDefiningOp();
@@ -1564,7 +1574,11 @@ Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
     Value lhs = compare.getLhs(), rhs = compare.getRhs();
     for (auto [part, how, by] :
          {std::tuple(lhs, how, rhs), std::tuple(rhs, swapped(how), lhs)}) {
-      Any other = read(stateOf(by)).value();
+      // A bound that grows with the recurrence cannot cap its widening.
+      // The predicate still holds over the full domain of that bound.
+      Any other = bounds && llvm::is_contained(bounds->dependent, by)
+                      ? sets.all
+                      : read(stateOf(by)).value();
       if (first(part) == first(value))
         any = compared(any, how, other);
       if (z::Prop get = propertyOf(part);
@@ -1585,16 +1599,18 @@ Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
     return any;
   Value lhs = op->getOperand(0), rhs = op->getOperand(1);
   if (isa<arith::OrIOp>(op) == holds)
-    return sets.join(limit(any, value, lhs, holds),
-                     limit(any, value, rhs, holds));
-  return limit(limit(any, value, lhs, holds), value, rhs, holds);
+    return sets.join(limit(any, value, lhs, holds, bounds),
+                     limit(any, value, rhs, holds, bounds));
+  return limit(limit(any, value, lhs, holds, bounds), value, rhs, holds,
+               bounds);
 }
 
 /// Take the operands of arithmetic in a cycle to the next bound that a test or
 /// an operation of the cycle sets, or else to the end of all numbers, where
 /// they have grown.
 void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
-  auto &before = widened[op];
+  auto &[before, projected] = widened[op];
+  projected.resize(in.size());
   before.resize(in.size());
   SmallVector<int> tests;
   auto bound = [&](int number) {
@@ -1604,12 +1620,14 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
   for (unsigned n = 0; n < in.size(); ++n) {
     // A loop summary already bounds the recurrence across all iterations.
     if (!before[n] || stateOf(op->getOperand(n)).run) {
+      projected[n] = nullptr;
       before[n] = in[n];
       continue;
     }
     Any both = sets.join(before[n], in[n]);
     if (both == before[n])
       continue;
+    projected[n] = nullptr;
     if (!both->few.empty()) {
       before[n] = both;
       continue;
@@ -1637,9 +1655,19 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
     }
     before[n] = sets.widen(before[n], in[n], limits, down, up);
   }
-  // The tests that hold here still do after that.
-  for (unsigned n = 0; n < in.size(); ++n)
-    in[n] = tested(before[n], op->getOperand(n));
+  // When a stable widened interval grows through projection alone, the
+  // guard is itself moving. Widen just the moving endpoint.
+  for (unsigned n = 0; n < in.size(); ++n) {
+    Value operand = op->getOperand(n);
+    Any next = tested(before[n], operand);
+    Any prior = std::exchange(projected[n], next);
+    if (prior && next && (next->low < prior->low || next->high > prior->high)) {
+      Any outer = tested(before[n], operand, cycles->limits(op->getResult(0)));
+      next = sets.clamp(outer, next->low < prior->low ? z::Least : next->low,
+                        next->high > prior->high ? z::Most : next->high);
+    }
+    in[n] = next;
+  }
 }
 
 /// The result of arithmetic, which is computed from the addresses that are
@@ -1895,6 +1923,14 @@ ArrayRef<z::End> Analyzer::endsOf(const z::Ends *ends, Operation *op,
 Any Analyzer::legal(Any operand, int scale, int low, int high, int last) {
   if (!operand->all().empty() || last < 0 || last >= MemoryBytes - 1)
     return operand;
+  // A wrapped interval with both endpoints legal rejoins to its
+  // original hull when at least one arm remains a dense range.
+  if (scale == 1 && low == high && operand->stride == 1 && !operand->payload &&
+      operand->high - operand->low >
+          MemoryBytes - last + 2 * int(z::Sets::Few) &&
+      uint16_t(operand->low + low) <= last &&
+      uint16_t(operand->high + high) <= last)
+    return operand;
   Any allowed = nullptr;
   int start =
       llvm::divideCeilSigned(scale * operand->low + low - last, MemoryBytes);
@@ -1970,15 +2006,34 @@ void Analyzer::project(Operation *op, Any &base, Any &index,
 /// operands so that a writable interval cannot become a table origin.
 Any Analyzer::afterStores(Operation *op, Value value, Any any) {
   if (any && any->all().empty())
-    equals.memory.writesThrough(value, equals, [&](z::MemoryFlow::Write write) {
-      if (!dominance.properlyDominates(write.op, op))
-        return;
-      Any index = write.index ? stateOf(write.index).value() : sets.of(0);
-      if (index)
-        any = legal(any, 1, write.offset + write.width * index->low,
-                    write.offset + write.width * index->high,
-                    dynamicEnd - write.width);
-    });
+    equals.memory.writesThrough(
+        value, equals, op, dominance,
+        [&](ArrayRef<z::MemoryFlow::Write> writes, int offset) {
+          const auto &first = writes.front();
+          int last = dynamicEnd - first.width;
+          Any index = first.index ? stateOf(first.index).value() : sets.of(0);
+          if (!index)
+            return;
+          int by = int16_t(first.offset - offset);
+          any = legal(any, 1, by + first.width * index->low,
+                      by + first.width * index->high, last);
+          if (writes.size() == 1 || !any->all().empty())
+            return;
+          // With no address wrap, increasing displacements only lower the
+          // upper bound. A finite list stops projection, so keep the scalar
+          // order if the last displacement could reach that representation.
+          int low = uint16_t(any->low + by), high = low + any->high - any->low;
+          int span = writes.back().offset - first.offset;
+          if (high <= last && high + span < MemoryBytes &&
+              low + span + int64_t(z::Sets::Few) * any->stride <= last) {
+            any = legal(any, 1, by + span, by + span, last);
+            return;
+          }
+          for (const auto &write : writes.drop_front()) {
+            int displacement = int16_t(write.offset - offset);
+            any = legal(any, 1, displacement, displacement, last);
+          }
+        });
   return any;
 }
 

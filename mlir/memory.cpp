@@ -95,14 +95,25 @@ Value actual(Value value, func::CallOp call) {
 }
 } // namespace
 
-void MemoryFlow::writesThrough(Value value, const Equals &equals,
-                               function_ref<void(Write)> visit) const {
-  Field relative;
-  Value root = relative.term(value, 1, equals, {});
+void MemoryFlow::writesThrough(
+    Value value, const Equals &equals, Operation *use, DominanceInfo &dominance,
+    function_ref<void(ArrayRef<Write>, int)> visit) const {
+  auto [base, inserted] = bases.try_emplace(value);
+  if (inserted) {
+    Field relative;
+    Value root = relative.term(value, 1, equals, {});
+    base->second = {root, relative.offset};
+  }
+  auto [root, offset] = base->second;
   if (auto it = stores.find(root); it != stores.end())
-    for (Write write : it->second) {
-      write.offset = int16_t(write.offset - relative.offset);
-      visit(write);
+    for (const Run &run : it->second) {
+      ArrayRef<Write> writes = run.writes;
+      auto stop = std::partition_point(
+          writes.begin(), writes.end(), [&](const Write &write) {
+            return dominance.properlyDominates(write.op, use);
+          });
+      if (stop != writes.begin())
+        visit(writes.take_front(stop - writes.begin()), offset);
     }
 }
 
@@ -242,8 +253,18 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
     Field field(op, equals, call);
     if (!field.valid || !field.base)
       return;
-    stores[field.base].push_back({call ? call.getOperation() : op, field.index,
-                                  field.offset, int(field.width)});
+    auto &runs = stores[field.base];
+    Write write{call ? call.getOperation() : op, field.index, field.offset,
+                int(field.width)};
+    // Within a run, dominating writes form a prefix in address order.
+    if (runs.empty() || write.index || [&] {
+          const auto &previous = runs.back().writes.back();
+          return previous.index || previous.width != write.width ||
+                 previous.offset > write.offset ||
+                 !dominance.dominates(previous.op, write.op);
+        }())
+      runs.emplace_back();
+    runs.back().writes.push_back(write);
   };
   for (const auto &version : versions) {
     Operation *op = version.write;

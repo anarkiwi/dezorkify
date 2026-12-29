@@ -68,7 +68,11 @@ public:
   Any with(Any a, Any from);
   /// The addresses of both.
   Any joinFrom(Any a, Any b);
-  Any join(Any a, Any b);
+  Any join(Any a, Any b) {
+    if (a == b || !b)
+      return a;
+    return a ? combine(a, b) : b;
+  }
   Any meet(Any a, Any b);
   /// The range from one bound to the other, with the numbers of `a` in it.
   Any clamp(Any a, int low, int high);
@@ -84,6 +88,8 @@ public:
             bool up);
 
 private:
+  Any ordered(llvm::ArrayRef<int> sorted, Any from, bool exact);
+  Any combine(Any a, Any b);
   Any unique(Numbers numbers);
   Any origins(llvm::ArrayRef<int> numbers);
 
@@ -91,6 +97,7 @@ private:
   llvm::BumpPtrAllocator memory;
   llvm::FoldingSet<Numbers> sets;
   llvm::DenseMap<std::pair<Any, Any>, Any> joins;
+  llvm::DenseMap<std::pair<Any, int>, Any> exclusions;
 
 public:
   const Any anywhere, all, truth;

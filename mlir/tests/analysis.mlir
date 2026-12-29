@@ -3948,3 +3948,32 @@ func.func @pass(%arg: i16) -> i16 {
   return %arg : i16
 }
 }
+
+// -----
+
+// Ordered writes restrict later uses of the base only along paths
+// dominated by each write.
+module attributes {z.version = 3 : i32, z.entry = @prefix, z.dynamic_end = 1024 : i32} {
+// CHECK-LABEL: func.func @prefix
+func.func @prefix() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %three = arith.constant 3 : i16
+  %p = z.loadw %zero[%one]
+  z.storew %one, %p[%zero]
+  z.storew %one, %p[%one]
+  %test = arith.cmpi eq, %p, %zero : i16
+  cf.cond_br %test, ^exit, ^more
+^more:
+  z.storew %one, %p[%two]
+  z.storew %one, %p[%three]
+  // CHECK: z.loadb{{.*}}z.in = [#z.range<0 to 1016 by 1>, #z.numbers<1>]
+  %a = z.loadb %p[%one]
+  cf.br ^exit
+^exit:
+  // CHECK: z.loadb{{.*}}z.in = [#z.range<0 to 1020 by 1>, #z.numbers<0>]
+  %b = z.loadb %p[%zero]
+  return %b : i16
+}
+}
