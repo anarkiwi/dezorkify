@@ -1,6 +1,6 @@
 //! Dominator-tree translation (Ramsey, "Beyond Relooper"). A forward join is
 //! a named PROG exit, a backward destination is a REPEAT activation.
-use super::metrics::Metrics;
+use super::{metrics::Metrics, planner::Plan};
 use crate::{Op, Routine, Target};
 use std::collections::BTreeMap;
 
@@ -224,9 +224,10 @@ enum Stmt<'a> {
     Form(String),
     Return(&'a str),
     Again(usize),
-    Loop(usize, &'static str, usize),
+    Loop(usize, &'static str, usize, Option<usize>),
     Join(usize, usize),
     Cond {
+        pc: u32,
         tests: Vec<(bool, String)>,
         invert: bool,
         yes: usize,
@@ -273,6 +274,53 @@ fn predicate(tests: Vec<(bool, String)>, invert: bool) -> String {
     out
 }
 
+/// A conditional subtree can share its first COND with its parent exactly
+/// when it is the sole statement in an arm. Nesting sums over source tests.
+#[derive(Default, Clone, Copy)]
+struct Shape {
+    tests: usize,
+    wrappers: usize,
+    nesting: usize,
+    negations: usize,
+    single: bool,
+    guard: bool,
+}
+
+impl Shape {
+    fn add(&mut self, child: Self) {
+        self.tests += child.tests;
+        self.wrappers += child.wrappers;
+        self.nesting += child.nesting;
+        self.negations += child.negations;
+    }
+
+    fn condition(count: usize, negatives: usize, yes: Self, no: Option<Self>) -> Self {
+        let mut shape = Self {
+            tests: count,
+            wrappers: 1,
+            nesting: count,
+            negations: negatives,
+            ..Default::default()
+        };
+        for (child, merged) in [
+            (yes, no.is_none() && yes.guard),
+            (no.unwrap_or_default(), no.is_some_and(|arm| arm.single)),
+        ] {
+            shape.add(child);
+            if merged {
+                shape.wrappers -= 1;
+            } else {
+                shape.nesting += child.tests;
+            }
+        }
+        shape
+    }
+
+    fn cost(self) -> [usize; 3] {
+        [self.wrappers, self.nesting, self.negations]
+    }
+}
+
 impl<'a> Tree<'a> {
     fn block(&mut self) -> usize {
         self.blocks.push(Vec::new());
@@ -283,24 +331,104 @@ impl<'a> Tree<'a> {
         matches!(self.blocks[id].as_slice(), [Stmt::Cond { .. }])
     }
 
-    // Emit a chain in source order. A nested true arm can become the
-    // fallback by reversing the predicate and swapping the two successors.
+    /// Normalize loop exits before costing their enclosed decisions. The
+    /// explicit order handles suffix blocks created during normalization.
+    fn plan(&mut self, g: &Graph, plan: &mut Plan) {
+        let mut order = vec![0];
+        let mut index = 0;
+        while let Some(&id) = order.get(index) {
+            index += 1;
+            let mut statements = std::mem::take(&mut self.blocks[id]);
+            for stmt in &mut statements {
+                match stmt {
+                    Stmt::Loop(i, _, body, after) => {
+                        if g.nodes[*i].continues == 1 {
+                            *after = self.guarded_loop(*body, *i);
+                        }
+                        order.push(*body);
+                        order.extend(*after);
+                    }
+                    Stmt::Join(_, body) => order.push(*body),
+                    Stmt::Cond { yes, no, .. } => {
+                        order.push(*yes);
+                        order.extend(*no);
+                    }
+                    _ => {}
+                }
+            }
+            self.blocks[id] = statements;
+        }
+
+        // A parent's contribution depends only on the child test count and
+        // whether its root can merge. Both are invariant under arm exchange.
+        let mut best = vec![Shape::default(); self.blocks.len()];
+        for &id in order.iter().rev() {
+            let mut shape = Shape {
+                single: self.single_cond(id),
+                guard: matches!(self.blocks[id].as_slice(), [Stmt::Cond { no: None, .. }]),
+                ..Default::default()
+            };
+            for stmt in &mut self.blocks[id] {
+                match stmt {
+                    Stmt::Loop(_, _, body, after) => {
+                        shape.add(best[*body]);
+                        if let Some(tail) = *after {
+                            shape.add(best[tail]);
+                        }
+                    }
+                    Stmt::Join(_, body) => shape.add(best[*body]),
+                    Stmt::Cond {
+                        pc,
+                        tests,
+                        invert,
+                        yes,
+                        no,
+                    } => {
+                        let count = tests.len();
+                        let negatives = tests.iter().filter(|(when, _)| when == invert).count();
+                        let a = best[*yes];
+                        let b = no.map(|other| best[other]);
+                        let direct = Shape::condition(count, negatives, a, b);
+                        if let Some(other) = no
+                            && (a.single || best[*other].single)
+                        {
+                            let b = best[*other];
+                            let reverse = Shape::condition(count, count - negatives, b, Some(a));
+                            if plan.choose(
+                                *pc,
+                                "branch",
+                                serde_json::json!({
+                                    "tests":count,"negated":negatives,
+                                    "yes_single":a.single,"no_single":b.single,
+                                    "yes_tests":a.tests,"no_tests":b.tests,
+                                }),
+                                [("forward", direct.cost()), ("inverted", reverse.cost())],
+                            ) {
+                                *invert = !*invert;
+                                std::mem::swap(yes, other);
+                                shape.add(reverse);
+                                continue;
+                            }
+                        }
+                        shape.add(direct);
+                    }
+                    _ => {}
+                }
+            }
+            best[id] = shape;
+        }
+    }
+
     fn ladder(&mut self, mut stmt: Stmt<'a>, lines: &mut Vec<Line>, m: &mut Metrics) {
         let start = lines.len();
         while let Stmt::Cond {
             tests,
-            mut invert,
+            invert,
             mut yes,
-            mut no,
+            no,
+            ..
         } = stmt
         {
-            if let Some(other) = &mut no
-                && self.single_cond(yes)
-                && !self.single_cond(*other)
-            {
-                std::mem::swap(&mut yes, other);
-                invert = !invert;
-            }
             let mut test = predicate(tests, invert);
             if no.is_none() {
                 // With no fallback both failed tests have the same continuation.
@@ -376,10 +504,8 @@ impl<'a> Tree<'a> {
                     lines.push(Line::Join(i, true));
                 }
                 Stmt::Join(_, body) => lines.push(Line::Block(body)),
-                Stmt::Loop(i, bindings, body) => {
-                    if g.nodes[i].continues == 1
-                        && let Some(after) = self.guarded_loop(body, i)
-                    {
+                Stmt::Loop(i, bindings, body, after) => {
+                    if let Some(after) = after {
                         lines.push(Line::Block(after));
                     }
                     let inner = &mut self.blocks[body];
@@ -407,6 +533,7 @@ pub(super) fn measure(
     r: &Routine,
     forms: &[String],
     graph: &[Vec<u32>],
+    plan: &mut Plan,
 ) -> Result<(String, Metrics), String> {
     let mut g = Graph::new(r, graph)?;
     let mut m = Metrics {
@@ -459,7 +586,7 @@ pub(super) fn measure(
                 "()"
             };
             let body = tree.block();
-            tree.blocks[block].push(Stmt::Loop(i, bindings, body));
+            tree.blocks[block].push(Stmt::Loop(i, bindings, body, None));
             steps.push(Step::Resume(block));
             block = body;
             next = i;
@@ -482,6 +609,7 @@ pub(super) fn measure(
                 };
                 let yes = tree.block();
                 tree.blocks[block].push(Stmt::Cond {
+                    pc: insn.pc,
                     tests: vec![(true, format!("<EQUAL? {selector} {}>", id as i16))],
                     invert: false,
                     yes,
@@ -550,6 +678,7 @@ pub(super) fn measure(
                 Some(no)
             };
             tree.blocks[block].push(Stmt::Cond {
+                pc: insn.pc,
                 tests,
                 invert,
                 yes,
@@ -569,6 +698,7 @@ pub(super) fn measure(
             }
         }
     }
+    tree.plan(&g, plan);
     exit &= g.nodes.iter().any(|n| n.repeat || n.named);
     let mut output = String::new();
     let mut depth = usize::from(exit);
@@ -679,7 +809,81 @@ mod tests {
             &found.routines[0],
             &forms.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &facts.flow[&None],
+            &mut Plan::default(),
         )
+    }
+
+    #[test]
+    fn ladder_plan_matches_all_rendered_orientations() {
+        let graph = Graph {
+            nodes: vec![],
+            edges: vec![],
+            order: vec![],
+            dispatch: vec![],
+            stack_selector: false,
+        };
+        let tree = |flipped: usize| {
+            let blocks = (0..9)
+                .map(|id| {
+                    if id >= 4 {
+                        return vec![Stmt::Form(format!("<LEAF-{id}>"))];
+                    }
+                    let invert = flipped & (1 << id) != 0;
+                    let left = 2 * id + 1;
+                    let (yes, no) = if invert {
+                        (left + 1, left)
+                    } else {
+                        (left, left + 1)
+                    };
+                    vec![Stmt::Cond {
+                        pc: id as u32,
+                        tests: vec![(true, format!("<TEST-{id}>"))],
+                        invert,
+                        yes,
+                        no: Some(no),
+                    }]
+                })
+                .collect();
+            Tree { blocks }
+        };
+        let score = |mut tree: Tree<'_>| {
+            let mut lines = vec![Line::Block(0)];
+            let mut depth = 0;
+            let mut score = [0; 3];
+            while let Some(line) = lines.pop() {
+                match line {
+                    Line::Block(id) => {
+                        tree.expand(id, &mut lines, &graph, false, &mut Metrics::default())
+                    }
+                    Line::Close(_) => depth -= 1,
+                    Line::Open(test) | Line::Arm(test) => {
+                        if test.starts_with("<COND") {
+                            depth += 1;
+                            score[0] += 1;
+                        }
+                        score[1] += depth * test.matches("<TEST-").count();
+                        score[2] += test.matches("<NOT ").count();
+                    }
+                    _ => {}
+                }
+            }
+            score
+        };
+        let mut chosen = tree(0);
+        let mut plan = Plan::default();
+        chosen.plan(&graph, &mut plan);
+        let report = plan.report();
+        let best = (0..16).map(|bits| score(tree(bits))).min().unwrap();
+        assert_eq!(score(chosen), best);
+        assert!(score(tree(0)) > best);
+        let root = report["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["pc"] == 0)
+            .unwrap();
+        assert_eq!(root["selected"], "inverted");
+        assert_eq!(root["alternatives"]["inverted"], serde_json::json!(best));
     }
 
     #[test]

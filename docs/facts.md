@@ -155,9 +155,24 @@ With `globals` and `basis`, for three published stories:
 
 On ordinary p-code, [adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. [ZIL recovery](pcode.md#zil-recovery) uses a private format 1.3 file with additional control flow and direct call arities. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
 
+Each source may also carry a `span` and a `demand` mask. The span gives inclusive first and last possible word starts (`low` and `high`), the byte stride `step` (zero for a singleton) and `width` in bytes. The reader checks that the site address belongs to each supplied span. Demands on the read's SSA result use bits 1 for routine, 2 for text, 4 for table and 8 for numeric. Demands include uses through calls, returns and copies.
+
+Each conflict records all applicable `reasons`. Older files may omit this array and the source details.
+
+| Reason | Condition |
+|---|---|
+| `blocked` | An independently observable byte, write, alias or reserved word prevents relocation. |
+| `numeric` | A numeric use reads at least one byte of this word. |
+| `overlap` | Another address-bearing word starts one byte away. |
+| `mixed_roles` | More than one address interpretation reaches this site. |
+| `unknown_output` | The forward solver has no constraint on a read result. |
+| `excluded_word` | The initializer value falls outside a solved read result. |
+
 The basis for a relocation includes the assumptions of the entire solve because other accesses must also stay disjoint. A proven dispatch target alone does not justify replacing a word. Unbounded aliases, writes, mixed numeric uses and overlapping reads can prevent recovery. Where the analysis finds no role, the writer uses its local inference. `Facts::initializers()` yields each initializer and its resolved basis.
 
 ZIL recovery generates its own facts for the story. The reader checks story identity, original words and operation references. The writer checks routine coverage and reachable source instructions, including shared tails. A relocation requires a known destination, a proven role under the standard LEGAL and FOUND conditions and no open instructions or unknown extensions. See `roles.sites` in the metrics for the original choice, candidate, provenance and status at each site.
+
+In `metrics.json`, `roles.reason_counts` counts sites per reason. A single site may contribute to several reasons. Each entry in `roles.sites` records the printable `forms` at that location and the key `selected` by the writer. The available keys are `original`, `numeric`, `routine`, `text` and `table`. When two keys print the same text, the report prefers the more specific key over `original`. A site outside a supported initializer has no forms and a null selection. Availability only means the writer can construct that spelling. The proof requirements still apply to ordinary emission. A [roundtrip](roundtrip.md) experiment can select a different form by key for a specific story and address. Adjacent word overrides and unavailable forms are rejected.
 
 Proven indirect dispatches also supply the maximum number of arguments observed at call sites for each possible target. The writer can extend the optional parameter list when callers supply more arguments than the original locals. It keeps the indirect call and its argument evaluations intact. Timed input callbacks supply no arguments. See `roles.arity` in the metrics report.
 

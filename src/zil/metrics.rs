@@ -29,16 +29,17 @@ pub(super) struct Metrics {
     pub decisions_per_branch: Option<f64>,
 }
 
+pub(crate) fn ratio(numerator: f64, denominator: usize) -> Option<f64> {
+    std::num::NonZeroUsize::new(denominator).map(|n| numerator / n.get() as f64)
+}
+
 impl Metrics {
     pub fn finish(&mut self) {
-        self.unnamed_per_100 =
-            (self.operands != 0).then(|| 100. * self.unnamed as f64 / self.operands as f64);
-        self.added_per_variable =
-            (self.variables != 0).then(|| self.added_variables as f64 / self.variables as f64);
+        self.unnamed_per_100 = ratio(100. * self.unnamed as f64, self.operands);
+        self.added_per_variable = ratio(self.added_variables as f64, self.variables);
         self.cyclomatic = self.decisions + 1;
         self.forms_per_instruction = self.forms as f64 / self.instructions as f64;
-        self.decisions_per_branch =
-            (self.branches != 0).then(|| self.decisions as f64 / self.branches as f64);
+        self.decisions_per_branch = ratio(self.decisions as f64, self.branches);
     }
 
     // A leaf may contain nested expressions and escaped string literals.

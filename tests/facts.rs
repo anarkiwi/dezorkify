@@ -430,7 +430,17 @@ fn evidence_identifies_a_word_and_a_live_read() {
     let (site, needs) = facts.initializers().next().unwrap();
     assert_eq!(site.role, dezorkify::Role::Routine);
     assert_eq!(needs.unwrap().assumptions, ["BOUNDS"]);
+    assert!(site.reasons.is_empty() && site.sources[0].span.is_none());
+    file["roles"][0]["reasons"] = json!([]);
+    file["roles"][0]["sources"][0]["span"] = json!({"low":62,"high":66,"step":2,"width":2});
+    assert!(read(&file).is_ok());
     for (field, bad) in [
+        ("/reasons", json!(["overlap"])),
+        ("/sources/0/span/low", json!(65)),
+        ("/sources/0/span/high", json!(63)),
+        ("/sources/0/span/width", json!(1)),
+        ("/sources/0/span/step", json!(3)),
+        ("/sources/0/span/step", json!(0)),
         ("/address", json!(u32::MAX)),
         ("/word", json!(word ^ 1)),
         ("/needs", json!(3)),

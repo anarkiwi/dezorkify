@@ -366,7 +366,8 @@ public:
 
 struct Reads {
   unsigned roles = 0;
-  SmallVector<Operation *, 1> sources;
+  bool unknownOutput = false, excludedWord = false;
+  SmallVector<z::Roles::Read, 1> sources;
 };
 
 } // namespace
@@ -404,10 +405,11 @@ z::Roles::Roles(ModuleOp module, AnalysisManager &manager) {
   };
   DenseMap<int, Reads> reads;
   auto blocked = solution.memory.blocked;
+  llvm::BitVector numeric(blocked.size());
   for (auto &[op, span] : solution.memory.words) {
     unsigned mask = requirements.get(op->getResult(0));
     if (mask & Numeric)
-      span.mark(blocked);
+      span.mark(numeric);
     if (!(mask & Address))
       continue;
     auto out = solution.get<ArrayAttr>(op, "z.out");
@@ -420,24 +422,45 @@ z::Roles::Roles(ModuleOp module, AnalysisManager &manager) {
       }
       auto &entry = reads[at];
       entry.roles |= mask;
-      if (!out || isa<UnitAttr>(out[0]) || !z::contains(out[0], int16_t(value)))
-        entry.roles |= Numeric;
-      if (entry.sources.empty() || entry.sources.back() != op)
-        entry.sources.push_back(op);
+      if (!out || isa<UnitAttr>(out[0]))
+        entry.unknownOutput = true;
+      else if (!z::contains(out[0], int16_t(value)))
+        entry.excludedWord = true;
+      if (entry.sources.empty() || entry.sources.back().op != op ||
+          entry.sources.back().span.key() != span.key())
+        entry.sources.push_back({op, span, mask});
     }
   }
   for (auto &[at, uses] : reads) {
-    StringRef role = "conflict";
-    if (!blocked[at] && !blocked[at + 1] && !reads.count(at - 1) &&
-        !reads.count(at + 1)) {
-      if (uses.roles == Routine)
-        role = "routine";
-      if (uses.roles == Text)
-        role = "text";
-      if (uses.roles == Table)
-        role = "table";
+    Word &item = words[at];
+    item.value = word(at);
+    item.sources = std::move(uses.sources);
+    if (blocked[at] || blocked[at + 1])
+      item.reasons.push_back("blocked");
+    if (numeric[at] || numeric[at + 1])
+      item.reasons.push_back("numeric");
+    if (reads.count(at - 1) || reads.count(at + 1))
+      item.reasons.push_back("overlap");
+    if (uses.unknownOutput)
+      item.reasons.push_back("unknown_output");
+    if (uses.excludedWord)
+      item.reasons.push_back("excluded_word");
+    switch (uses.roles & Address) {
+    case Routine:
+      item.role = "routine";
+      break;
+    case Text:
+      item.role = "text";
+      break;
+    case Table:
+      item.role = "table";
+      break;
+    default:
+      item.reasons.push_back("mixed_roles");
     }
-    conflicts += role == "conflict";
-    words[at] = {word(at), role, std::move(uses.sources)};
+    if (!item.reasons.empty()) {
+      item.role = "conflict";
+      ++conflicts;
+    }
   }
 }

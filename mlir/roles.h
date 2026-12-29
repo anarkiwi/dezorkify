@@ -3,6 +3,7 @@
 #ifndef Z_ROLES_H
 #define Z_ROLES_H
 
+#include "access.h"
 #include "mlir/IR/BuiltinOps.h"
 #include <map>
 
@@ -14,10 +15,16 @@ namespace z {
 /// A module analysis of the solved SSA program. A role describes an
 /// initializer at one byte address, not all occurrences of its value.
 struct Roles {
+  struct Read {
+    mlir::Operation *op;
+    Span span;
+    unsigned demand;
+  };
   struct Word {
     unsigned value;
     llvm::StringRef role;
-    llvm::SmallVector<mlir::Operation *, 1> sources;
+    llvm::SmallVector<Read, 1> sources;
+    llvm::SmallVector<llvm::StringRef, 2> reasons;
   };
 
   Roles(mlir::ModuleOp module, mlir::AnalysisManager &manager);

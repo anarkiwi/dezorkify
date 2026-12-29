@@ -510,9 +510,20 @@ void Writer::write(json::OStream &to) {
             to.attribute("word", entry.second.value);
             to.attribute("role", entry.second.role);
             to.attribute("needs", roleNeeds);
+            to.attributeArray("reasons", [&] {
+              for (StringRef reason : entry.second.reasons)
+                to.value(reason);
+            });
             to.attributeArray("sources", [&] {
-              for (Operation *op : entry.second.sources)
+              for (const auto &[op, span, demand] : entry.second.sources)
                 to.object([&] {
+                  to.attribute("demand", demand);
+                  to.attributeObject("span", [&] {
+                    to.attribute("low", span.low);
+                    to.attribute("high", span.high);
+                    to.attribute("step", span.step);
+                    to.attribute("width", span.width);
+                  });
                   const Source &source = sources.at(op);
                   if (source.routine)
                     to.attribute("routine", *source.routine);

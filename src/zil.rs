@@ -7,6 +7,7 @@ mod inform;
 mod lalr;
 pub(crate) mod metrics;
 pub(crate) mod packing;
+mod planner;
 mod recovery;
 mod types;
 mod v6;
@@ -274,7 +275,13 @@ impl Writer<'_> {
         (n as i16).to_string()
     }
 
-    fn literal(&self, line: &Line, i: usize, x: Operand) -> Option<String> {
+    fn literal(
+        &self,
+        plan: &mut planner::Plan,
+        line: &Line,
+        i: usize,
+        x: Operand,
+    ) -> Option<String> {
         let n = x.constant()?;
         // ZILF sorts the string pool, so the empty string is its lower bound.
         if i == 2 && self.found.string_bounds.contains(&line.insn.pc) {
@@ -291,7 +298,7 @@ impl Writer<'_> {
         }
         let kind = self.found.types.literals.get(&(line.insn.pc, i))?;
         let v3 = self.story.layout().version == 3;
-        match kind {
+        let name = match kind {
             Kind::Object => self
                 .objects
                 .get(usize::from(n.checked_sub(1)?))
@@ -307,10 +314,16 @@ impl Writer<'_> {
                 .filter(|s| !s.starts_with('"'))
                 .map(|s| format!(",{s}")),
             _ => None,
-        }
+        }?;
+        Some(plan.literal(line.insn, i, *kind, n, name))
     }
 
-    fn form(&self, line: &Line, mut stack: Vec<String>) -> Result<Form, String> {
+    fn form(
+        &self,
+        plan: &mut planner::Plan,
+        line: &Line,
+        mut stack: Vec<String>,
+    ) -> Result<Form, String> {
         use Op::*;
         let ins = line.insn;
         let op = ins.op;
@@ -331,7 +344,7 @@ impl Writer<'_> {
             .map(|(i, &x)| {
                 if x == Operand::Variable(0) {
                     pop()
-                } else if let Some(s) = self.literal(line, i, x) {
+                } else if let Some(s) = self.literal(plan, line, i, x) {
                     s
                 } else {
                     self.operand(op, i, x)
@@ -491,7 +504,7 @@ impl Writer<'_> {
         Ok(Form::Expr(expr))
     }
 
-    fn forms(&self, r: &Routine) -> Result<Vec<String>, String> {
+    fn forms(&self, plan: &mut planner::Plan, r: &Routine) -> Result<Vec<String>, String> {
         let mut targets = BTreeSet::new();
         for l in &r.code {
             if l.insn.op == Op::Jump {
@@ -539,17 +552,13 @@ impl Writer<'_> {
                     | Op::Push
             );
             if reads > 0 {
-                // A folded call after a global operand would read the global
-                // before the call and force ZILF to save it in a temporary.
-                let global_first = ins
-                    .operands()
-                    .iter()
-                    .take_while(|&&v| v != Operand::Variable(0))
-                    .any(|v| matches!(v, Operand::Variable(16..)));
                 if reads <= pending.len()
-                    && ins.op != Op::Pop
-                    && ((reads == 1 && !global_first)
-                        || pending[pending.len() - reads..].iter().all(|x| x.2))
+                    && plan.inline(
+                        ins,
+                        reads,
+                        pending[pending.len() - reads..].iter().all(|x| x.2),
+                        r.locals.len(),
+                    )
                 {
                     for (i, value, safe) in pending.drain(pending.len() - reads..) {
                         forms[i] = String::new();
@@ -596,7 +605,7 @@ impl Writer<'_> {
             {
                 Form::Expr(format!("<BTST 0 .L{v}>"))
             } else {
-                self.form(l, stack)?
+                self.form(plan, l, stack)?
             };
             let value = match value {
                 Form::Tell(part) => {
@@ -724,7 +733,7 @@ pub(crate) fn write(
         return Err("disassembly belongs to another story".into());
     }
     let facts = crate::mlir::recover(story, found)?;
-    emit(story, found, experimental_inform, &facts)
+    emit(story, found, experimental_inform, &facts, &BTreeMap::new())
 }
 
 pub(crate) fn emit(
@@ -732,9 +741,10 @@ pub(crate) fn emit(
     found: &Disassembly,
     experimental_inform: bool,
     facts: &crate::Facts,
+    overrides: &BTreeMap<u32, String>,
 ) -> Result<(String, serde_json::Value), String> {
     let mut rows = Vec::new();
-    let mut evidence = evidence::Evidence::new(facts, found)?;
+    let mut evidence = evidence::Evidence::new(facts, found, overrides)?;
     let mut dictionary = story.dictionary().map_err(|e| e.to_string())?;
     let mut symbols = Symbols::new(story, found)?;
     symbols.types = types::Types::read(symbols.code, facts)?;
@@ -813,12 +823,7 @@ pub(crate) fn emit(
     if let Some(g) = &writer.grammar {
         out.push_str(&g.syntax);
     }
-    // Surplus arguments are evaluated and count for CHECK_ARG_COUNT.
-    let mut arity = facts.arities.clone();
-    for (&at, &extra) in &evidence.arity {
-        let count = arity.entry(at).or_default();
-        *count = (*count).max(extra);
-    }
+    let mut plan = planner::Plan::default();
     let mut shared = 0;
     let lines: BTreeMap<_, _> = symbols
         .code
@@ -829,7 +834,8 @@ pub(crate) fn emit(
         let graph = &facts.flow[&original.address];
         let r = &flow::routine(original, graph, &lines, &mut shared)?;
         let entry = r.entry == found.initial_pc;
-        let callable = entry && r.address.is_some_and(|at| arity.contains_key(&at));
+        let (slots, called) = plan.signature(r, &facts.arities, &evidence.arity);
+        let callable = entry && called;
         if callable {
             writeln!(
                 out,
@@ -845,23 +851,6 @@ pub(crate) fn emit(
             format!("R{:X}", r.address.unwrap_or(r.entry))
         };
         write!(out, "\n<ROUTINE {name} (").unwrap();
-        let mut slots = r.locals.len();
-        if let Some(address) = r.address {
-            slots = slots.max(arity.get(&address).copied().unwrap_or_default());
-            for line in &r.code {
-                if line.insn.op == Op::CheckArgCount {
-                    let checked = line
-                        .insn
-                        .operands()
-                        .first()
-                        .and_then(|op| op.constant())
-                        .unwrap_or(7);
-                    if checked <= 7 {
-                        slots = slots.max(usize::from(checked));
-                    }
-                }
-            }
-        }
         if slots != 0 {
             out.push_str("\"OPT\"");
             for i in 0..slots {
@@ -875,8 +864,8 @@ pub(crate) fn emit(
                 }
             }
         }
-        let (body, mut row) =
-            flow::measure(r, &writer.forms(r)?, graph).map_err(|e| format!("{name}: {e}"))?;
+        let (body, mut row) = flow::measure(r, &writer.forms(&mut plan, r)?, graph, &mut plan)
+            .map_err(|e| format!("{name}: {e}"))?;
         row.variables = r.locals.len();
         row.added_variables += slots - r.locals.len();
         for l in &r.code {
@@ -928,7 +917,8 @@ pub(crate) fn emit(
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
     report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions - shared);
     report["coverage"]["shared_instructions"] = serde_json::json!(shared);
-    report["roles"] = evidence.report();
+    report["roles"] = evidence.report(story, &symbols)?;
+    report["planner"] = plan.report();
     Ok((out, report))
 }
 

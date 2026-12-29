@@ -12,14 +12,36 @@ struct Site<'a> {
     proven: bool,
 }
 
+impl Site<'_> {
+    fn form(&self, story: &Story, found: &Symbols<'_>, key: &str) -> Option<String> {
+        let n = self.init.word;
+        match key {
+            "original" => self.original.clone(),
+            "numeric" => Some(n.to_string()),
+            "routine" if n != 0 => symbol(story, found, n).filter(|s| s.starts_with('R')),
+            "text" if n != 0 && found.strings.contains(&n) => story
+                .text(story.layout().string(n))
+                .ok()
+                .map(|(s, _)| quote(&s)),
+            "table" if found.tables.contains(&u32::from(n)) => Some(format!("T{n:X}")),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Evidence<'a> {
     sites: BTreeMap<u32, Site<'a>>,
     uncovered: usize,
+    overrides: &'a BTreeMap<u32, String>,
     pub arity: BTreeMap<u32, usize>,
 }
 
 impl<'a> Evidence<'a> {
-    pub fn new(facts: &'a Facts, found: &Disassembly) -> Result<Self, String> {
+    pub fn new(
+        facts: &'a Facts,
+        found: &Disassembly,
+        overrides: &'a BTreeMap<u32, String>,
+    ) -> Result<Self, String> {
         let arity = facts.checked_arities(found)?;
         let mut sites = BTreeMap::new();
         for (init, needs) in facts.initializers() {
@@ -34,8 +56,17 @@ impl<'a> Evidence<'a> {
                 },
             );
         }
+        for &at in overrides.keys() {
+            if !sites.contains_key(&at) {
+                return Err(format!("unknown initializer at {at:x}"));
+            }
+            if overrides.contains_key(&(at + 1)) {
+                return Err(format!("overlapping initializer choices at {at:x}"));
+            }
+        }
         Ok(Self {
             sites,
+            overrides,
             arity,
             uncovered: 0,
         })
@@ -52,18 +83,17 @@ impl<'a> Evidence<'a> {
             self.uncovered += 1;
             return original;
         };
-        let n = site.init.word;
-        let choice = match site.init.role {
-            Role::Routine if n != 0 => symbol(story, found, n).filter(|s| s.starts_with('R')),
-            Role::Text if n != 0 && found.strings.contains(&n) => story
-                .text(story.layout().string(n))
-                .ok()
-                .map(|(s, _)| quote(&s)),
-            Role::Table if found.tables.contains(&u32::from(n)) => Some(format!("T{n:X}")),
-            _ => None,
-        };
         site.original = Some(original.clone());
-        site.candidate = choice;
+        let key = match site.init.role {
+            Role::Routine => "routine",
+            Role::Text => "text",
+            Role::Table => "table",
+            Role::Conflict => "",
+        };
+        site.candidate = site.form(story, found, key);
+        if let Some(key) = self.overrides.get(&address) {
+            return site.form(story, found, key).unwrap_or(original);
+        }
         if site.proven
             && let Some(ref name) = site.candidate
         {
@@ -112,7 +142,8 @@ impl<'a> Evidence<'a> {
         Some(body)
     }
 
-    pub fn report(&self) -> Value {
+    pub fn report(&self, story: &Story, found: &Symbols<'_>) -> Result<Value, String> {
+        let mut reasons = BTreeMap::<&str, usize>::new();
         let mut counts = BTreeMap::<&str, usize>::new();
         let mut sites = vec![];
         for site in self.sites.values() {
@@ -126,19 +157,53 @@ impl<'a> Evidence<'a> {
                 "proven"
             };
             *counts.entry(status).or_default() += 1;
-            let differs = site.original.is_some()
+            for reason in &site.init.reasons {
+                *reasons.entry(reason).or_default() += 1;
+            }
+            let address = site.init.address;
+            let mut forms = BTreeMap::new();
+            if site.original.is_some() {
+                for key in ["original", "numeric", "routine", "text", "table"] {
+                    if let Some(form) = site.form(story, found, key) {
+                        forms.insert(key, form);
+                    }
+                }
+            }
+            let selected =
+                if let Some(key) = self.overrides.get(&address) {
+                    Some(forms.get(key.as_str()).ok_or_else(|| {
+                        format!("unavailable initializer form {key} at {address:x}")
+                    })?)
+                } else if site.proven && site.candidate.is_some() {
+                    site.candidate.as_ref()
+                } else {
+                    site.original.as_ref()
+                };
+            if site.original.is_some()
                 && site.candidate.is_some()
-                && site.original != site.candidate;
-            if differs {
+                && site.original != site.candidate
+            {
                 *counts.entry("disagreements").or_default() += 1;
             }
-            if differs && site.proven {
+            if selected != site.original.as_ref() {
                 *counts.entry("changed").or_default() += 1;
             }
-            sites.push(json!({"address":site.init.address,"word":site.init.word,"role":site.init.role,"sources":site.init.sources,"needs":site.needs,"status":status,"original":site.original,"candidate":site.candidate}));
+            let selected = selected.map(|text| {
+                forms
+                    .iter()
+                    .find(|(key, value)| **key != "original" && *value == text)
+                    .map_or("original", |(&key, _)| key)
+            });
+            sites.push(json!({
+                "address": address, "word": site.init.word, "role": site.init.role,
+                "sources": site.init.sources, "reasons": site.init.reasons,
+                "needs": site.needs, "status": status,
+                "original": site.original, "candidate": site.candidate,
+                "forms": forms, "selected": selected
+            }));
         }
         counts.insert("uncovered", self.uncovered);
         counts.insert("indirect_signatures", self.arity.len());
-        json!({"counts":counts,"sites":sites,"arity":self.arity})
+        Ok(json!({"counts":counts,"reason_counts":reasons,"sites":sites,"arity":self.arity}))
     }
 }
