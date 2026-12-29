@@ -230,6 +230,7 @@ enum Stmt<'a> {
 #[derive(Default)]
 struct Tree<'a> {
     blocks: Vec<Vec<Stmt<'a>>>,
+    idiomatic: bool,
 }
 
 enum Line {
@@ -241,25 +242,56 @@ enum Line {
     Arm(String),
 }
 
-fn predicate(tests: Vec<(bool, String)>, invert: bool) -> String {
+/// Only branch tests consume truth alone. Keep a zero test on literal
+/// operands, whose compile-time truth can differ from a runtime word.
+fn predicate(mut form: &str, mut negative: bool, idiomatic: bool) -> (&str, Option<&'static str>) {
+    let mut wrapper = "NOT";
+    if idiomatic {
+        while let Some(inner) = form.strip_suffix('>') {
+            if let Some(arg) = inner.strip_prefix("<NOT ") {
+                form = arg;
+            } else if let Some(arg) = inner.strip_prefix("<ZERO? ")
+                && arg.starts_with(['.', ',', '<'])
+            {
+                form = arg;
+                wrapper = "ZERO?";
+            } else {
+                break;
+            }
+            negative = !negative;
+        }
+    }
+    (form, negative.then_some(wrapper))
+}
+
+fn condition(
+    tests: Vec<(bool, String)>,
+    invert: bool,
+    idiomatic: bool,
+    conjunction: bool,
+) -> String {
     let many = tests.len() > 1;
+    let group = many && !(idiomatic && conjunction && invert);
     let mut out = String::new();
-    if many {
+    if group {
         out.push_str(if invert { "<AND" } else { "<OR" });
     }
     for (when, form) in tests {
-        if many {
+        if !out.is_empty() {
             out.push(' ');
         }
-        if when == invert {
-            out.push_str("<NOT ");
-            out.push_str(&form);
+        let (term, wrapper) = predicate(&form, when == invert, idiomatic);
+        if let Some(op) = wrapper {
+            out.push('<');
+            out.push_str(op);
+            out.push(' ');
+            out.push_str(term);
             out.push('>');
         } else {
-            out.push_str(&form);
+            out.push_str(term);
         }
     }
-    if many {
+    if group {
         out.push('>');
     }
     out
@@ -272,7 +304,8 @@ struct Shape {
     tests: usize,
     wrappers: usize,
     nesting: usize,
-    negations: usize,
+    ladder_inversions: usize,
+    predicate_forms: usize,
     single: bool,
     guard: bool,
 }
@@ -282,15 +315,23 @@ impl Shape {
         self.tests += child.tests;
         self.wrappers += child.wrappers;
         self.nesting += child.nesting;
-        self.negations += child.negations;
+        self.ladder_inversions += child.ladder_inversions;
+        self.predicate_forms += child.predicate_forms;
     }
 
-    fn condition(count: usize, negatives: usize, yes: Self, no: Option<Self>) -> Self {
+    fn condition(count: usize, forms: usize, negated: usize, yes: Self, no: Option<Self>) -> Self {
         let mut shape = Self {
             tests: count,
             wrappers: 1,
             nesting: count,
-            negations: negatives,
+            // When either child can extend the ladder, preserve edge polarity
+            // before considering local expression savings.
+            ladder_inversions: if yes.single && no.is_some_and(|arm| arm.single) {
+                negated
+            } else {
+                0
+            },
+            predicate_forms: forms,
             ..Default::default()
         };
         for (child, merged) in [
@@ -307,8 +348,13 @@ impl Shape {
         shape
     }
 
-    fn cost(self) -> [usize; 3] {
-        [self.wrappers, self.nesting, self.negations]
+    fn cost(self) -> [usize; 4] {
+        [
+            self.wrappers,
+            self.nesting,
+            self.ladder_inversions,
+            self.predicate_forms,
+        ]
     }
 }
 
@@ -478,20 +524,27 @@ impl<'a> Tree<'a> {
                         no,
                     } => {
                         let count = tests.len();
-                        let negatives = tests.iter().filter(|(when, _)| when == invert).count();
+                        let negated = tests.iter().filter(|(when, _)| when == invert).count();
+                        let forms = tests
+                            .iter()
+                            .filter(|(when, form)| {
+                                predicate(form, when == invert, self.idiomatic).1.is_some()
+                            })
+                            .count();
                         let a = best[*yes];
                         let b = no.map(|other| best[other]);
-                        let direct = Shape::condition(count, negatives, a, b);
+                        let direct = Shape::condition(count, forms, negated, a, b);
                         if let Some(other) = no
-                            && (a.single || best[*other].single)
+                            && (self.idiomatic || a.single || best[*other].single)
                         {
                             let b = best[*other];
-                            let reverse = Shape::condition(count, count - negatives, b, Some(a));
+                            let reverse =
+                                Shape::condition(count, count - forms, count - negated, b, Some(a));
                             if plan.choose(
                                 *pc,
                                 "branch",
                                 serde_json::json!({
-                                    "tests":count,"negated":negatives,
+                                    "tests":count,"negated":negated,"predicate_forms":forms,
                                     "yes_single":a.single,"no_single":b.single,
                                     "yes_tests":a.tests,"no_tests":b.tests,
                                 }),
@@ -522,7 +575,9 @@ impl<'a> Tree<'a> {
             ..
         } = stmt
         {
-            let mut test = predicate(tests, invert);
+            let conjunction = no.is_none()
+                && matches!(self.blocks[yes].as_slice(), [Stmt::Cond { no: None, .. }]);
+            let mut test = condition(tests, invert, self.idiomatic, conjunction);
             if no.is_none() {
                 // With no fallback both failed tests have the same continuation.
                 let mut chain = String::new();
@@ -537,7 +592,7 @@ impl<'a> Tree<'a> {
                         unreachable!()
                     };
                     chain.push(' ');
-                    chain.push_str(&predicate(tests, invert));
+                    chain.push_str(&condition(tests, invert, self.idiomatic, true));
                     yes = inner;
                 }
                 if !chain.is_empty() {
@@ -645,7 +700,10 @@ pub(super) fn measure(
         ..Default::default()
     };
     let mut steps = vec![Step::Tree(0, g.order.len())];
-    let mut tree = Tree::default();
+    let mut tree = Tree {
+        idiomatic: terminal_ladders,
+        ..Default::default()
+    };
     let mut exits = Vec::new();
     let mut block = tree.block();
     let mut exit = false;
@@ -966,12 +1024,15 @@ mod tests {
                     }]
                 })
                 .collect();
-            Tree { blocks }
+            Tree {
+                blocks,
+                idiomatic: true,
+            }
         };
         let score = |mut tree: Tree<'_>| {
             let mut lines = vec![Line::Block(0)];
             let mut depth = 0;
-            let mut score = [0; 3];
+            let mut score = [0; 4];
             while let Some(line) = lines.pop() {
                 match line {
                     Line::Block(id) => {
@@ -984,7 +1045,8 @@ mod tests {
                             score[0] += 1;
                         }
                         score[1] += depth * test.matches("<TEST-").count();
-                        score[2] += test.matches("<NOT ").count();
+                        score[2] += usize::from(test.contains("<NOT <TEST-0>"));
+                        score[3] += test.matches("<NOT ").count();
                     }
                     _ => {}
                 }
@@ -1009,13 +1071,40 @@ mod tests {
     }
 
     #[test]
+    fn truth_tests_preserve_evaluation_order() {
+        let tests = [
+            (true, "<ZERO? ,PRSO>"),
+            (true, "<ZERO? <SET L1 <POP>>>"),
+            (true, "<NOT <G? .L1 0>>"),
+            (false, "<ZERO? 0>"),
+        ];
+        let terms = || tests.map(|(when, expr)| (when, expr.to_owned())).to_vec();
+        assert_eq!(
+            condition(terms(), true, true, false),
+            "<AND ,PRSO <SET L1 <POP>> <G? .L1 0> <ZERO? 0>>"
+        );
+        assert_eq!(
+            condition(terms(), false, true, true),
+            "<OR <ZERO? ,PRSO> <ZERO? <SET L1 <POP>>> <NOT <G? .L1 0>> <NOT <ZERO? 0>>>"
+        );
+        assert_eq!(
+            condition(terms(), true, true, true),
+            ",PRSO <SET L1 <POP>> <G? .L1 0> <ZERO? 0>"
+        );
+        assert_eq!(
+            condition(terms(), true, false, true),
+            "<AND <NOT <ZERO? ,PRSO>> <NOT <ZERO? <SET L1 <POP>>>> <NOT <NOT <G? .L1 0>>> <ZERO? 0>>"
+        );
+    }
+
+    #[test]
     fn diamond() {
         let result = body(
             &[0x90, 0, 0xc6, 0xbb, 0x8c, 0, 3, 0xbb, 0xb0],
             &["<ZERO? .X>", "<A>", "", "<B>", "<RTRUE>"],
         )
         .unwrap();
-        assert_eq!(result, "<COND (<ZERO? .X>\n  <B>\n) (T\n  <A>)>\n<RTRUE>");
+        assert_eq!(result, "<COND (.X\n  <A>\n) (T\n  <B>)>\n<RTRUE>");
     }
 
     #[test]
@@ -1027,7 +1116,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result,
-            "<PROG DONE ()\n  <REPEAT ()\n    <COND (<NOT <ZERO? .X>>\n      <RETURN>)>>\n  <RETURN 4 .DONE>>"
+            "<PROG DONE ()\n  <REPEAT ()\n    <COND (.X\n      <RETURN>)>>\n  <RETURN 4 .DONE>>"
         );
     }
 
@@ -1134,7 +1223,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (m.cognitive, m.depth, m.forms, m.instructions),
-            (3, 2, 7, 3)
+            (3, 2, 5, 3)
         );
     }
 
@@ -1150,7 +1239,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 result,
-                format!("<COND ({first}\n  <X>\n) (<NOT <B>>\n  <Z>\n) (T\n  <Y>)>\n<RTRUE>")
+                format!("<COND ({first}\n  <X>\n) (<B>\n  <Y>\n) (T\n  <Z>)>\n<RTRUE>")
             );
             assert_eq!((m.depth, m.cognitive, m.decisions), (1, 3, 2));
         }
