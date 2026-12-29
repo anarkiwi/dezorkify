@@ -260,6 +260,7 @@ Cycles::Cycles(ModuleOp module,
   char result, thrown, root, stored, read;
   // What is in the table at a constant address.
   std::map<uint64_t, char> tables;
+  SymbolTable symbols(module);
   // What a routine returns.
   auto of = [&](func::FuncOp function) {
     return node(function.getAsOpaquePointer());
@@ -306,7 +307,7 @@ Cycles::Cycles(ModuleOp module,
       for (Value value : op->getResults())
         node(&root)->next.push_back(node(value));
       if (auto call = dyn_cast<func::CallOp>(op)) {
-        auto callee = module.lookupSymbol<func::FuncOp>(call.getCallee());
+        auto callee = symbols.lookup<func::FuncOp>(call.getCallee());
         for (auto [from, to] :
              llvm::zip(call.getOperands(), callee.getArguments()))
           node(from)->far.push_back(node(to));
@@ -429,24 +430,26 @@ Cycles::Cycles(ModuleOp module,
   for (auto &[node, next] : whole)
     node->next = std::move(next);
 
-  // A value that depends on the cycle grows with it, and is no bound of it. A
-  // cycle depends on what flows to it and on the values that bound it.
-  llvm::DenseMap<Limits *, SmallVector<Node *, 0>> together;
-  for (auto &[key, node] : nodes)
-    if (node->cycle && !node->cycle->values.empty())
-      together[node->cycle].push_back(node.get());
-  for (auto &[limits, members] : together)
+  // Members sharing limits are already strongly connected. Adding one
+  // edge per bound back to their representative makes a dependent bound
+  // part of that same component.
+  llvm::DenseMap<Limits *, Node *> representatives;
+  for (auto &[key, member] : nodes)
+    if (member->cycle && !member->cycle->values.empty())
+      representatives.try_emplace(member->cycle, member.get());
+  for (auto [limits, member] : representatives)
     for (Value value : limits->values)
-      node(value)->next.append(members.begin(), members.end());
-  for (auto &[limits, work] : together) {
-    llvm::DenseSet<Node *> reached(work.begin(), work.end());
-    while (!work.empty())
-      for (Node *to : work.pop_back_val()->next)
-        if (reached.insert(to).second)
-          work.push_back(to);
-    llvm::erase_if(limits->values,
-                   [&](Value value) { return reached.contains(node(value)); });
-  }
+      node(value)->next.push_back(member);
+  if (representatives.empty())
+    return;
+  llvm::DenseMap<Node *, Node *> component;
+  for (auto part = llvm::scc_begin(node(&root)); !part.isAtEnd(); ++part)
+    for (Node *member : *part)
+      component[member] = part->front();
+  for (auto [limits, member] : representatives)
+    llvm::erase_if(limits->values, [&](Value value) {
+      return component.lookup(node(value)) == component.lookup(member);
+    });
 }
 
 /// Pass the bounds of constants and operations on to all copies.
@@ -642,6 +645,8 @@ struct Structure {
 
   DominanceInfo &dominance;
   z::Equals equals;
+  /// Widening limits depend on the IR and constant operands alone.
+  std::optional<Cycles> cycles;
   DenseMap<Block *, z::Loop> loops;
 };
 
@@ -650,7 +655,7 @@ public:
   /// Those of `strays` have versions from the start, and others are added.
   /// `limits` has the ends of tables from a completed run.
   Analyzer(ModuleOp module, const Options &options, const Strays &strays,
-           const z::Ends *limits, const Structure &structure);
+           const z::Ends *limits, Structure &structure);
 
   /// Find all that holds.
   LogicalResult solve();
@@ -975,7 +980,7 @@ private:
   z::Sets sets;
   std::optional<z::Objects> objects;
   DominanceInfo &dominance;
-  std::unique_ptr<Cycles> cycles;
+  std::optional<Cycles> &cycles;
   /// A store uses the field values at its dominating load. The partition
   /// can grow even when the union of all the fields stays the same.
   struct Partition : Tracked {
@@ -1085,10 +1090,10 @@ private:
 
 Analyzer::Analyzer(ModuleOp module, const Options &options,
                    const Strays &strays, const z::Ends *limits,
-                   const Structure &structure)
+                   Structure &structure)
     : State(strays), module(module), options(options), limits(limits),
-      dominance(structure.dominance), equals(structure.equals),
-      loops(structure.loops) {
+      dominance(structure.dominance), cycles(structure.cycles),
+      equals(structure.equals), loops(structure.loops) {
   auto number = [&](StringRef name, int otherwise) {
     auto attr = module->getAttrOfType<IntegerAttr>(name);
     return attr ? int(attr.getInt()) : otherwise;
@@ -1283,9 +1288,10 @@ bool State::knows(const State &other) const {
 LogicalResult Analyzer::initialize() {
   if (functions.empty())
     return module.emitError("the analysis needs a module with functions");
-  cycles = std::make_unique<Cycles>(
-      module, [&](Operation *op) { return globalOf(op); },
-      [&](Operation *op) { return resultOf(op); });
+  if (!cycles)
+    cycles.emplace(
+        module, [&](Operation *op) { return globalOf(op); },
+        [&](Operation *op) { return resultOf(op); });
 
   routines.resize(functions.size());
   for (auto [number, routine] : packed)
@@ -1596,8 +1602,19 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
       tests.push_back(std::clamp(number + near, z::Least, z::Most));
   };
   for (unsigned n = 0; n < in.size(); ++n) {
-    if (before[n] && sets.join(before[n], in[n]) != before[n] &&
-        tests.empty()) {
+    // A loop summary already bounds the recurrence across all iterations.
+    if (!before[n] || stateOf(op->getOperand(n)).run) {
+      before[n] = in[n];
+      continue;
+    }
+    Any both = sets.join(before[n], in[n]);
+    if (both == before[n])
+      continue;
+    if (!both->few.empty()) {
+      before[n] = both;
+      continue;
+    }
+    if (tests.empty()) {
       const Limits *all = cycles->limits(op->getResult(0));
       llvm::for_each(all->numbers, bound);
       for (Value value : all->values)
@@ -1618,11 +1635,7 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
       down = in[1]->high > 0;
       up = in[1]->low < 0;
     }
-    // A loop summary already bounds the recurrence across all iterations.
-    if (stateOf(op->getOperand(n)).run)
-      before[n] = in[n];
-    else
-      before[n] = sets.widen(before[n], in[n], limits, down, up);
+    before[n] = sets.widen(before[n], in[n], limits, down, up);
   }
   // The tests that hold here still do after that.
   for (unsigned n = 0; n < in.size(); ++n)
@@ -2993,10 +3006,12 @@ void Analyzer::settle() {
       flow(*edge);
     if (!version->isRead)
       continue;
-    for (Value result : results.lookup(version))
-      give(result, version->value);
-    for (unsigned place : readers.lookup(version))
-      again(place);
+    if (auto it = results.find(version); it != results.end())
+      for (Value result : it->second)
+        give(result, version->value);
+    if (auto it = readers.find(version); it != readers.end())
+      for (unsigned place : it->second)
+        again(place);
   }
 }
 
@@ -4247,7 +4262,7 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
     // run that finds it, so the next one has the places.
     Strays strays;
     const bool cached = getCachedAnalysis<Structure>().has_value();
-    const auto &structure = getAnalysis<Structure>();
+    auto &structure = getAnalysis<Structure>();
     unsigned solves = 0, writes = 0, refinements = 0, rollbacks = 0, visits = 0;
     auto report = llvm::scope_exit([&] {
       if (trace)
