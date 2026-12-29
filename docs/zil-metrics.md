@@ -34,7 +34,7 @@ The control planner works bottom-up after normalizing loop exits. A single condi
 
 `planner.discarded_call_results` lists pairs of routine entry and call PC. `planner.branch_only_results` lists object tests that need no saved stack value. `planner.conditional_values` records routine entry, test PC and consumer PC for inline conditional expressions. `planner.stack_inputs` counts operands linked to producers and operands materialized through stack access. `roles.sites[].authority` identifies the MLIR proof, explicit override or fallback used for each selected initializer. A null value means the writer did not select a form. The separate `uncovered` count includes words with no initializer record.
 
-Stack folding only consumes adjacent values within a straight-line region while preserving effect order and local capacity. Literal alternatives cover known object, property and attribute IDs. Relocatable routine, table and string addresses require separate evidence.
+Stack folding only consumes adjacent values within a straight-line region while preserving effect order and local capacity. Literal alternatives cover known object, action, property and attribute IDs. Relocatable routine, table and string addresses require separate evidence.
 
 ## Cognitive complexity
 

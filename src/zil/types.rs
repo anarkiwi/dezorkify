@@ -8,6 +8,7 @@ pub(super) enum Kind {
     Unknown,
     Number,
     Object,
+    Action,
     Attribute,
     Property,
     Routine,

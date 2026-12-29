@@ -39,6 +39,8 @@ struct Symbols<'a> {
     inform: Option<inform::Parser>,
     lalr: Option<[u32; 2]>,
     types: types::Types,
+    global_names: BTreeMap<u8, &'static str>,
+    handlers: BTreeMap<u32, String>,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
     text_tables: BTreeSet<u32>,
@@ -88,6 +90,35 @@ pub(crate) fn packed_code(
 }
 
 impl<'a> Symbols<'a> {
+    fn routine_name(&self, at: u32) -> String {
+        self.handlers
+            .get(&at)
+            .cloned()
+            .unwrap_or_else(|| format!("R{at:X}"))
+    }
+
+    fn variable(&self, v: u8) -> String {
+        match v {
+            0 => "<POP>".into(),
+            1..=15 => format!(".L{v}"),
+            _ => format!(",{}", self.global(v)),
+        }
+    }
+
+    fn assign(&self, v: u8, value: &str) -> String {
+        match v {
+            0 => format!("<PUSH {value}>"),
+            1..=15 => format!("<SET L{v} {value}>"),
+            _ => format!("<SETG {} {value}>", self.global(v)),
+        }
+    }
+
+    fn global(&self, v: u8) -> String {
+        self.global_names
+            .get(&v)
+            .map_or_else(|| format!("G{}", v - 16), |&name| name.into())
+    }
+
     fn new(story: &Story, found: &'a Disassembly) -> Result<Self, String> {
         let all = &found.routines;
         let layout = story.layout();
@@ -128,6 +159,8 @@ impl<'a> Symbols<'a> {
             inform: None,
             lalr: None,
             types: types::Types::default(),
+            global_names: BTreeMap::new(),
+            handlers: BTreeMap::new(),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
             text_tables: BTreeSet::new(),
@@ -135,6 +168,10 @@ impl<'a> Symbols<'a> {
             experimental_inform: false,
         })
     }
+}
+
+fn routine_symbol(story: &Story, symbols: &Symbols<'_>, n: u16) -> Option<String> {
+    symbol(story, symbols, n).filter(|s| !s.starts_with('"') && s != "GO")
 }
 
 fn symbol(story: &Story, symbols: &Symbols<'_>, n: u16) -> Option<String> {
@@ -146,7 +183,7 @@ fn symbol(story: &Story, symbols: &Symbols<'_>, n: u16) -> Option<String> {
         return Some(if symbols.code[i].entry == symbols.found.initial_pc {
             "GO".into()
         } else {
-            format!("R{at:X}")
+            symbols.routine_name(at)
         });
     }
     if n == 0 || !symbols.strings.contains(&n) {
@@ -156,22 +193,6 @@ fn symbol(story: &Story, symbols: &Symbols<'_>, n: u16) -> Option<String> {
         .text(story.layout().string(n))
         .ok()
         .map(|(s, _)| quote(&s))
-}
-
-fn variable(v: u8) -> String {
-    match v {
-        0 => "<POP>".into(),
-        1..=15 => format!(".L{v}"),
-        _ => format!(",G{}", v - 16),
-    }
-}
-
-fn assign(v: u8, value: &str) -> String {
-    match v {
-        0 => format!("<PUSH {value}>"),
-        1..=15 => format!("<SET L{v} {value}>"),
-        _ => format!("<SETG G{} {value}>", v - 16),
-    }
 }
 
 enum Form {
@@ -203,7 +224,7 @@ impl Writer<'_> {
                     .grammar
                     .as_ref()
                     .and_then(|g| g.table(x))
-                    .map_or_else(|| variable(v), |name| format!(",{name}"));
+                    .map_or_else(|| self.found.variable(v), |name| format!(",{name}"));
             }
             Operand::Small(n) => u16::from(n),
             Operand::Large(n) => n,
@@ -295,6 +316,14 @@ impl Writer<'_> {
                 .is_some_and(|parser| parser.readable.contains(&line.insn.pc))
         {
             return Some("<GET 0 2>".into());
+        }
+        if line.insn.op == Op::Je
+            && let Some(name) = self
+                .grammar
+                .as_ref()
+                .and_then(|g| g.action_name(line.insn.operands(), i, n))
+        {
+            return Some(plan.literal(line.insn, i, Kind::Action, n, format!(",ACT-{name}")));
         }
         let kind = self.found.types.literals.get(&(line.insn.pc, i))?;
         let v3 = self.story.layout().version == 3;
@@ -473,16 +502,20 @@ impl Writer<'_> {
                     .constant()
                     .and_then(|n| u8::try_from(n).ok())
                     .ok_or_else(|| format!("indirect variable at {:x}", ins.pc))?;
-                let old = if v == 0 { pop() } else { variable(v) };
+                let old = if v == 0 {
+                    pop()
+                } else {
+                    self.found.variable(v)
+                };
                 match op {
                     Load if v == 0 => "<VALUE 0>".into(),
                     Load => old,
-                    Store => assign(v, &args[1]),
-                    Pull => assign(v, &pop()),
+                    Store => self.found.assign(v, &args[1]),
+                    Pull => self.found.assign(v, &pop()),
                     _ => {
                         let plus = matches!(op, Inc | IncChk);
                         let sign = if plus { "+" } else { "-" };
-                        let change = assign(v, &format!("<{sign} {old} 1>"));
+                        let change = self.found.assign(v, &format!("<{sign} {old} 1>"));
                         if ins.branch.is_some() {
                             format!("<{} {change} {}>", if plus { "G?" } else { "L?" }, args[1])
                         } else {
@@ -515,7 +548,11 @@ impl Writer<'_> {
                         }
                         if let Some(at) = line.call {
                             args.remove(0);
-                            return Ok(Form::Expr(format!("<R{at:X}{}>", arguments(&args))));
+                            return Ok(Form::Expr(format!(
+                                "<{}{}>",
+                                self.found.routine_name(at),
+                                arguments(&args)
+                            )));
                         } else {
                             "APPLY"
                         }
@@ -753,7 +790,7 @@ impl Writer<'_> {
                 }
                 value
             } else if dst == Some(0) && ins.branch.is_none() {
-                let result = assign(0, &value);
+                let result = self.found.assign(0, &value);
                 expressions.insert(ins.pc, (forms.len(), value, pure));
                 result
             } else {
@@ -766,9 +803,13 @@ impl Writer<'_> {
                     && self.soft_globals
                 {
                     // ZILF's predicate form of SETG cannot write a table-backed global.
-                    format!("<PROG () {} {}>", assign(v, &value), variable(v))
+                    format!(
+                        "<PROG () {} {}>",
+                        self.found.assign(v, &value),
+                        self.found.variable(v)
+                    )
                 } else if let Some(v) = dst {
-                    assign(v, &value)
+                    self.found.assign(v, &value)
                 } else {
                     value
                 }
@@ -869,7 +910,7 @@ pub(crate) fn emit(
     symbols.experimental_inform = experimental_inform;
     symbols.inform = inform::Parser::find(story, &symbols, &dictionary, facts);
     let grammar = if symbols.parser.is_none() && symbols.inform.is_none() {
-        grammar::find(story, &symbols, &mut dictionary, facts)
+        grammar::find(story, &mut symbols, &mut dictionary, facts)
     } else {
         None
     };
@@ -963,7 +1004,7 @@ pub(crate) fn emit(
         let name = if entry && !callable {
             "GO".to_string()
         } else {
-            format!("R{:X}", r.address.unwrap_or(r.entry))
+            symbols.routine_name(r.address.unwrap_or(r.entry))
         };
         write!(out, "\n<ROUTINE {name} (").unwrap();
         if slots != 0 {

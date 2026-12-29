@@ -626,7 +626,7 @@ fn globals(
             symbol(story, found, n).unwrap_or_else(|| n.to_string())
         };
         let value = evidence.word(story, found, layout.globals + 2 * i as u32, value);
-        writeln!(out, "<GLOBAL G{i} {value}>").unwrap();
+        writeln!(out, "<GLOBAL {} {value}>", found.global((i + 16) as u8)).unwrap();
     }
     for &from in bounds {
         let pure = from >= layout.high;
@@ -681,9 +681,7 @@ fn globals(
                     if found.pointers.contains(&(from + 2 * i as u32)) {
                         format!("T{n:X}")
                     } else {
-                        symbol(story, found, n)
-                            .filter(|name| name.starts_with('R'))
-                            .unwrap_or_else(|| n.to_string())
+                        super::routine_symbol(story, found, n).unwrap_or_else(|| n.to_string())
                     }
                 } else if (field == Kind::Object || object_vector && field == Kind::Unknown)
                     && let Some(name) = object_ref(objects, n)
@@ -753,8 +751,8 @@ fn exit(
         return string(number(data));
     }
     if len == 2 && data[2..].iter().all(|&b| b == 0) {
-        let routine = symbol(story, found, number(data))?;
-        return routine.starts_with('R').then(|| format!("PER {routine}"));
+        let routine = super::routine_symbol(story, found, number(data))?;
+        return Some(format!("PER {routine}"));
     }
     let mut out = format!("TO {}", object(id(data))?);
     let message = match len {
@@ -762,7 +760,7 @@ fn exit(
         3 => {
             let n = if zip { data[1] } else { data[4] }.checked_sub(16)?;
             *required = (*required).max(u32::from(n) + 1);
-            write!(out, " IF G{n}").unwrap();
+            write!(out, " IF {}", found.global(n + 16)).unwrap();
             number(&data[2..])
         }
         4 if !zip || data[4] == 0 => {
@@ -1016,8 +1014,7 @@ pub(super) fn emit(
                         || (found.experimental_inform
                             && found.inform.is_some()
                             && found.types.methods.contains(&u16::from(p.id))))
-                        && let Some(name) = symbol(story, found, n)
-                        && name.starts_with('R')
+                        && let Some(name) = super::routine_symbol(story, found, n)
                     {
                         name
                     } else if let Some(name) = found
