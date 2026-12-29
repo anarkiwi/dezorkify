@@ -27,12 +27,14 @@ Each item in `planner.choices` identifies the routine `entry`, instruction `pc`,
 
 | Kind | Alternatives | Cost dimensions, in order |
 | --- | --- | --- |
-| `branch` | `forward`, `inverted` | COND forms, total enclosing COND depth across source tests, NOT forms introduced by predicate orientation |
+| `branch` | `forward`, `inverted` | COND forms, total enclosing COND depth across source tests, inverted tests where either arm could extend a ladder, remaining unary predicate wrappers |
 | `stack` | `materialize`, `inline` | Explicit stack pushes and pops, temporary slots for multiple pops |
 | `expression` | `operation`, `operand` | Operator count, operand text length |
 | `literal` | `number`, `symbol` | Unnamed fixed IDs, spelling length in bytes |
 
 The control planner works bottom-up after normalizing loop exits. A single conditional in the fallback arm can join the parent's COND. Swapping arms also negates the predicate, preserving short-circuit evaluation order. The child test count and eligibility to merge remain invariant under that swap, so the best child plans compose exactly for this grammar. Branch costs include the child subtrees and cannot be summed across sites.
+
+When both arms are single conditionals the planner prefers fewer inverted edges before considering expression costs. This keeps predicate simplification from changing which subtree is nested. For each branch, `negated` counts inverted tests before simplification and `predicate_forms` counts the remaining orientation-dependent wrappers in the forward alternative. Each term needs either one wrapper or none. Inversion exchanges those two costs. The underlying expression and any short-circuit connective have equal cost in both orientations.
 
 `planner.discarded_call_results` lists pairs of routine entry and call PC. `planner.branch_only_results` lists object tests that need no saved stack value. `planner.conditional_values` records routine entry, test PC and consumer PC for inline conditional expressions. `planner.stack_inputs` counts operands linked to producers and operands materialized through stack access. `roles.sites[].authority` identifies the MLIR proof, explicit override or fallback used for each selected initializer. A null value means the writer did not select a form. The separate `uncovered` count includes words with no initializer record.
 

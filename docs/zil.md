@@ -59,6 +59,8 @@ The metrics report's `types.literals` histogram counts operand roles, including 
 
 In routines without loops or named joins, a guard whose successful arm exits can take the following test as its fallback arm. Nested guards that share a failure continuation keep their evaluation order. This lets the planner combine consecutive exits and choose the predicate orientation. The control tree combines conditional ladders into multi-arm COND forms and nests short-circuit predicates in evaluation order. A loop with a single guarded back edge can use a RETURN guard and implicit iteration. Named exits remain where a return crosses a block or loop.
 
+In the ZIL control layout, the writer simplifies unary tests only in branch conditions. For example, `<NOT <ZERO? ,PRSO>>` becomes `,PRSO`. Numeric literals keep explicit zero tests. Inverting an already negated comparison removes the negation. A guard chain shares one AND across adjacent conjunctions and keeps disjunctions grouped. No operand is reordered or evaluated twice. Inform layouts retain their explicit tests and separate guards.
+
 ## Shared text and custom alphabets
 
 With `--experimental-inform`, the writer recognizes Inform games and compares the encoded length of repeated print literals with the cost of packed references and one aligned copy. It emits shared strings as `IF-STR-` constants where they save space. A custom alphabet becomes three `CHRSET` declarations. The `IF-UNICODE` constant preserves the order of the game's extended character codes.
