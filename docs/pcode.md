@@ -167,6 +167,16 @@ The address comparison keeps the SSA base and scaled index separate from the con
 
 Direct calls substitute their own arguments into simple summaries. The solver can forward through a routine that preserves memory or has one unconditional field store and no other shared writes. It can specialize a returned argument or a field read in a routine that preserves memory. An indirect call blocks forwarding across the call. A forwarded word used as the target still participates in dispatch resolution.
 
+For a store through a variable address, the solver processes writes to table cells before revisiting possible overlaps with globals. A possible overlap that remains at closure gives the affected globals the full range.
+
+### User stacks and reductions
+
+A user stack holds the free count in word zero. A pull writes the incremented count and reads the word at that index. The solver follows the slot past writes to the count. Indices 0 and −32768 address the count itself, so the result includes those indices whenever they are possible.
+
+At a call the solver records reaching word stores by their displacement from the free count. A callee can read those slots when its first count comes from routine entry and its pulls use constant displacements from that count. An intervening write that may overlap, a merge without a unique incoming stack, or a caller with no definition for the slot leaves the read to ordinary memory analysis.
+
+When a dispatch loads both its routine and first argument from constant fields of the same immutable record, the solver groups possible records by routine. Each routine receives the union of the arguments in its own rows. This keeps a reduction's operand count paired with its action. The ordinary dispatch applies if the rows cannot be enumerated or a target is missing.
+
 ## Bounds
 
 A table starts at an address that the base of an access is, unless that address
@@ -186,6 +196,8 @@ How far an access goes from there is derived in this order, and `z.ends` says by
 All ends but *Range* need `NEXT`, or `BOUNDS` for a base that comes only from the data of properties. The least end is as far as accesses with a known index certainly go, and the most is the next end by *Format*. An end that is less than the least is not used. A `z.scan` with a constant count says how long its table is. An access has no end if a known number or range of its base has an address in the header, where no table is. Null, which is 0, is not one: an access through it is also outside of every table.
 
 A count-controlled loop can reveal a vector of word pointers in fixed memory. Its first pointer must immediately follow the vector. Every subsequent pointer must equal the end computed from the preceding block's count, first record offset and loop stride. All counts must be positive and every block must fit in fixed memory. The resulting boundaries require `NEXT`.
+
+In version 6 the LALR parser can index a vector of pointers to reduction records immediately following the dictionary. Each record must name a known routine. The vector must cover every record at a consistent stride, and the following state vector must point inside the state data and end at the final state. Open accesses or a known use beyond the proposed end invalidate this inference. The vector boundary requires `NEXT`.
 
 A cursor can share a value with boolean flags. The analysis retains a separate congruence for values other than zero and one. A successful load rules out the flags for dominated uses only when the displacement from either flag misses every candidate table under the active assumptions. Word indices wrap at 32768. The low bits of the effective address come from both operands even if the access can wrap.
 

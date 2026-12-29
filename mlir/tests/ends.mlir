@@ -738,3 +738,63 @@ func.func @later() -> i16 {
   return %after : i16
 }
 }
+
+// -----
+
+// Shared reduction records follow the dictionary at odd addresses.
+module attributes {z.version = 6 : i32, z.entry = @reductions,
+    z.dynamic_end = 64 : i32, z.static_end = 116 : i32,
+    z.bytes = dense<"0x06000000007300000040000001000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000900010000000000000000000001002800000000000000030029000000000000004d0057005700000000000000000001006b00"> : tensor<116xi8>} {
+// CHECK-LABEL: func.func @reductions
+func.func @reductions() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %vector = arith.constant 97 : i16
+  %states = arith.constant 111 : i16
+  %i = z.loadw %zero[%one]
+  %j = z.loadw %one[%one]
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<next 97 to 103, 101 to 116>]{{.*}}, z.out = [#z.numbers<77, 87>]
+  %ptr = z.loadw %vector[%i]
+  %state = z.loadw %states[%j]
+  %target = z.loadw %ptr[%one]
+  %count = z.loadw %ptr[%zero]
+  // CHECK: z.dispatch{{.*}} [@first_action, @second_action] complete
+  %result = z.dispatch %target(%count) []
+  return %result : i16
+}
+// CHECK-LABEL: func.func @first_action
+func.func @first_action(%n: i16) -> i16 attributes {z.address = 160 : i32} {
+  // CHECK: return {z.in = [#z.numbers<1>]}
+  return %n : i16
+}
+// CHECK-LABEL: func.func @second_action
+func.func @second_action(%n: i16) -> i16 attributes {z.address = 164 : i32} {
+  // CHECK: return {z.in = [#z.numbers<3>]}
+  return %n : i16
+}
+}
+
+// -----
+
+// A missing reduction routine leaves the ordinary next table as the bound.
+module attributes {z.version = 6 : i32, z.entry = @invalid_routine,
+    z.dynamic_end = 64 : i32, z.static_end = 116 : i32,
+    z.bytes = dense<"0x06000000007300000040000001000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000900010000000000000000000000002800000000000000000029000000000000004d0057005700000000000000000001006b00"> : tensor<116xi8>} {
+// CHECK-LABEL: func.func @invalid_routine
+func.func @invalid_routine() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %vector = arith.constant 97 : i16
+  %states = arith.constant 111 : i16
+  %i = z.loadw %zero[%one]
+  %j = z.loadw %one[%one]
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<next 97 to 111, 101 to 116>]{{.*}}
+  %ptr = z.loadw %vector[%i]
+  %state = z.loadw %states[%j]
+  return %ptr : i16
+}
+func.func @action() -> i16 attributes {z.address = 160 : i32} {
+  %zero = arith.constant 0 : i16
+  return %zero : i16
+}
+}

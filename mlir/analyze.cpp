@@ -586,6 +586,7 @@ struct State {
   Strays strays;
   /// All that is known, but for versions and the results of routines.
   std::vector<Known> values;
+  DenseMap<Operation *, Known> incomingSlots;
   std::array<Known, PropertyCount> properties;
   llvm::DenseMap<int, Any> propertyWrites;
   /// Projections of nonzero property lookups in the scope of each lookup.
@@ -597,6 +598,8 @@ struct State {
   /// The blocks that write to ranges, which are visited for that when nothing
   /// else is left.
   llvm::SmallSetVector<unsigned, 0> late;
+  /// Possible aliases of globals wait for the effects on table cells.
+  llvm::SmallSetVector<unsigned, 0> aliases;
   llvm::DenseSet<Block *> reached;
   /// What was passed on for the first time.
   llvm::DenseSet<std::tuple<const void *, const void *, int>> ways;
@@ -738,9 +741,13 @@ private:
   bool act(Operation *op);
   Gate *gateTo(ArrayRef<unsigned> targets);
   Gate *makeGate();
+  using Cases = SmallVector<std::pair<unsigned, Any>>;
+  Cases byRecord(Value address, Value argument, ArrayRef<unsigned> targets);
   bool call(Operation *op, std::optional<unsigned> target, Gate *gate,
-            ArrayRef<Value> arguments, unsigned given, bool nothing);
-  void enter(unsigned function, ArrayRef<Any> arguments);
+            ArrayRef<Value> arguments, unsigned given, bool nothing,
+            ArrayRef<std::pair<unsigned, Any>> cases = {});
+  void enter(unsigned function, ArrayRef<Any> arguments,
+             Operation *caller = nullptr);
   bool dispatch(Operation *op, Value address, ValueRange arguments);
   void branch(BranchOpInterface op);
   void reach(Block *block);
@@ -984,6 +991,9 @@ private:
   DenseMap<Operation *, Operation *> copies;
   Any forwarded(const z::MemoryFlow::Sources &sources) {
     Any made = nullptr;
+    if (sources.pullIndex)
+      made = sets.meet(sets.of({z::Least, 0}),
+                       read(stateOf(sources.pullIndex)).value());
     for (Value source : sources.values)
       made = sets.join(made,
                        sets.low(read(stateOf(source)).value(), sources.width));
@@ -1036,6 +1046,7 @@ private:
   DenseMap<Block *, SmallVector<Version *, 0>> merges;
   Gate *openGate;
   bool settled = false;
+  bool resolvingAliases = false;
   bool solving = false;
   llvm::MapVector<Operation *, unsigned> pending;
 
@@ -1190,10 +1201,11 @@ void Analyzer::run() {
       if (waiting.any())
         continue;
     }
-    if (late.empty())
+    if (late.empty() && aliases.empty())
       break;
     llvm::SaveAndRestore all(settled, true);
-    auto writes = late.takeVector();
+    llvm::SaveAndRestore last(resolvingAliases, late.empty());
+    auto writes = (resolvingAliases ? aliases : late).takeVector();
     llvm::sort(writes);
     llvm::for_each(writes, [&](unsigned place) { visit(place); });
   }
@@ -1263,6 +1275,13 @@ bool State::knows(const State &other) const {
                     all.shapeless, all.tableless, all.printsToMemory, all.lost);
   };
   return llvm::equal(values, other.values, same) &&
+         incomingSlots.size() == other.incomingSlots.size() &&
+         llvm::all_of(incomingSlots,
+                      [&](const auto &slot) {
+                        auto it = other.incomingSlots.find(slot.first);
+                        return it != other.incomingSlots.end() &&
+                               same(slot.second, it->second);
+                      }) &&
          llvm::equal(properties, other.properties, same) &&
          propertyWrites == other.propertyWrites &&
          llvm::equal(present, other.present,
@@ -2145,6 +2164,11 @@ static bool variableAddress(Operation *op, unsigned which, Any base,
 
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
                    int width) {
+  if (auto it = incomingSlots.find(op); it != incomingSlots.end()) {
+    Any value = read(it->second).any;
+    if (value && value != sets.all)
+      return value;
+  }
   if (const auto *sources = equals.memory.sources(op))
     return forwarded(*sources);
   if (isa<z::Loadw, z::Loadb>(op) && base->low == base->high)
@@ -2231,6 +2255,11 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
                      int width, Any value, bool sure) {
   auto change = [&](const Span &span, Any value) {
     int end = globals + GlobalBytes - 1;
+    if (solving && !resolvingAliases && span.low <= end &&
+        span.last() >= globals && variableAddress(op, which, base, index)) {
+      aliases.insert(here);
+      return;
+    }
     for (int at = std::max(span.low, globals); at <= std::min(span.last(), end);
          ++at)
       assign(op, FirstGlobal + (at - globals) / 2, sets.all);
@@ -3096,8 +3125,20 @@ void Analyzer::reach(Block *block) {
     again(order.lookup(block));
 }
 
-void Analyzer::enter(unsigned function, ArrayRef<Any> arguments) {
+void Analyzer::enter(unsigned function, ArrayRef<Any> arguments,
+                     Operation *caller) {
   Block *block = &functions[function].getBody().front();
+  for (auto pull : equals.memory.pulls(functions[function])) {
+    auto [source, free] = equals.memory.pushed(caller, pull);
+    Any value = source ? at(source) : sets.all;
+    if (source) {
+      Any count = at(free);
+      for (int header : {z::Least, 0})
+        if (!count || count->contains(int16_t(header - pull.displacement)))
+          value = sets.join(value, sets.of(header));
+    }
+    give(incomingSlots[pull.load], value ? value : sets.all);
+  }
   for (auto &[guard, group] : callees[function].guarded)
     if (Any arg = arguments[guard]; arg && (arg->low || arg->high))
       for (auto [known, value] : llvm::zip(group, arguments))
@@ -3133,7 +3174,8 @@ Gate *Analyzer::gateTo(ArrayRef<unsigned> targets) {
 /// Call a routine or those of a gate. `nothing` says that the address can be 0,
 /// which does nothing and gives 0.
 bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
-                    ArrayRef<Value> arguments, unsigned given, bool nothing) {
+                    ArrayRef<Value> arguments, unsigned given, bool nothing,
+                    ArrayRef<std::pair<unsigned, Any>> cases) {
   Any result = nothing ? sets.of(0) : nullptr;
   if (nothing && isFirst(op, nullptr))
     for (const Edge &link : links[op])
@@ -3184,13 +3226,20 @@ bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
       else if (link.to)
         follow(link);
   };
-  if (target) {
-    unsigned most = functions[*target].getNumArguments();
-    values.truncate(std::min<size_t>(values.size(), most));
-    while (values.size() < most)
-      values.push_back(initial(*target, values.size()));
-    enter(*target, values);
-    lead(callees[*target]);
+  auto direct = [&](unsigned number, SmallVectorImpl<Any> &args) {
+    unsigned most = functions[number].getNumArguments();
+    args.truncate(std::min<size_t>(args.size(), most));
+    while (args.size() < most)
+      args.push_back(initial(number, args.size()));
+    enter(number, args, op);
+    lead(callees[number]);
+  };
+  if (target)
+    direct(*target, values);
+  for (auto [number, arg] : cases) {
+    auto args = values;
+    args.front() = arg;
+    direct(number, args);
   }
   if (gate) {
     auto last = std::make_pair(gate->passed, gate->fewest);
@@ -3210,6 +3259,39 @@ bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
     give(op->getResult(0), result);
   }
   return true;
+}
+
+/// A reduction record supplies both the packed routine and its operand.
+/// Group the rows by routine before joining the values of the other column.
+Analyzer::Cases Analyzer::byRecord(Value address, Value argument,
+                                   ArrayRef<unsigned> targets) {
+  auto fn = address.getDefiningOp<z::Loadw>();
+  auto arg = argument.getDefiningOp<z::Loadw>();
+  APInt f, a;
+  if (!fn || !arg || first(fn->getOperand(0)) != first(arg->getOperand(0)) ||
+      !matchPattern(fn->getOperand(1), m_ConstantInt(&f)) ||
+      !matchPattern(arg->getOperand(1), m_ConstantInt(&a)))
+    return {};
+  Any base = at(fn->getOperand(0));
+  if (!base || base->all().empty())
+    return {};
+  DenseMap<unsigned, SmallVector<int, 2>> rows;
+  for (int start : base->all()) {
+    int key = uint16_t(start + 2 * f.getSExtValue());
+    int value = uint16_t(start + 2 * a.getSExtValue());
+    if (!isFixed({key, key, 0, 2}) || !isFixed({value, value, 0, 2}))
+      return {};
+    if (auto it = packed.find(wordAt(key)); it != packed.end())
+      rows[it->second].push_back(wordAt(value));
+  }
+  Cases cases;
+  for (unsigned target : targets) {
+    auto found = rows.find(target);
+    if (found == rows.end())
+      return {};
+    cases.emplace_back(target, sets.listed(found->second));
+  }
+  return cases;
 }
 
 bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments) {
@@ -3239,6 +3321,12 @@ bool Analyzer::dispatch(Operation *op, Value address, ValueRange arguments) {
   std::optional<unsigned> only;
   if (targets.size() == 1)
     only = targets[0];
+  if (targets.size() > 1 && !arguments.empty()) {
+    auto cases = byRecord(address, arguments.front(), targets);
+    if (!cases.empty())
+      return call(op, {}, nullptr, llvm::to_vector(arguments), arguments.size(),
+                  any->contains(0), cases);
+  }
   Gate *gate = open ? openGate : targets.size() > 1 ? gateTo(targets) : nullptr;
   return call(op, only, gate, llvm::to_vector(arguments), arguments.size(),
               any->contains(0));
@@ -3802,11 +3890,14 @@ z::Ends Analyzer::ends() {
   std::set<int> bounds = {staticEnd};
   bounds.insert({globals, lastGlobal});
   int dictionary = uint16_t(wordAt(8));
+  int dictionaryEnd = 0;
   if (dictionary >= HeaderBytes && dictionary + 1 < staticEnd) {
     int size = dictionary + 1 + byteAt(dictionary);
     bounds.insert(dictionary);
-    if (size + 2 < staticEnd)
-      bounds.insert(size + 3 + byteAt(size) * std::abs(wordAt(size + 1)));
+    if (size + 2 < staticEnd) {
+      dictionaryEnd = size + 3 + byteAt(size) * std::abs(wordAt(size + 1));
+      bounds.insert(dictionaryEnd);
+    }
   }
   for (func::FuncOp function : functions)
     if (auto address = function->getAttrOfType<IntegerAttr>("z.address");
@@ -3873,7 +3964,10 @@ z::Ends Analyzer::ends() {
       {*objects,
        {bounds.begin(), bounds.end()},
        constant,
-       [&](Block *block, Value value) { return testsOf(block, value); }},
+       [&](Block *block, Value value) { return testsOf(block, value); },
+       version,
+       dictionaryEnd,
+       [&](int word) { return packed.contains(word); }},
       accesses, records);
 }
 

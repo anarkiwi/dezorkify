@@ -142,6 +142,14 @@ void MemoryFlow::summarize(ModuleOp module, DominanceInfo &dominance) {
   }
 }
 
+std::pair<Value, Value> MemoryFlow::pushed(Operation *call, Pull pull) const {
+  auto it = stacks.find(call);
+  if (it == stacks.end() || it->second.base != pull.base)
+    return {};
+  return {it->second.slots.lookup(uint16_t(2 * pull.displacement)),
+          it->second.free};
+}
+
 void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
                          ArrayRef<MemoryVersion> versions,
                          const DenseMap<Block *, unsigned> &exits,
@@ -151,7 +159,7 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
     return it == summaries.end() ? nullptr : &it->second;
   };
   auto define = [&](Operation *op, Sources found) {
-    if (found.width == 2 && found.values.size() == 1) {
+    if (found.width == 2 && !found.pullIndex && found.values.size() == 1) {
       Value value = found.values.front();
       if (value.getParentRegion() == op->getParentRegion() &&
           dominance.dominates(value, op))
@@ -159,7 +167,45 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
     }
     definitions.try_emplace(op, std::move(found));
   };
+  // Express each reaching payload store relative to the free count passed
+  // to the callee. A merge or an unrelated write ends the known prefix.
+  auto saveStack = [&](Operation *op, unsigned id) {
+    Operation *header = versions[id].write;
+    APInt n;
+    if (!isa_and_present<Storew>(header) ||
+        !matchPattern(header->getOperand(2), m_Zero()) ||
+        !matchPattern(header->getOperand(1), m_ConstantInt(&n)))
+      return;
+    Stack stack;
+    stack.base = unsigned(n.getZExtValue());
+    stack.free = header->getOperand(0);
+    Field free;
+    Value root = free.term(stack.free, 2, equals, {});
+    for (id = versions[id].before; id; id = versions[id].before) {
+      auto *write = versions[id].write;
+      if (!isa_and_present<Storew>(write))
+        break;
+      Field slot(write, equals);
+      if (slot.base)
+        break;
+      if (!slot.index && slot.offset == stack.base)
+        continue;
+      if (slot.index != root || (slot.offset - stack.base) % 2)
+        break;
+      unsigned by = uint16_t(slot.offset - stack.base - free.offset);
+      stack.slots.try_emplace(by, write->getOperand(0));
+    }
+    if (!stack.slots.empty())
+      stacks.try_emplace(op, std::move(stack));
+  };
+  llvm::SmallPtrSet<Operation *, 8> entryLoads;
   for (auto [op, version] : reads) {
+    if (isa<func::CallOp, Dispatch>(op))
+      saveStack(op, version);
+    if (isa<Dispatch>(op))
+      continue;
+    if (!version && isa<Loadw>(op))
+      entryLoads.insert(op);
     Operation *load = op;
     auto call = dyn_cast<func::CallOp>(op);
     if (call) {
@@ -184,15 +230,31 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
         equals.first(store->getOperand(2)) == equals.first(load->getOperand(1)))
       candidates[load] = store;
     Sources found{field.width, {}};
+    // A user-stack pull writes its new free count before reading that slot.
+    // Split off index zero modulo 32768. On every other path header writes
+    // cannot touch the payload, even across several pushes and pulls.
+    Value stack;
+    if (auto *header = versions[version].write;
+        !call && field.index && isa<Loadw>(load) &&
+        isa_and_present<Storew>(header) &&
+        equals.first(header->getOperand(1)) ==
+            equals.first(load->getOperand(0)) &&
+        equals.first(header->getOperand(0)) ==
+            equals.first(load->getOperand(1)) &&
+        matchPattern(header->getOperand(2), m_Zero())) {
+      stack = equals.first(load->getOperand(0));
+      found.pullIndex = load->getOperand(1);
+    }
     SmallVector<unsigned> work{version};
     llvm::SmallDenseSet<unsigned, 8> seen;
-    bool complete = true;
+    bool complete = true, entry = false, merged = false;
     while (!work.empty()) {
       unsigned id = work.pop_back_val();
       if (!seen.insert(id).second)
         continue;
       auto [write, merge, before] = versions[id];
       if (merge) {
+        merged = true;
         // A term defined inside a loop need not denote the same address
         // on the previous traversal of its header.
         auto invariant = [&](Value term) {
@@ -209,6 +271,7 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
         continue;
       }
       if (!write) {
+        entry = !id;
         complete = false;
         break;
       }
@@ -224,6 +287,12 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
         complete = false;
         break;
       }
+      if (stack && !callee && isa<Storew>(write) &&
+          equals.first(write->getOperand(1)) == stack &&
+          matchPattern(write->getOperand(2), m_Zero())) {
+        work.push_back(before);
+        continue;
+      }
       auto alias = field.alias(Field(write, equals, callee));
       if (alias == Field::Unknown) {
         complete = false;
@@ -236,6 +305,19 @@ void MemoryFlow::resolve(const Equals &equals, DominanceInfo &dominance,
     }
     if (complete && !found.values.empty())
       define(op, std::move(found));
+    if (entry && !merged && stack && !field.base) {
+      auto *free = field.index.getDefiningOp();
+      APInt n;
+      if (entryLoads.contains(free) &&
+          equals.first(free->getOperand(0)) == stack &&
+          matchPattern(free->getOperand(1), m_Zero()) &&
+          matchPattern(stack, m_ConstantInt(&n))) {
+        unsigned base = n.getZExtValue();
+        Field count;
+        count.term(op->getOperand(1), 1, equals, {});
+        inputs[op->getParentOp()].push_back({op, base, count.offset});
+      }
+    }
   }
 
   auto record = [&](Operation *op, func::CallOp call) {

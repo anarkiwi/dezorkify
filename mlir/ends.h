@@ -52,6 +52,9 @@ public:
     llvm::function_ref<std::optional<int>(int address, int width)> constant;
     /// The tests of a value that all paths to a block take.
     llvm::function_ref<llvm::ArrayRef<Test>(mlir::Block *, mlir::Value)> tests;
+    int version, dictionaryEnd;
+    /// Whether a packed word identifies a lifted routine.
+    llvm::function_ref<bool(int)> routine;
   };
 
   /// Fixed record blocks targeted by a contiguous vector of word pointers.
