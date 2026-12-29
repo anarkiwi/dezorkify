@@ -93,6 +93,62 @@ only for the measurements they contain.
 
 For paired routines, `different_subtrees` counts the unmatched subtrees on both sides, including duplicate occurrences. The comparison preserves the order of children, lists and control operators. It ignores atomic operands, names and distinctions between ordinary calls. Zero indicates the same form structure under those rules. `cognitive_ratio` divides the recovered cognitive complexity by the original and is null when the original has zero complexity.
 
+### ZIL family
+
+The `zil` object in `source.json` uses version 1 of the scanner, measurement
+rules and normalization. The same scanner handles standalone text and each
+side of a source comparison. Each item in `inputs` records a SHA-256 digest
+of the supplied UTF-8 text, the number of literal routine declarations and
+the number skipped. Source files read with replacement characters have a
+digest of the decoded text. Pair spans are triples of zero-based file index,
+start byte and exclusive end byte in that text. The scanner includes all
+literal definitions it can read, regardless of build configuration. A source
+revision can differ from the story.
+
+The raw `original` and `recovered` summaries cover their entire populations.
+Each summary gives the routine count, totals in four groups and per-routine
+`distributions`. The `paired` summaries cover only unique message matches.
+The pairing counts on each side separate definitions without messages,
+definitions with duplicated messages and unique candidates without a match.
+The subtree difference share divides the number of differing subtrees by
+the combined subtree count of both paired populations. A zero denominator
+gives null. Without a source comparison the original and paired results are
+null.
+
+| Group | Measures |
+| --- | --- |
+| `control` | COND forms and arms, logical chains, loops, AGAIN transfers, named joins, cognitive complexity and the sum of routine nesting depths |
+| `expressions` | Forms, NOT forms, PUSH and POP operations, temporary idioms, nested expressions and calls to declared macros |
+| `references` | Decimal tokens and comparison operand categories, including unresolved or ambiguous declaration lookups |
+| `structure` | Subtrees in the ordered representation, including routine and list nodes |
+
+The expression scanner counts one temporary for a local SET from a direct
+POP and one for a REPEAT binding of ROUTE to zero. These patterns can occur
+in hand-written code. A nested expression is a form directly inside a form
+other than ROUTINE, COND, REPEAT or PROG. `opaque_macros` counts calls to
+names declared by DEFMAC in the same inputs. The scanner cannot identify
+undeclared macros or verify their meaning.
+
+`reference_positions` groups the comparison categories by candidate
+position starting at one, excluding the subject. The declaration lookup
+checks comma references and bare macro candidates against OBJECT, ROOM,
+GLOBAL, CONSTANT, ROUTINE and DEFMAC names across the input files. Missing
+and repeated declarations contribute to `unresolved` and `ambiguous`.
+Implicit compiler symbols can be unresolved. The role spelling counts still
+include those operands. No independent identity check is implied.
+
+`normalized` repeats the raw summaries after flattening nonempty AND or OR
+forms directly inside the same operator. This preserves operand order and
+short circuiting. A declaration shadowing that operator or an enclosing
+declared macro prevents flattening. Comparison macros remain unexpanded.
+
+When both reports have compatible versions, inclusion policy and identical
+original inputs, the baseline comparison includes a `zil` summary over the
+shared pairs with matching source spans and measurements. It gives the
+same `count` for the original, previous recovery and current recovery, with
+both raw and normalized totals. This summary is null for older reports
+without matching versioned measurements.
+
 ### Comparing decompiler revisions
 
 Keep the previous build directories alongside the baseline report. With `--baseline`, the runner reads each corresponding `source.json` when present. The build's `quality` summary reports stable, lost and gained pair counts, signed totals in `delta` and a count of changed pairs. The new build's `quality.json` lists the changes by routine.
@@ -116,3 +172,75 @@ trace through block arguments. A selected retention can be reversed using
 the corresponding choice. A demand or ordering constraint needs a proof
 before it can be relaxed. Inspect recurring unlinked operands and missing
 rules when extending the writer.
+
+## Quality reports and budgets
+
+Use `dezorkify zil-metrics PATH` on a ZIL file or a directory of ZIL files.
+Add `--original SOURCE` when PATH is a recovered file. Neither input is
+executed. Directory scans read the immediate ZIL files in filename order.
+The standalone result appears in `quality.zil.recovered`. It uses the same
+rules as `zil --metrics` and the recovered arm of `roundtrip`.
+
+| Field under `quality` | Evidence |
+| --- | --- |
+| `zil` | Raw and normalized source measurements. With a compatible baseline, `zil.three_way` contains the shared population. |
+| `emission` | Planner costs, stack inputs, role counts and blocked operations |
+| `bytecode` | Instruction coverage and optional comparison to a rebuilt story |
+| `replay` | Build status and per-run transcript and object differences when replay was requested |
+| `performance` | Monotonic wall time through ZIL generation in nanoseconds, exclusive limit and pass status |
+
+The corpus timer sums disassembly and recovery through in-memory emission,
+including lifting, MLIR startup and analysis. It excludes corpus preparation,
+source scanning, output files, compilation and replay. The single-story
+`zil` timer also includes opening the story. Concurrent workers compete for
+resources. Use identical builds, hardware and worker counts for timing
+comparisons.
+
+### Ratcheting the Infocom corpus
+
+With the release CLI and its matching plugin, install the pinned
+[virtuous-cycles](https://github.com/anarkiwi/virtuous-cycles) release and
+prepare the [Infocom corpus](roundtrip.md). Choose a fresh output directory
+for each run. The checked-in configuration reads `out/quality/report.json`.
+
+```sh
+pip install 'https://codeload.github.com/anarkiwi/virtuous-cycles/zip/bde1cd4ea58cd8222b181b22a4984ff90c1fe161'
+tools/infocom.sh out/infocom
+dezorkify roundtrip out/infocom out/quality --quality-only --jobs 2
+virtuous-cycles check --against origin/main
+virtuous-cycles report
+virtuous-cycles tighten
+git diff -- budgets
+```
+
+Only tighten on the complete pinned corpus. Commit the tighter budgets
+with the change. CI checks them against the base revision. The story count
+and per-story pair counts have lower bounds. Each story has upper bounds on
+explicit stack operations and temporaries. For matched routines, upper
+bounds apply to absolute differences between original and recovered totals
+and to the raw and normalized shares of unmatched subtrees. When no pairs
+exist, the count is zero and no distance is charged. New coverage needs
+budgets for the newly measurable distances. Inspect pair churn and the
+three-way summaries before interpreting changes as improvements.
+
+`--quality-only` needs no compiler, scripts or replay. With `--stories-only`
+it also skips original source comparisons. A missing recovery fails the
+run. Each successful recovery must take less than 60 seconds. The report
+records every measured time, and the performance budget limits excess
+above 59,999,999,999 ns to zero. This keeps each story independently gated
+without tightening to incidental timer fluctuations. The command finishes
+the measurements and writes the report before failing for elapsed time.
+Use the full roundtrip replay gate separately for behavioral checks.
+
+For a fast three-way comparison, keep the entire previous output directory
+and add `--baseline PREVIOUS/report.json` to `--quality-only`. Each input
+must have the same title and story digest as its baseline. Missing
+`source.json` files leave the comparison unavailable.
+
+The CI performance check also runs two pinned IF Archive stories with
+interdependent counters. Run the same checks locally with
+
+```sh
+tools/ifarchive.sh out/timing-input 3q4jekm4creceb58 4qfjt6y5pkan2220
+dezorkify roundtrip out/timing-input out/timing --stories-only --quality-only
+```

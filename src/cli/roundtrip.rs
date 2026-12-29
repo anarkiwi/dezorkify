@@ -1,8 +1,9 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
 mod benchmark;
 mod coverage;
+pub(super) mod quality;
 mod relax;
-mod source;
+pub(super) mod source;
 mod tune;
 use super::{hexadecimal, open, play};
 use crate::{Disassembly, Object, Story, disassemble, zil};
@@ -55,13 +56,16 @@ pub struct Options {
     corpus: PathBuf,
     /// New directory for builds, transcripts and report.json.
     output: PathBuf,
+    /// Decompile and measure without ZILF or replay. Enforce the per-story time limit.
+    #[arg(long, conflicts_with = "record_mlir")]
+    quality_only: bool,
     /// Recover from binaries without compiling or comparing original sources.
     #[arg(long)]
     stories_only: bool,
     /// Try Inform dispatch inference and text packing.
     #[arg(long)]
     experimental_inform: bool,
-    /// Fail on lost builds or replay regressions relative to this report.
+    /// Compare source quality with a previous report. Gate build and replay regressions when replaying.
     #[arg(long)]
     baseline: Option<PathBuf>,
     #[arg(long, value_delimiter = ',', default_value = "1,2,3")]
@@ -249,6 +253,7 @@ impl Game<'_> {
         &self,
         arm: &str,
         found: &Disassembly,
+        disassembly: std::time::Duration,
         tabs: bool,
         control: &mut Traces,
     ) -> Result<Value> {
@@ -279,6 +284,7 @@ impl Game<'_> {
             }
             root
         } else {
+            let start = Instant::now();
             let facts = if self.options.record_mlir {
                 crate::mlir::lift(&self.story, found, &dir)?;
                 crate::mlir::optimize(
@@ -294,8 +300,8 @@ impl Game<'_> {
             } else {
                 crate::mlir::recover(&self.story, found)?
             };
-            report["mlir"] = tune::profile(&facts);
-            let (mut text, metrics) = match zil::emit(
+
+            let (mut text, mut metrics) = match zil::emit(
                 &self.story,
                 found,
                 self.options.experimental_inform,
@@ -313,18 +319,12 @@ impl Game<'_> {
                     return Ok(report);
                 }
             };
-            fs::write(
-                dir.join("metrics.json"),
-                serde_json::to_vec_pretty(&metrics)?,
-            )?;
+            let elapsed = disassembly + start.elapsed();
+            report["mlir"] = tune::profile(&facts);
             report["quality_cost"] = metrics["quality_cost"].clone();
             report["roles"] = metrics["roles"]["counts"].clone();
             if !self.options.stories_only {
-                let originals = files(&self.path.join("source"))?
-                    .into_iter()
-                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zil")))
-                    .map(|p| Ok(String::from_utf8_lossy(&fs::read(p)?).into_owned()))
-                    .collect::<Result<Vec<_>>>()?;
+                let originals = quality::read(&self.path.join("source"))?;
                 let mut comparison = source::compare(&originals, &text);
                 source::identify(&mut comparison, &metrics["types"]["named_handlers"]);
                 fs::write(
@@ -346,6 +346,8 @@ impl Game<'_> {
                             )?;
                             let changes = delta["changes"].as_array().unwrap().len();
                             delta["changes"] = json!(changes);
+                            comparison["zil"]["three_way"] =
+                                delta.as_object_mut().unwrap().remove("zil").unwrap();
                             report["quality"] = delta;
                         }
                     }
@@ -362,6 +364,25 @@ impl Game<'_> {
                 comparison["pairs"] = json!(comparison["pairs"].as_array().unwrap().len());
                 report["source"] = comparison;
             }
+            let zil = if self.options.stories_only {
+                source::standalone(&text)
+            } else {
+                report["source"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("zil")
+                    .unwrap()
+            };
+            let mut quality = quality::families(&metrics, elapsed, zil);
+            if let Some(delta) = report["quality"].take().as_object_mut() {
+                quality.as_object_mut().unwrap().append(delta);
+            }
+            metrics["quality"] = quality;
+            fs::write(
+                dir.join("metrics.json"),
+                serde_json::to_vec_pretty(&metrics)?,
+            )?;
+            report["quality"] = metrics["quality"].take();
             report["types"] = metrics["types"].clone();
             report["coverage"] = metrics["coverage"].clone();
             report["distributions"] = metrics["distributions"].clone();
@@ -380,6 +401,11 @@ impl Game<'_> {
                 fs::write(dir.join("recovered_freq.zap"), freq)?;
             }
             fs::write(dir.join("recovered.zil"), text)?;
+            if self.options.quality_only {
+                report.as_object_mut().unwrap().remove("built");
+                report.as_object_mut().unwrap().remove("runs");
+                return Ok(report);
+            }
             "recovered.zil".into()
         };
         let header = self.story.bytes();
@@ -460,38 +486,52 @@ impl Game<'_> {
     }
 
     fn measure(&self) -> Result<Value> {
+        let start = Instant::now();
         let found = disassemble(&self.story, &[], true);
+        let disassembly = start.elapsed();
         let mut control = Traces::new();
         let header = self.story.bytes();
         let mut game = json!({"sha256":found.sha256, "version":header[0], "release":u16::from_be_bytes([header[2],header[3]]), "serial":String::from_utf8_lossy(&header[18..24])});
         game["compiler"] = json!(benchmark::compiler(header));
+        if self.options.quality_only {
+            game["recovered"] =
+                self.build("recovered", &found, disassembly, false, &mut control)?;
+            return Ok(game);
+        }
         game["execution"] = self.paths.report(&found);
         if !self.options.stories_only {
-            game["control"] = self.build("control", &found, false, &mut control)?;
+            game["control"] = self.build("control", &found, disassembly, false, &mut control)?;
         }
         if game["control"]["built"] == false && self.path.join("assisted").exists() {
             game["assisted_control"] =
-                self.build("assisted_control", &found, false, &mut control)?;
+                self.build("assisted_control", &found, disassembly, false, &mut control)?;
         }
-        game["recovered"] = self.build("recovered", &found, false, &mut control)?;
+        game["recovered"] = self.build("recovered", &found, disassembly, false, &mut control)?;
         if game["recovered"]["built"] == false {
             if game["recovered"]["branch_overflow"] == true {
-                game["relaxed"] = self.build("relaxed", &found, false, &mut control)?;
+                game["relaxed"] =
+                    self.build("relaxed", &found, disassembly, false, &mut control)?;
             }
             let hint = self.path.join("routine");
             let tabs = self.path.join("restore-tabs").exists();
             if tabs || hint.exists() {
                 let hinted;
-                let analysis = if hint.exists() {
+                let (analysis, time) = if hint.exists() {
                     let entry = hexadecimal(fs::read_to_string(hint)?.trim())?;
+                    let start = Instant::now();
                     hinted = disassemble(&self.story, &[entry], true);
                     game["routine"] = json!(entry);
-                    &hinted
+                    (&hinted, start.elapsed())
                 } else {
-                    &found
+                    (&found, disassembly)
                 };
                 game["assisted_recovered"] =
-                    self.build("assisted_recovered", analysis, tabs, &mut control)?;
+                    self.build("assisted_recovered", analysis, time, tabs, &mut control)?;
+            }
+        }
+        for arm in ["recovered", "assisted_recovered"] {
+            if game[arm].is_object() {
+                quality::replay(&mut game[arm]);
             }
         }
         Ok(game)
@@ -642,7 +682,7 @@ fn measure(
 ) -> Result<Value> {
     let mut scripts = common.to_vec();
     let local = path.join("scripts");
-    if local.is_dir() {
+    if !options.quality_only && local.is_dir() {
         for script in scripts_in(&local)? {
             if common.iter().any(|p| p.file_name() == script.file_name()) {
                 return Err(format!("duplicate script {}", script.display()).into());
@@ -650,7 +690,7 @@ fn measure(
             scripts.push(script);
         }
     }
-    if scripts.is_empty() {
+    if scripts.is_empty() && !options.quality_only {
         return Err("no replay scripts".into());
     }
     let out = options.output.join(name);
@@ -671,13 +711,27 @@ fn measure(
         expressions.clone_from(&plan.expressions);
     }
     let story = match Story::new(bytes) {
-        Err(e) if options.stories_only && emission.is_none() => {
+        Err(e) if options.stories_only && !options.quality_only && emission.is_none() => {
             return Ok(json!({"archive_error":e.to_string(), "replays":replays}));
         }
         result => result?,
     };
-    let mut paths = coverage::Paths::default();
-    let mut original = replay(&story, &archive, &scripts, options, &mut paths)?;
+    let mut game = Game {
+        choices,
+        expressions,
+        path,
+        out,
+        story,
+        scripts: &scripts,
+        options,
+        original: Replay::default(),
+        paths: coverage::Paths::default(),
+    };
+    if options.quality_only {
+        return game.measure();
+    }
+    game.original = replay(&game.story, &archive, &scripts, options, &mut game.paths)?;
+    let original = &mut game.original;
     let reference = hex(&Sha256::digest(serde_json::to_vec(&original.traces)?));
     let mut failures = BTreeMap::new();
     for (key, trace) in &original.traces {
@@ -689,17 +743,6 @@ fn measure(
         }
     }
     original.traces.retain(|key, _| !failures.contains_key(key));
-    let game = Game {
-        choices,
-        expressions,
-        path,
-        out,
-        story,
-        scripts: &scripts,
-        options,
-        original,
-        paths,
-    };
     let mut result = game.measure()?;
     if !failures.is_empty() {
         result["archive_failures"] = json!(failures);
@@ -733,8 +776,12 @@ fn run_set(
                     .map_err(|e| format!("{name}: {e}"))?;
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 eprintln!(
-                    "[{n}/{}] {name} ({:.2} games/min)",
+                    "[{n}/{}] {name}{} ({:.2} games/min)",
                     dirs.len(),
+                    measured["recovered"]["quality"]["performance"]["decompile_ns"]
+                        .as_u64()
+                        .map(|ns| format!(" decompiled in {:.3}s", ns as f64 / 1e9))
+                        .unwrap_or_default(),
                     60.0 * n as f64 / start.elapsed().as_secs_f64()
                 );
                 Ok::<_, String>((name.to_owned(), measured))
@@ -754,11 +801,47 @@ pub fn run(options: &Options) -> Result<bool> {
         return Err("duplicate seed".into());
     }
     let paths = files(&options.corpus)?;
-    let scripts = scripts_in(&options.corpus)?;
     let dirs: Vec<_> = paths.iter().filter(|p| p.is_dir()).collect();
     if dirs.is_empty() {
         return Err("need input scripts and games".into());
     }
+    if options.quality_only {
+        fs::create_dir(&options.output)?;
+        if let Some(path) = &options.baseline {
+            let old: Value = serde_json::from_slice(&fs::read(path)?)?;
+            for dir in &dirs {
+                let name = dir
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .ok_or("invalid game name")?;
+                let digest = hex(&Sha256::digest(fs::read(input(dir, name)?)?));
+                if old["games"][name]["sha256"] != digest {
+                    return Err(format!("{name}: baseline story mismatch").into());
+                }
+            }
+        }
+        let games = run_set(options, &dirs, &[], &BTreeMap::new())?;
+        let ratchet = quality::ratchet(&games, !options.stories_only)?;
+        let mut good = true;
+        for (name, game) in games.as_object().unwrap() {
+            let timing = &game["recovered"]["quality"]["performance"];
+            if timing["under_limit"] != true {
+                eprintln!(
+                    "{name}: decompilation took {} ns (must be under 60 s)",
+                    timing["decompile_ns"]
+                );
+                good = false;
+            }
+        }
+        let report = json!({"games":games,"ratchet":ratchet});
+        fs::write(
+            options.output.join("report.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        return Ok(good);
+    }
+    let scripts = scripts_in(&options.corpus)?;
     let compiler = Command::new("timeout")
         .args(["30", "zilf", "--version"])
         .output()?;

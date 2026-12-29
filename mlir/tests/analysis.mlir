@@ -3915,3 +3915,65 @@ func.func @handler() -> i16 attributes {z.address = 2000 : i32} {
   return %done : i16
 }
 }
+
+// -----
+
+// The return completes the counter's cycle. The comparison with the
+// previous count depends on that cycle. Only the random bound is independent.
+module attributes {z.version = 3 : i32, z.entry = @counter,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @counter
+// PROVEN-LABEL: func.func @counter
+func.func @counter() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %last = arith.constant 25000 : i16
+  %bound = z.random %last
+  cf.br ^step(%zero : i16)
+^step(%i: i16):
+  // CHECK: call @pass{{.*}}z.out = [#z.range<0 to 24999 by 1>]
+  // PROVEN: call @pass{{.*}}z.out = [#z.range<0 to 24999 by 1>]
+  %copy = func.call @pass(%i) : (i16) -> i16
+  %next = arith.addi %copy, %one : i16
+  %more = arith.cmpi slt, %next, %bound : i16
+  %up = arith.cmpi sgt, %next, %copy : i16
+  %continue = arith.andi %up, %more : i1
+  cf.cond_br %continue, ^step(%next : i16), ^end
+^end:
+  // CHECK: return{{.*}}z.in = [#z.range<1 to 25000 by 1>]
+  // PROVEN: return{{.*}}z.in = [#z.range<1 to 25000 by 1>]
+  return %next : i16
+}
+func.func @pass(%arg: i16) -> i16 {
+  return %arg : i16
+}
+}
+
+// -----
+
+// Ordered writes restrict later uses of the base only along paths
+// dominated by each write.
+module attributes {z.version = 3 : i32, z.entry = @prefix, z.dynamic_end = 1024 : i32} {
+// CHECK-LABEL: func.func @prefix
+func.func @prefix() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %three = arith.constant 3 : i16
+  %p = z.loadw %zero[%one]
+  z.storew %one, %p[%zero]
+  z.storew %one, %p[%one]
+  %test = arith.cmpi eq, %p, %zero : i16
+  cf.cond_br %test, ^exit, ^more
+^more:
+  z.storew %one, %p[%two]
+  z.storew %one, %p[%three]
+  // CHECK: z.loadb{{.*}}z.in = [#z.range<0 to 1016 by 1>, #z.numbers<1>]
+  %a = z.loadb %p[%one]
+  cf.br ^exit
+^exit:
+  // CHECK: z.loadb{{.*}}z.in = [#z.range<0 to 1020 by 1>, #z.numbers<0>]
+  %b = z.loadb %p[%zero]
+  return %b : i16
+}
+}

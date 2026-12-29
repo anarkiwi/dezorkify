@@ -48,6 +48,45 @@ fn replay_and_gate() {
     let report = |name: &str| -> Value {
         serde_json::from_slice(&fs::read(dir.join(name).join("report.json")).unwrap()).unwrap()
     };
+    let quick = run("quality", &["--quality-only"]);
+    assert!(quick.status.success(), "{quick:?}");
+    let result = report("quality");
+    let quality = &result["games"]["lamp"]["recovered"]["quality"];
+    assert!(quality["replay"].is_null());
+    assert_eq!(quality["performance"]["under_limit"], true);
+    assert_eq!(result["ratchet"]["deadline"]["lamp"], 0);
+    assert_eq!(result["ratchet"]["higher"]["lamp"], 0);
+    let scan = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .current_dir(dir)
+        .args([
+            "zil-metrics",
+            "quality/lamp/recovered/recovered.zil",
+            "--original",
+            "corpus/lamp/source",
+        ])
+        .output()
+        .unwrap();
+    assert!(scan.status.success(), "{scan:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&scan.stdout).unwrap()["quality"]["zil"],
+        quality["zil"]
+    );
+    let next = run(
+        "next",
+        &["--quality-only", "--baseline", "quality/report.json"],
+    );
+    assert!(next.status.success(), "{next:?}");
+    let compared = report("next");
+    assert_eq!(
+        compared["games"]["lamp"]["recovered"]["quality"]["zil"]["three_way"]["count"],
+        0
+    );
+    fs::write(dir.join("bad.json"), "{}").unwrap();
+    assert!(
+        !run("bad", &["--quality-only", "--baseline", "bad.json"])
+            .status
+            .success()
+    );
     let first = run("first", &[]);
     assert!(first.status.success(), "{first:?}");
     let mut baseline = report("first");
@@ -72,6 +111,12 @@ fn replay_and_gate() {
     );
     let recovered = &lamp["recovered"];
     assert_eq!(recovered["built"], true);
+    assert_eq!(quality["zil"], recovered["quality"]["zil"]);
+    assert_eq!(recovered["quality"]["replay"]["runs"], recovered["runs"]);
+    assert_eq!(
+        recovered["quality"]["bytecode"]["comparison"],
+        recovered["comparison"]
+    );
     assert_eq!(recovered["versus_control"]["light:1"]["pass"], false);
     assert_eq!(recovered["objects"]["names"]["f1"], 1.0);
     let runs = recovered["runs"].as_object().unwrap();

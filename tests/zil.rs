@@ -45,6 +45,16 @@ fn rebuild(bytes: &[u8], version: u8) -> Vec<u8> {
             .unwrap()
             > 0
     );
+    assert_eq!(
+        report["quality"]["zil"]["recovered"]["routines"],
+        source.matches("<ROUTINE ").count()
+    );
+    assert!(
+        report["quality"]["performance"]["decompile_ns"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     compile(&source, version)
 }
 

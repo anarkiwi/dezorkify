@@ -116,3 +116,31 @@ fn recovery_is_repeatable() {
     assert!(weak.get("globals").is_none());
     assert!(weak.get("without").is_none());
 }
+
+#[test]
+fn widening_preserves_the_strict_bound_between_mutually_growing_counters() {
+    for reverse in [false, true] {
+        let result = mlir_opt()
+            .arg("mlir/tests/feedback.mlir")
+            .arg(format!(
+                "--pass-pipeline=builtin.module(z-analyze{{trace=true reverse={reverse}}})"
+            ))
+            .output()
+            .unwrap();
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{log}");
+        let visits: usize = log
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("visits="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(visits < i16::MAX as usize, "{log}");
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.contains("z.set 16,") && l.contains("#z.range<1 to 32767 by 1>")),
+            "{text}"
+        );
+    }
+}

@@ -29,9 +29,30 @@ jobs:
           target: ${{ matrix.target }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: quality
+          outputs: type=local,dest=out/quality
+          cache-from: type=gha,scope=quality
+          cache-to: type=gha,mode=max,scope=quality
+      - name: Check ZIL, pair coverage and decompilation time
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          pip install 'https://codeload.github.com/anarkiwi/virtuous-cycles/zip/bde1cd4ea58cd8222b181b22a4984ff90c1fe161'
+          virtuous-cycles check --against "$BASE"
   ci:
     if: always()
-    needs: [test]
+    needs: [test, quality]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

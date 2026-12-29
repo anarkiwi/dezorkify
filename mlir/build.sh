@@ -11,7 +11,7 @@ for kind in op-decls:Z.h op-defs:Z.cpp dialect-decls:ZDialect.h dialect-defs:ZDi
 done
 jobs=
 for part in any objects basis ends equal memory roles facts loops analyze z; do
-    "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exceptions -fPIC \
+    "${CXX:-g++}" -std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exceptions -fPIC \
         -isystem "$llvm/include" -I "$out" -c "$here/$part.cpp" -o "$out/$part.o" &
     jobs="$jobs $!"
 done

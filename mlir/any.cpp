@@ -42,7 +42,7 @@ Any Sets::origins(ArrayRef<int> numbers) {
       numbers, [](int number) { return number < 0 || number >= 64; }));
   llvm::sort(tables);
   tables.erase(llvm::unique(tables), tables.end());
-  return tables.size() > Few ? anywhere : of(tables, nullptr);
+  return tables.size() > Few ? anywhere : ordered(tables, nullptr, true);
 }
 
 Any Sets::of(ArrayRef<int> numbers) { return of(numbers, origins(numbers)); }
@@ -78,12 +78,22 @@ Any Sets::of(ArrayRef<int> numbers, Any from, bool exact) {
   SmallVector<int> sorted(numbers);
   llvm::sort(sorted);
   sorted.erase(llvm::unique(sorted), sorted.end());
+  return ordered(sorted, from, exact);
+}
+
+/// Intern a sorted set without sorting its elements again.
+Any Sets::ordered(ArrayRef<int> sorted, Any from, bool exact) {
+  if (sorted.empty())
+    return nullptr;
   Numbers made;
   made.low = sorted.front();
   made.high = sorted.back();
   made.stride = 0;
-  for (int number : sorted)
+  for (int number : sorted) {
     made.stride = std::gcd(made.stride, number - made.low);
+    if (made.stride == 1)
+      break;
+  }
   if (sorted.size() <= Few)
     made.few = sorted;
   else if (exact || llvm::count_if(sorted, [&](int number) {
@@ -102,7 +112,7 @@ Any Sets::range(int low, int high, int stride, Any from) {
     SmallVector<int> numbers;
     for (int number = low; number <= high; number += stride)
       numbers.push_back(number);
-    return of(numbers, from);
+    return ordered(numbers, from, true);
   }
   Numbers made;
   made.low = low;
@@ -112,20 +122,22 @@ Any Sets::range(int low, int high, int stride, Any from) {
   return unique(made);
 }
 
-Any Sets::join(Any a, Any b) {
-  if (a == b || !b)
-    return a;
-  if (!a)
-    return b;
+Any Sets::combine(Any a, Any b) {
   if (b < a)
     std::swap(a, b);
   if (Any made = joins.lookup({a, b}))
     return made;
   Any from = joinFrom(a->from, b->from);
   if (!a->all().empty() && !b->all().empty()) {
-    SmallVector<int> both(a->all());
-    both.append(b->all().begin(), b->all().end());
-    return joins[{a, b}] = of(both, from, true);
+    ArrayRef<int> x = a->all(), y = b->all();
+    SmallVector<int> both;
+    both.reserve(x.size() + y.size());
+    std::set_union(x.begin(), x.end(), y.begin(), y.end(),
+                   std::back_inserter(both));
+    Any result = both.size() == x.size()   ? with(a, from)
+                 : both.size() == y.size() ? with(b, from)
+                                           : ordered(both, from, true);
+    return joins[{a, b}] = result;
   }
   int stride = std::gcd(std::gcd(a->stride, b->stride), a->low - b->low);
   Any result =
@@ -160,10 +172,13 @@ Any Sets::join(Any a, Any b) {
 Any Sets::clamp(Any a, int low, int high) {
   if (!a || (low <= a->low && a->high <= high))
     return a;
-  if (!a->all().empty())
-    return of(to_vector(llvm::make_filter_range(
-                  a->all(), [&](int n) { return low <= n && n <= high; })),
-              a->from, true);
+  if (low > high || low > a->high || high < a->low)
+    return nullptr;
+  if (auto list = a->all(); !list.empty()) {
+    auto begin = llvm::lower_bound(list, low),
+         end = llvm::upper_bound(list, high);
+    return ordered(ArrayRef<int>(begin, end), a->from, true);
+  }
   if (low > a->low)
     low += (a->stride - (low - a->low) % a->stride) % a->stride;
   else
@@ -178,9 +193,9 @@ Any Sets::meet(Any a, Any b) {
   if (a->all().empty() && !b->all().empty())
     std::swap(a, b);
   if (!a->all().empty())
-    return of(to_vector(llvm::make_filter_range(
-                  a->all(), [&](int n) { return b->contains(n); })),
-              from, true);
+    return ordered(to_vector(llvm::make_filter_range(
+                       a->all(), [&](int n) { return b->contains(n); })),
+                   from, true);
   if (a->stride < b->stride)
     std::swap(a, b);
   return with(clamp(a, b->low, b->high), from);
@@ -198,10 +213,14 @@ Any Sets::addressesOnly(Any a) {
 Any Sets::without(Any a, int number) {
   if (!a || !a->contains(number))
     return a;
-  if (!a->all().empty())
-    return of(to_vector(llvm::make_filter_range(
-                  a->all(), [&](int n) { return n != number; })),
-              a->from, true);
+  if (!a->all().empty()) {
+    auto [item, inserted] = exclusions.try_emplace({a, number});
+    if (inserted)
+      item->second = ordered(to_vector(llvm::make_filter_range(
+                                 a->all(), [&](int n) { return n != number; })),
+                             a->from, true);
+    return item->second;
+  }
   if (!number && a->payload) {
     Any rest = addressesOnly(a);
     return a->one ? join(rest, of(1, a->from)) : rest;

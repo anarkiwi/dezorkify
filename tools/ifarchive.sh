@@ -1,24 +1,32 @@
 #!/usr/bin/env bash
 # Materialize the pinned IF Archive corpus for roundtrip --stories-only.
 set -euo pipefail
-if [[ $# != 1 || -z $1 || -e $1 ]]; then
-    echo "usage: $0 NEW_DIRECTORY" >&2
+if [[ $# == 0 || -z $1 || -e $1 ]]; then
+    echo "usage: $0 NEW_DIRECTORY [ID ...]" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 cache=${IFARCHIVE_CACHE:-"$root/.fixturecache/ifarchive"}
 dest=${1%/}
+shift
+declare -A requested=()
+for id in "$@"; do
+    [[ $id =~ ^[a-z0-9]+$ ]]
+    requested[$id]=1
+done
 mkdir -p -- "$cache" "$(dirname "$dest")"
 stage=$(mktemp -d -- "$dest.tmp.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 manifest="$root/tests/ifarchive.tsv"
 total=$(wc -l <"$manifest")
+if (( $# )); then total=${#requested[@]}; fi
 n=0
 declare -A seen
 while read -r id language path sha; do
     [[ $id =~ ^[a-z0-9]+$ && $path =~ ^[a-zA-Z0-9_./+-]+\.z[34568]$ && $path != *..* && $sha =~ ^[a-f0-9]{64}$ ]]
     [[ ! -v seen[$sha] ]] || { echo "duplicate story $path" >&2; exit 1; }
     seen[$sha]=1
+    if (( $# )) && [[ ! -v requested[$id] ]]; then continue; fi
     file="$cache/$id.${path##*.}"
     if [[ ! -f $file ]]; then
         curl -fsSL --retry 3 --max-time 90 "https://www.ifarchive.org/if-archive/games/zcode/$path" -o "$stage/download"
@@ -50,5 +58,9 @@ while read -r id language path sha; do
         printf '[%d/%d] %s (%d games/min)\n' "$n" "$total" "$path" "$((60*n/(SECONDS+1)))" >&2
     fi
 done <"$manifest"
+if (( n != total )); then
+    echo "expected $total stories, found $n" >&2
+    exit 1
+fi
 printf '%s\n' '' '' i z n s e w i >"$stage/short.txt"
 mv -T -- "$stage" "$dest"
