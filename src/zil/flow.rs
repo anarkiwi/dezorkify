@@ -322,6 +322,108 @@ impl<'a> Tree<'a> {
         matches!(self.blocks[id].as_slice(), [Stmt::Cond { .. }])
     }
 
+    /// Unnamed joins have no incoming transfers. Inline them in allocation
+    /// order, before considering adjacent guards across their boundaries.
+    fn terminal_ladders(&mut self, exits: Vec<usize>, m: &mut Metrics) {
+        if exits.is_empty() {
+            return;
+        }
+        let mut terminal = vec![false; self.blocks.len()];
+        for yes in exits {
+            terminal[yes] = true;
+        }
+        for id in 0..self.blocks.len() {
+            if self.blocks[id].iter().any(|s| matches!(s, Stmt::Join(..))) {
+                let mut pending = std::mem::take(&mut self.blocks[id]);
+                pending.reverse();
+                while let Some(stmt) = pending.pop() {
+                    if let Stmt::Join(_, child) = stmt {
+                        pending.extend(self.blocks[child].drain(..).rev());
+                    } else {
+                        self.blocks[id].push(stmt);
+                    }
+                }
+            }
+        }
+        // A sole nested guard shares the failure continuation. The inner
+        // success edge determines whether the combined test exits.
+        for id in 0..self.blocks.len() {
+            let mut block = std::mem::take(&mut self.blocks[id]);
+            for stmt in &mut block {
+                let Stmt::Cond {
+                    tests,
+                    invert,
+                    yes,
+                    no: None,
+                    ..
+                } = stmt
+                else {
+                    continue;
+                };
+                while (*invert || tests.len() == 1)
+                    && matches!(
+                        self.blocks[*yes].as_slice(),
+                        [Stmt::Cond {tests, invert, no: None, ..}] if *invert || tests.len() == 1
+                    )
+                {
+                    let Some(Stmt::Cond {
+                        tests: mut next,
+                        invert: inner,
+                        yes: child,
+                        ..
+                    }) = self.blocks[*yes].pop()
+                    else {
+                        unreachable!()
+                    };
+                    if !*invert {
+                        tests[0].0 = !tests[0].0;
+                        *invert = true;
+                    }
+                    if !inner {
+                        next[0].0 = !next[0].0;
+                    }
+                    if tests.len() == 1 && next.len() == 1 {
+                        m.cognitive += 1;
+                    }
+                    tests.append(&mut next);
+                    *yes = child;
+                }
+            }
+            self.blocks[id] = block;
+        }
+        for id in (0..self.blocks.len()).rev() {
+            let mut tail = Vec::new();
+            for (at, mut stmt) in std::mem::take(&mut self.blocks[id])
+                .into_iter()
+                .enumerate()
+                .rev()
+            {
+                if let Stmt::Cond { yes, no, .. } = &mut stmt
+                    && terminal[*yes]
+                    && !tail.is_empty()
+                {
+                    // An exiting arm skips the following test. Keep a shared
+                    // default outside the ladder unless nesting would hide it.
+                    let other = if matches!(tail.last(), Some(Stmt::Cond { .. })) {
+                        Some(vec![tail.pop().unwrap()])
+                    } else if self.single_cond(*yes) || (terminal[id] && at == 0) {
+                        tail.reverse();
+                        Some(std::mem::take(&mut tail))
+                    } else {
+                        None
+                    };
+                    if let Some(other) = other {
+                        *no = Some(self.blocks.len());
+                        self.blocks.push(other);
+                    }
+                }
+                tail.push(stmt);
+            }
+            tail.reverse();
+            self.blocks[id] = tail;
+        }
+    }
+
     /// Normalize loop exits before costing their enclosed decisions. The
     /// explicit order handles suffix blocks created during normalization.
     fn plan(&mut self, g: &Graph, plan: &mut Plan) {
@@ -543,6 +645,7 @@ pub(super) fn measure(
     };
     let mut steps = vec![Step::Tree(0, g.order.len())];
     let mut tree = Tree::default();
+    let mut exits = Vec::new();
     let mut block = tree.block();
     let mut exit = false;
     while let Some(step) = steps.pop() {
@@ -668,6 +771,9 @@ pub(super) fn measure(
             m.decisions += tests.len();
             m.cognitive += usize::from(tests.len() > 1);
             let yes = tree.block();
+            if g.terminates(&taken) {
+                exits.push(yes);
+            }
             let no = if g.terminates(&taken) || matches!(other, Step::Skip) {
                 steps.push(other);
                 steps.push(Step::Resume(block));
@@ -699,6 +805,9 @@ pub(super) fn measure(
                 steps.push(Step::Form(form.clone()));
             }
         }
+    }
+    if !g.nodes.iter().any(|node| node.named || node.repeat) {
+        tree.terminal_ladders(exits, &mut m);
     }
     tree.plan(&g, plan);
     exit &= g.nodes.iter().any(|n| n.repeat || n.named);
@@ -921,7 +1030,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result,
-            "<COND (<A>\n  <RFALSE>)>\n<COND (<NOT <B>>\n  <RTRUE>)>\n<QUIT>"
+            "<COND (<A>\n  <RFALSE>\n) (<NOT <B>>\n  <RTRUE>)>\n<QUIT>"
         );
     }
 
@@ -951,6 +1060,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, "<COND (<AND <A> <B>>\n  <C>)>\n<RTRUE>");
+    }
+
+    #[test]
+    fn guards_with_shared_failure_form_a_positive_ladder() {
+        let text = body(
+            &[0x90, 0, 0xc5, 0x90, 0, 0x43, 0xb1, 0x90, 0, 0xc1, 0x9b, 7],
+            &["<A>", "<B>", "<RFALSE>", "<C>", "<RETURN 7>"],
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "<COND (<OR <A> <B>>\n  <RFALSE>\n) (<C>\n  <RTRUE>\n) (T\n  <RETURN 7>)>"
+        );
     }
 
     #[test]
@@ -1021,7 +1143,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             text,
-            "<COND (<A>\n  <COND (<NOT <C>>\n    <Q>)>\n  <RFALSE>)>\n<COND (<NOT <B>>\n  <P>)>\n<RTRUE>"
+            "<COND (<A>\n  <COND (<NOT <C>>\n    <Q>)>\n  <RFALSE>\n) (<NOT <B>>\n  <P>)>\n<RTRUE>"
         );
     }
 

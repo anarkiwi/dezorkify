@@ -313,3 +313,60 @@ fn discarded_random_still_advances_the_generator() {
     assert!(!source.contains("<PUSH <RANDOM"), "{source}");
     assert_eq!(zap::play(&rebuild(&source), ""), zap::play(&original, ""));
 }
+
+#[test]
+fn terminal_ladder_short_circuits_effectful_tests() {
+    let original = game(
+        "go(0)
+        call_2s @choose 0 -> sp
+        print_num sp
+        call_2s @choose 1 -> sp
+        print_num sp
+        call_2s @choose 2 -> sp
+        print_num sp
+        quit
+        choose(1)
+        call_vs @mark 4 l1 -> sp
+        jz sp ?rfalse
+        call_vs @mark 5 l1 -> sp
+        je sp 1 ?rtrue
+        ret 7
+        mark(2)
+        print_num l1
+        ret l2",
+    )
+    .story();
+    let expected = zap::play(&original, "");
+    assert_eq!(expected, "40451457");
+    let source = recover(original);
+    assert_eq!(source.matches("<COND ").count(), 1, "{source}");
+    assert_eq!(zap::play(&rebuild(&source), ""), expected);
+}
+
+#[test]
+fn falling_arm_reaches_shared_work_after_the_guard() {
+    let original = game(
+        "go(0)
+        call_2s @choose 0 -> sp
+        print_num sp
+        call_2s @choose 1 -> sp
+        print_num sp
+        call_2s @choose 2 -> sp
+        print_num sp
+        quit
+        choose(1)
+        je l1 2 ?continue
+        jz l1 ?fall
+        print_num 3
+        ret 4
+        fall:
+        print_num 5
+        continue:
+        print_num 6
+        ret 7",
+    )
+    .story();
+    let expected = zap::play(&original, "");
+    assert_eq!(expected, "5673467");
+    assert_eq!(zap::play(&rebuild(&recover(original)), ""), expected);
+}
