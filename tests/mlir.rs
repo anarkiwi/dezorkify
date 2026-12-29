@@ -672,6 +672,42 @@ fn opaque_address(bytes: &[u8], address: u16) -> [u8; 10] {
     [0x0f, 0, 1, 0, 0xd5, 0x8f, 0, high, low, 0]
 }
 
+#[test]
+fn legal_accesses_keep_wrapped_word_indices_and_aligned_bases() {
+    let mut bytes = room_for_code();
+    let code = [
+        0x0f, 0, 1, 1, // loadw 0 1 -> l1
+        0xcf, 0x2f, 0x80, 0, 1, 2, // loadw -32768 l1 -> l2
+        0x56, 1, 2, 3, // mul l1 2 -> l3
+        0xe1, 0x97, 3, 2, 7,    // storew l3 2 7
+        0xb0, // rtrue
+    ];
+    let start = make::SINGLE + 1;
+    bytes[start..start + code.len()].copy_from_slice(&code);
+    for size in [bytes.len(), 0x9000] {
+        bytes.resize(size, 0);
+        let story = Story::new(bytes.clone()).unwrap();
+        let text = Module::new(&story, &[], false).text;
+        let facts = analyze(&story, &text, "assume=FOUND closed=true");
+        let at =
+            |offset: usize| &facts.all[&(Some(make::SINGLE as u32), (start + offset) as u32, 0)];
+        let index = &at(4).operands[1];
+        let base = &at(14).operands[1];
+        for n in 0..=u16::MAX {
+            let read = 0x8000u16.wrapping_add(n.wrapping_mul(2));
+            if usize::from(read) + 1 < size {
+                assert!(index.has(n), "{size:#x}: {n:#x} missing from {index}");
+            }
+            let write = n.wrapping_add(4);
+            let fits = usize::from(write) + 1 < make::STATIC;
+            assert_eq!(base.has(n), fits && n % 2 == 0, "{n:#x} in {base}");
+        }
+        if size < 0x8000 {
+            assert!(!index.has(0x8000));
+        }
+    }
+}
+
 /// The routine that the story starts with is a target like others if data names it.
 #[test]
 fn a_main_routine_can_be_dispatched_to() {

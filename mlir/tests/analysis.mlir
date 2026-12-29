@@ -2668,7 +2668,7 @@ func.func @start() -> i16 {
   %first = arith.addi %table, %one : i16
   cf.br ^turn(%first, %count : i16, i16)
 ^turn(%p: i16, %n: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<0 to 254 by 1>, #z.numbers<0>]}
   %word = z.loadw %p[%zero]
   %next = arith.addi %p, %two : i16
   %left = arith.subi %n, %one : i16
@@ -2781,14 +2781,14 @@ func.func @start() -> i16 {
 ^end:
   return %zero : i16
 ^unknown(%q: i16, %m: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<0 to 254 by 1>, #z.numbers<0>]}
   %word.q = z.loadw %q[%zero]
   %next.q = arith.addi %q, %two : i16
   %left.m = arith.subi %m, %one : i16
   %more.m = arith.cmpi sgt, %left.m, %zero : i16
   cf.cond_br %more.m, ^unknown(%next.q, %left.m : i16, i16), ^tested(%first : i16)
 ^tested(%r: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<0 to 254 by 1>, #z.numbers<0>]}
   %word.r = z.loadw %r[%zero]
   %next.r = arith.addi %r, %two : i16
   %stop = z.random %most
@@ -2828,7 +2828,7 @@ func.func @start() -> i16 {
 ^then:
   cf.br ^many(%a, %over : i16, i16)
 ^many(%many.p: i16, %many.n: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [#z.range<-32768 to 32766 by 2>, #z.numbers<0>]
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<0 to 254 by 2>, #z.numbers<0>]
   %many.word = z.loadw %many.p[%zero]
   %many.next = arith.addi %many.p, %two : i16
   %many.left = arith.subi %many.n, %one : i16
@@ -2932,7 +2932,7 @@ func.func @start() -> i16 {
   %first = arith.addi %table, %one : i16
   cf.br ^turn(%lone, %first, %count : i16, i16, i16)
 ^turn(%q: i16, %p: i16, %n: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [#z.range<-32768 to 32766 by 2>, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<0 to 254 by 2>, #z.numbers<0>]}
   %0 = z.loadw %q[%zero]
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<7, 8, 9>]}
   %word = z.loadw %p[%zero]
@@ -3030,7 +3030,7 @@ func.func @start() -> i16 {
   %first = arith.addi %table, %one : i16
   cf.br ^turn(%first, %count : i16, i16)
 ^turn(%p: i16, %n: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<0 to 254 by 1>, #z.numbers<0>]}
   %word = z.loadw %p[%zero]
   %next = arith.addi %p, %two : i16
   // CHECK: arith.subi{{.*}}{z.in = [#z.numbers<1, 2>, #z.numbers<1>]
@@ -3686,5 +3686,35 @@ func.func @start() -> i16 {
   // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 2>]
   %high = z.loadb %copy[%two]
   return %either : i16
+}
+}
+
+// -----
+
+// A successful store constrains the same pointer only on dominated paths.
+module attributes {z.version = 3 : i32, z.entry = @writable,
+    z.dynamic_end = 128 : i32, z.static_end = 512 : i32} {
+// CHECK-LABEL: func.func @writable
+// PROVEN-LABEL: func.func @writable
+func.func @writable() -> i16 {
+  %zero = arith.constant 0 : i16
+  %two = arith.constant 2 : i16
+  %p = z.loadw %zero[%zero]
+  %choice = z.loadw %zero[%two]
+  %test = arith.cmpi eq, %choice, %zero : i16
+  cf.cond_br %test, ^write, ^join
+^write:
+  // CHECK: z.storew{{.*}}z.in = [#z.numbers<0>, #z.range<-4 to 122 by 1>, #z.numbers<2>]
+  // PROVEN: z.storew{{.*}}z.in = [#z.numbers<0>, #z.range<-4 to 122 by 1>, #z.numbers<2>]
+  z.storew %zero, %p[%two]
+  // CHECK: z.loadb{{.*}}z.in = [#z.range<0 to 122 by 1>, #z.numbers<0>]
+  %byte = z.loadb %p[%zero]
+  cf.br ^join
+^join:
+  // CHECK: z.loadw{{.*}}z.in = [#z.range<0 to 510 by 1>, #z.numbers<0>]
+  %word = z.loadw %p[%zero]
+  // CHECK: z.storeb{{.*}}z.in = [#z.numbers<0>, #z.numbers<2>, #z.range<-2 to 125 by 1>]
+  z.storeb %zero, %two[%choice]
+  return %word : i16
 }
 }
