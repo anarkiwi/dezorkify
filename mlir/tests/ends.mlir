@@ -688,6 +688,8 @@ func.func @first() -> i16 {
   cf.cond_br %first, ^load, ^advance
 ^load:
   %word = z.loadw %ptr[%zero]
+  // CHECK: z.loadb{{.*}}z.in = [#z.numbers<1002, 1006, 1010, 1014, 1018>, #z.numbers<1>]
+  %other = z.loadb %ptr[%one]
   // CHECK: arith.addi{{.*}}z.out = [#z.range<-32766 to 32766 by 4>]
   %after = arith.addi %ptr, %four : i16
   %stop = arith.cmpi eq, %word, %one : i16

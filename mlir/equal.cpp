@@ -93,16 +93,23 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
     return representative ? representative : leader;
   };
   bool source = body.getParentOp()->hasAttr("z.source");
-  uintptr_t versions = 0;
+  SmallVector<MemoryVersion> versions{{nullptr, nullptr, 0}};
+  DenseMap<Block *, unsigned> exits;
+  SmallVector<std::pair<Operation *, unsigned>> reads;
   SmallVector<std::tuple<Block *, uintptr_t, uintptr_t>> work{
       {&body.front(), 0, 0}};
   while (!work.empty()) {
     auto [block, version, globals] = work.pop_back_val();
-    if (joins.contains(block))
-      globals = version = ++versions;
+    if (joins.contains(block)) {
+      globals = version = versions.size();
+      versions.push_back({nullptr, block, 0});
+    }
     for (Operation &op : *block) {
+      if (isa<Loadb, Loadw, func::CallOp>(op))
+        reads.emplace_back(&op, version);
       if (writes(op)) {
-        version = ++versions;
+        versions.push_back({&op, nullptr, unsigned(version)});
+        version = versions.size() - 1;
         APInt n;
         if (!isa<Push, Pop>(op) &&
             !(isa<Setvar>(op) &&
@@ -149,12 +156,14 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
         roots[value] = mask & 1 ? left : right;
       }
     }
+    exits[block] = version;
     if (!body.hasOneBlock())
       for (DominanceInfoNode *child : dominance.getNode(block)->children())
         work.push_back({child->getBlock(), version, globals});
   }
   for (auto [read, def] : frameCopies(body))
     firsts[read] = first(def);
+  memory.resolve(*this, dominance, versions, exits, reads);
 }
 
 /// A comparison whose equality edge is the only edge from source to target.

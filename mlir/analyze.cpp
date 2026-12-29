@@ -631,6 +631,7 @@ struct State {
 struct Structure {
   Structure(ModuleOp module, AnalysisManager &manager)
       : dominance(manager.getAnalysis<DominanceInfo>()) {
+    equals.memory.summarize(module, dominance);
     for (auto function : module.getOps<func::FuncOp>()) {
       equals.add(function.getBody(), dominance);
       for (Block &block : function.getBody())
@@ -980,8 +981,14 @@ private:
   struct Partition : Tracked {
     SmallVector<std::pair<Any, Any>, 0> parts;
   };
-  DenseMap<Operation *, Operation *> copies, stores;
-  Operation *lastStore(Operation *load);
+  DenseMap<Operation *, Operation *> copies;
+  Any forwarded(const z::MemoryFlow::Sources &sources) {
+    Any made = nullptr;
+    for (Value source : sources.values)
+      made = sets.join(made,
+                       sets.low(read(stateOf(source)).value(), sources.width));
+    return made;
+  }
   DenseMap<Operation *, Partition> fields;
   const z::Equals &equals;
   const DenseMap<Block *, z::Loop> &loops;
@@ -1892,8 +1899,6 @@ Any Analyzer::legal(Any operand, int scale, int low, int high, int last) {
 /// indices differing by half the address space have the same image.
 void Analyzer::project(Operation *op, Any &base, Any &index,
                        ArrayRef<z::End> tables) {
-  if (!isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op))
-    return;
   int width = isa<z::Loadw, z::Storew>(op) ? 2 : 1;
   int last = (isa<z::Storeb, z::Storew>(op) ? dynamicEnd : staticEnd) - width;
   bool findBase = base->all().empty();
@@ -1952,17 +1957,15 @@ void Analyzer::project(Operation *op, Any &base, Any &index,
 /// operands so that a writable interval cannot become a table origin.
 Any Analyzer::afterStores(Operation *op, Value value, Any any) {
   if (any && any->all().empty())
-    for (Operation *user : value.getUsers()) {
-      if (!isa<z::Storeb, z::Storew>(user) || user->getOperand(1) != value)
-        continue;
-      APInt index;
-      if (!matchPattern(user->getOperand(2), m_ConstantInt(&index)) ||
-          !dominance.properlyDominates(user, op))
-        continue;
-      int width = isa<z::Storew>(user) ? 2 : 1;
-      int by = width * index.getSExtValue();
-      any = legal(any, 1, by, by, dynamicEnd - width);
-    }
+    equals.memory.writesThrough(value, equals, [&](z::MemoryFlow::Write write) {
+      if (!dominance.properlyDominates(write.op, op))
+        return;
+      Any index = write.index ? stateOf(write.index).value() : sets.of(0);
+      if (index)
+        any = legal(any, 1, write.offset + write.width * index->low,
+                    write.offset + write.width * index->high,
+                    dynamicEnd - write.width);
+    });
   return any;
 }
 
@@ -2140,40 +2143,12 @@ static bool variableAddress(Operation *op, unsigned which, Any base,
          !op->getOperand(which + 1).getDefiningOp<arith::ConstantOp>();
 }
 
-/// An equal-index store across a unique path with no intervening writes.
-Operation *Analyzer::lastStore(Operation *load) {
-  auto [slot, inserted] = stores.try_emplace(load, nullptr);
-  if (!inserted)
-    return slot->second;
-  Block *block = load->getBlock();
-  Operation *previous = load->getPrevNode();
-  while (true) {
-    if (!previous) {
-      Block *pred = block->getSinglePredecessor();
-      if (!pred || !dominance.properlyDominates(pred, block))
-        return nullptr;
-      block = pred;
-      previous = block->getTerminator();
-    }
-    if (isa<z::Get, z::Loadw, z::Loadb, cf::BranchOp, cf::CondBranchOp>(
-            previous) ||
-        previous->getName().getDialectNamespace() ==
-            arith::ArithDialect::getDialectNamespace()) {
-      previous = previous->getPrevNode();
-      continue;
-    }
-    if ((isa<z::Loadw>(load) ? isa<z::Storew>(previous)
-                             : isa<z::Storeb>(previous)) &&
-        first(previous->getOperand(2)) == first(load->getOperand(1)))
-      slot->second = previous;
-    return slot->second;
-  }
-}
-
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
                    int width) {
+  if (const auto *sources = equals.memory.sources(op))
+    return forwarded(*sources);
   if (isa<z::Loadw, z::Loadb>(op) && base->low == base->high)
-    if (Operation *previous = lastStore(op)) {
+    if (Operation *previous = equals.memory.previous(op)) {
       Any to = at(previous->getOperand(1));
       if (to && to->low == base->low && to->high == base->high)
         return sets.low(at(previous->getOperand(0)), width);
@@ -3229,8 +3204,11 @@ bool Analyzer::call(Operation *op, std::optional<unsigned> target, Gate *gate,
   }
   if (!result)
     return false;
-  if (op->getNumResults())
+  if (op->getNumResults()) {
+    if (auto *sources = equals.memory.sources(op))
+      result = forwarded(*sources);
     give(op->getResult(0), result);
+  }
   return true;
 }
 
@@ -3970,8 +3948,12 @@ void Analyzer::tell(const z::Ends &tables,
           auto access = accesses.find(&op);
           Any base = access == accesses.end() ? nullptr : access->second.base;
           auto ends = base ? endsOf(&tables, &op, base) : ArrayRef<z::End>();
-          if (base && in.size() >= 2 && base == in[in.size() - 2])
+          if (base && isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op)) {
+            // Dominating loads may have excluded sentinels from the cursor.
+            in[in.size() - 2] = base;
+            in.back() = access->second.index;
             project(&op, in[in.size() - 2], in.back(), ends);
+          }
           for (auto [operand, any] : llvm::zip(op.getOperands(), in))
             told.in.push_back(fact(afterStores(&op, operand, any)));
           for (const z::End &end : ends) {
