@@ -291,6 +291,21 @@ public:
           if (reads == ReadWord && (elements & Address) == Text)
             emit("text-elements", at.getInt(), index + 1, Text);
         }
+    // An advancing pointer has an initial base and a recurrence on the
+    // same block argument. An invariant table with a changing index does not.
+    for (auto &[arg, incoming] : copies) {
+      if (!isa<BlockArgument>(arg) || !(get(arg) & TableBase))
+        continue;
+      if (!llvm::any_of(incoming, [&](Value value) {
+            auto add = value.getDefiningOp<arith::AddIOp>();
+            return add && (add.getLhs() == arg || add.getRhs() == arg);
+          }))
+        continue;
+      for (Value initial : incoming)
+        if (auto c = initial.getDefiningOp<arith::ConstantIntOp>();
+            c && c->hasAttr("z.operand"))
+          emit("induction-base", uint16_t(c.value()), 0, Table);
+    }
     DenseMap<Value, SmallVector<unsigned, 1>> saved;
     module.walk([&](z::Set set) {
       if (!matchPattern(set.getValue(), m_Constant()))

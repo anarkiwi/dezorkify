@@ -615,3 +615,42 @@ fn loop_carried_table_address() {
     );
     assert_eq!(zap::play(&rebuild(&original, 5), ""), "1927");
 }
+
+#[test]
+fn dictionary_before_short_verb_array() {
+    let mut bytes = zap::compile("grammar");
+    let original = bytes.clone();
+    let word = |at: usize| usize::from(u16::from_be_bytes([original[at], original[at + 1]]));
+    let g = word(12) + 6;
+    let dict = word(8);
+    let [p, a, b, v] = [word(g), word(g + 2), word(g + 4), word(g + 6)];
+    let line = word(v);
+    let start = word(14);
+    let header = dict + 1 + usize::from(bytes[dict]);
+    let length = header + 3 + usize::from(bytes[header]) * word(header + 1) - dict;
+    let prep = start + length;
+    let verbs = prep + v - p;
+    let actions = verbs + 2;
+    let before = actions + b - a;
+    let first = before + b - a;
+    bytes[start..prep].copy_from_slice(&original[dict..dict + length]);
+    bytes[prep..verbs].copy_from_slice(&original[p..v]);
+    bytes[actions..first].copy_from_slice(&original[a..a + 2 * (b - a)]);
+    bytes[first..first + 17].copy_from_slice(&original[line..line + 17]);
+    let count = word(p);
+    let mut patch = vec![
+        (8, start),
+        (g, prep),
+        (g + 2, actions),
+        (g + 4, before),
+        (g + 6, verbs),
+        (verbs, first),
+    ];
+    for i in 0..count {
+        patch.push((prep + 2 + 4 * i, start + word(p + 2 + 4 * i) - dict));
+    }
+    for (at, n) in patch {
+        bytes[at..at + 2].copy_from_slice(&(n as u16).to_be_bytes());
+    }
+    assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "item\nroom\n");
+}

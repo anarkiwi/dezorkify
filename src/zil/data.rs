@@ -265,6 +265,7 @@ pub(super) fn tables(
         dynamic.contains(at) || (*at >= layout.high && pure_end(layout, found, *at).is_some())
     };
     let mut bounds: BTreeSet<_> = words_in(values).map(u32::from).filter(in_data).collect();
+    bounds.extend(found.types.induction_bases.iter().copied().filter(in_data));
     let checked = found.inform.as_ref().map(|parser| &parser.checked);
     if layout.version == 6 || checked.is_some() {
         bounds.extend(found.types.computed_bases.iter().copied().filter(in_data));
@@ -301,12 +302,7 @@ pub(super) fn tables(
                 };
                 (*actual == Kind::Table).then_some(access)
             });
-            // SSA can establish a table base through a loop-carried local.
-            let stored_base = ins.op == Op::Store
-                && i == 1
-                && matches!(op, Operand::Large(_))
-                && found.types.literals.get(&(ins.pc, i)) == Some(&Kind::Table);
-            if !address_operand(ins.op, i) && access.is_none() && !stored_base {
+            if !address_operand(ins.op, i) && access.is_none() {
                 continue;
             }
             let at = match op {

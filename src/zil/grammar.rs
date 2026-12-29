@@ -95,6 +95,7 @@ pub(super) fn find(
     let short =
         story.layout().version >= 4 && !words.is_empty() && words.iter().all(|w| w.data.len() == 2);
     let stride = if short { 3 } else { 4 };
+    let encoded = if story.layout().version == 3 { 4 } else { 6 };
     let layout = story.layout();
     let memory = story.memory();
     let word = |at| memory.word(at).ok().map(u32::from);
@@ -114,7 +115,18 @@ pub(super) fn find(
             let end = p + 2 + stride * word(p)?;
             let compact = v < a && p == b + (b - a) && end == layout.dictionary;
             let full = end == v && a == v + 510;
-            (compact || full).then_some((Some(base), a, b, v, p))
+            // ZAPF can place the vocabulary first and allocate only the used
+            // verb slots. Syntax records start after the two action arrays.
+            let vocabulary_first = end == v
+                && layout.dictionary == layout.static_base
+                && words
+                    .last()
+                    .is_some_and(|w| w.address + (w.data.len() + encoded) as u32 == p)
+                && a > v
+                && (a - v).is_multiple_of(2)
+                && a - v <= 510
+                && word(v) == Some(b + (b - a));
+            (compact || full || vocabulary_first).then_some((Some(base), a, b, v, p))
         })
         .or_else(|| {
             // Some compilers inline the table addresses instead of reserving globals.
@@ -185,13 +197,14 @@ pub(super) fn find(
         syntax.push_str("<SETG COMPACT-VOCABULARY? T>\n");
     }
     let first = word(table)?;
+    let limit = if prep > layout.dictionary {
+        layout.high
+    } else {
+        layout.dictionary
+    };
     let lines_end = |next| {
         if next == first || next == actions || word(next)? == 0 {
-            Some(if first < actions {
-                actions
-            } else {
-                layout.dictionary
-            })
+            Some(if first < actions { actions } else { limit })
         } else {
             word(next)
         }
@@ -208,7 +221,7 @@ pub(super) fn find(
     // Parsers also compare verb IDs directly against numeric literals.
     for (&number, verb) in verbs.iter().rev() {
         let at = word(table + 2 * (255 - u32::from(number)))?;
-        if at < layout.static_base || at >= layout.dictionary {
+        if at < layout.static_base || at >= limit {
             return None;
         }
         let count = u32::from(memory.byte(at).ok()?);

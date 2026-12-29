@@ -39,6 +39,7 @@ pub(super) enum TableUse {
 
 #[derive(Default)]
 pub(super) struct Types {
+    pub induction_bases: BTreeSet<u32>,
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
     pub text_parameters: BTreeSet<(u32, usize)>,
@@ -94,6 +95,9 @@ impl Types {
                         (*id, usize::try_from(*index).map_err(|_| "invalid operand")?),
                         kind,
                     );
+                }
+                "induction-base" => {
+                    result.induction_bases.insert(*id);
                 }
                 "computed-base" => {
                     result.computed_bases.insert(*id);
