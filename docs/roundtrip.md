@@ -113,7 +113,7 @@ The pinned corpus uses routine hints for Enchanter and Planetfall and restored t
 
 ## Searching pass orders
 
-Install `pystoneburner==0.5.0` and `tqdm`. Set `Z_PLUGIN` to the absolute plugin path and put `dezorkify`, `mlir-opt`, `zilf` and `zapf` on PATH. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
+Install `stoneburner-mlir==0.1.0`. Set `Z_PLUGIN` to the absolute plugin path and put `dezorkify`, `mlir-opt`, `zilf` and `zapf` on PATH. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
 
 ```sh
 dezorkify roundtrip games out/profile --stories-only --record-mlir --jobs 4
@@ -121,8 +121,8 @@ python3 tools/study.py games out/search --jobs 4 --budget 12 \
   --depth 2 --pass mem2reg --pass cse --pass sccp --holdout lamp clock
 ```
 
-Stoneburner tracks proposals in `study.sqlite`. Each ordered prefix runs through the MLIR pass manager before mandatory recovery. Repeated stages are allowed. Only distinct development IR states are expanded. A transformation can produce valid MLIR while losing instruction boundaries needed by the writer.
+Stoneburner-MLIR enumerates prefixes by length and name before mandatory recovery. Repeated stages are allowed. The budget counts distinct challenger pipelines, including failed attempts. The empty prefix is the free reference. The native evaluator checks the reported pass order and rejects regressions against that reference before scoring. Set `--ttl` to bound seconds per native run. A transformation can produce valid MLIR while losing instruction boundaries needed by the writer.
 
-Inspect `development/plan.json` for input fingerprints, `recovery/report.json` under development for control measurements and `run-N/report.json` for each completed trial. Each title’s `recovered/` directory contains `story.mlir`, `passes.json`, `solve.json` and `facts.json`. Keep artifacts local because they contain story data.
+Under `development/`, inspect `plan.json` for fingerprints, `result.json` for arm IDs, failures and recommendations, `recovery/report.json` for the reference and `trial-*/recovery/report.json` for completed trials. The ledger is `ledger.sqlite`. Each title’s `recovered/` directory contains `story.mlir`, `passes.json`, `solve.json` and `facts.json`. Keep artifacts local because they contain story data.
 
-Repeat the same study command with `--resume` to continue. Add `--confirm ARM` for a nominated schedule to lock the choice and evaluate the held-out titles. The replay regression gate protects individual cases. Stoneburner compares exact titles, builds, transcript matches, object matches and matching prefix lengths. Timing is diagnostic. A positive result applies only to the tested inputs. Adoption requires a separate code change.
+Repeat the same study command with `--resume` to continue. Successful measurements are cached and failed pipelines retried. Add `--confirm ARM` with the ID of a recommended schedule to lock the choice and evaluate the held-out titles. The replay regression gate protects individual cases. Stoneburner compares exact titles, builds, transcript matches, object matches and matching prefix lengths. Timing is diagnostic. A positive result applies only to the tested inputs. Adoption requires a separate code change.

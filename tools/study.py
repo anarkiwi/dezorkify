@@ -7,89 +7,74 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from tempfile import mkdtemp
 
-from stoneburner import Ledger, bundle, digest, encode, protected_bundle, protected_coordinates
-from tqdm import tqdm
+from stoneburner import Ledger, digest, encode, protected_bundle
+from stoneburner_mlir import Rejected, Study, pipeline, pipelines
 
 METRICS = dict.fromkeys(("exact", "built", "output", "objects", "prefix"), "max")
-BASE = "recovery"
+RECOVERY = ("z-recover{facts=facts.json globals=false basis=true}",)
 
 
 def read(path):
     return json.loads(path.read_bytes())
 
 
-def inventory(corpus):
-    units = {}
-    for directory in sorted(p for p in corpus.iterdir() if p.is_dir()):
-        (story,) = directory.glob("input.z*")
-        units[directory.name] = digest(story.read_bytes())
-    if not units or len(set(units.values())) != len(units):
-        raise ValueError("need distinct story files")
-    return units
+def schedules(args):
+    """Associate rendered MLIR with native flags without parsing pass syntax."""
+    for stages in pipelines(args.stages, args.depth):
+        steps = (
+            tuple(
+                "z-recover{globals=false basis=false}" if s == "z-recover" else f"func.func({s})"
+                for s in stages
+            )
+            + RECOVERY
+        )
+        yield steps, stages
 
 
-def measurements(plan, report, other):
-    """Protect individual script and seed outcomes within each story."""
-    games = report["games"]
-    if games.keys() != plan["stories"].keys():
+def measurements(stories, cases, report):
+    if report["games"].keys() != stories.keys():
         raise ValueError("incomplete title inventory")
     result = {}
-    for title, sha in plan["stories"].items():
-        game = games[title]
-        if game["sha256"] != sha or not game["replays"]:
-            raise ValueError("wrong story or replay inventory")
+    for name, sha in stories.items():
+        game = report["games"][name]
         arm = game["recovered"]
         runs = arm["runs"]
-        peer = other["games"][title]
-        if game["reference"] != peer["reference"] or game["replays"] != peer["replays"]:
-            raise ValueError("different reference traces")
-        cases = sorted(runs.keys() | peer["recovered"]["runs"].keys())
-        if len(cases) > game["replays"]:
-            raise ValueError("unexpected replay")
-
-        def scores(metric, runs=runs, cases=cases):
-            return {key: int(metric(runs[key])) if key in runs else 0 for key in cases} or {
-                "unbuilt": 0
-            }
-
-        result[sha] = {
-            "exact": {"all": int(game["exact"])},
-            "built": {"all": int(arm["built"])},
-            "output": scores(lambda run: run["pass"]),
-            "objects": scores(lambda run: not run["objects"]["mismatches"]),
-            "prefix": scores(lambda run: run["prefix"]),
-        }
+        expected = set(cases[sha]) - {"title"}
+        if (
+            game["sha256"] != sha
+            or game["replays"] != len(expected)
+            or (set(runs) != (expected if arm["built"] else set()))
+        ):
+            raise ValueError("wrong story or replay inventory")
+        # Title outcomes count once regardless of the number of scripts.
+        scores = {key: dict.fromkeys(cases[sha], 0) for key in METRICS}
+        scores["exact"]["title"] = int(game["exact"])
+        scores["built"]["title"] = int(arm["built"])
+        for key, run in runs.items():
+            scores["output"][key] = int(run["pass"])
+            scores["objects"][key] = int(not run["objects"]["mismatches"])
+            scores["prefix"][key] = run["prefix"]
+        result[sha] = scores
     return result
 
 
-def proposals(stages, prefixes, depth):
-    for parent in prefixes:
-        if len(parent) < depth:
-            for stage in stages:
-                schedule = [*parent, stage]
-                yield {
-                    "arm": "+".join(schedule),
-                    "source": "explore",
-                    "behavior": stage,
-                    "passes": schedule,
-                }
-
-
-class Study:
-    """A frozen campaign, with one native output directory per attempt."""
-
+class Campaign:
     def __init__(self, args):
         self.args = args
-        self.root = args.output
         self.exe = Path(shutil.which(args.binary)).resolve()
-        self.units = inventory(args.corpus)
-        self.test = set(args.holdout)
-        if not self.test or not self.test < self.units.keys():
+        self.stories = {}
+        for path in sorted(args.corpus.iterdir()):
+            if path.is_dir():
+                (story,) = path.glob("input.z*")
+                self.stories[path.name] = digest(story.read_bytes())
+        if len(set(self.stories.values())) != len(self.stories):
+            raise ValueError("need distinct story files")
+        if not set(args.holdout) < self.stories.keys():
             raise ValueError("reserve a proper subset of titles for confirmation")
-        self.protocol = {
-            "stoneburner_protected_v1": METRICS,
-            "pystoneburner": version("pystoneburner"),
+        self.context = {
+            "versions": {key: version(key) for key in ("stoneburner-mlir", "pystoneburner")},
             "evaluator": digest(self.exe.read_bytes()),
             "adapter": digest(Path(__file__).read_bytes()),
             "plugin": digest(Path(os.environ["Z_PLUGIN"]).read_bytes()),
@@ -97,48 +82,61 @@ class Study:
                 tool: digest(Path(shutil.which(tool)).read_bytes())
                 for tool in ("mlir-opt", "zilf", "zapf")
             },
-            "stages": sorted(set(args.stages)),
-            "depth": args.depth,
+            "stories": self.stories,
+            "holdout": sorted(args.holdout),
             "seeds": args.seeds,
+            "jobs": args.jobs,
+            "timeout": args.ttl,
             "scripts": {
                 str(p.relative_to(args.corpus)): digest(p.read_bytes())
                 for p in sorted(args.corpus.rglob("*.txt"))
             },
         }
+        self.flags = {}
 
-    def freeze(self, scope):
-        selected = {
-            k: v for k, v in self.units.items() if (k in self.test) == (scope == "confirmation")
-        }
-        root = self.root / scope
-        plan = {
-            "project": "dezorkify",
-            "scope": scope,
-            "budget": self.args.budget,
-            "units": list(selected.values()),
-            "stories": selected,
-            "coordinates": protected_coordinates(METRICS),
-            "gates": ["replay"],
-            "protocol": self.protocol,
-        }
-        manifest = root / "plan.json"
-        if manifest.exists():
-            if read(manifest) != plan:
-                raise ValueError("study inputs changed")
+    def candidates(self):
+        for steps, stages in schedules(self.args):
+            self.flags[pipeline(steps)] = stages
+            yield steps
+
+    def prepare(self, root, held):
+        selected = {k: v for k, v in self.stories.items() if (k in self.args.holdout) == held}
+        corpus = root / "corpus"
+        corpus.mkdir(parents=True, exist_ok=True)
+        cases = {}
+        for name, sha in selected.items():
+            scripts = [
+                *self.args.corpus.glob("*.txt"),
+                *(self.args.corpus / name / "scripts").glob("*.txt"),
+            ]
+            cases[sha] = [
+                "title",
+                *sorted(f"{p.stem}:{int(s)}" for p in scripts for s in self.args.seeds.split(",")),
+            ]
+            if len(cases[sha]) == 1 or len(set(cases[sha])) != len(cases[sha]):
+                raise ValueError("missing or duplicate replay cases")
+            if not (corpus / name).exists():
+                shutil.copytree(self.args.corpus / name, corpus / name)
+        for path in self.args.corpus.glob("*.txt"):
+            if not (corpus / path.name).exists():
+                shutil.copyfile(path, corpus / path.name)
+
+        def evaluate(text):
+            report = self.native(root, self.flags[text])
+            native = report["pipeline"]
+            if pipeline(filter(None, (native["prefix"], native["recovery"]))) != text:
+                raise ValueError("native pipeline differs from the registered schedule")
+            return measurements(selected, cases, report)
+
+        return cases, evaluate
+
+    def native(self, root, stages):
+        base = root / "recovery" / "report.json"
+        if stages:
+            attempt = Path(mkdtemp(dir=root, prefix="trial-"))
         else:
-            root.mkdir()
-            manifest.write_bytes(encode(plan))
-            corpus = root / "corpus"
-            corpus.mkdir()
-            for path in self.args.corpus.iterdir():
-                if path.is_file():
-                    shutil.copyfile(path, corpus / path.name)
-                elif path.name in selected:
-                    shutil.copytree(path, corpus / path.name)
-        return manifest, plan
-
-    def native(self, root, arm, stages):
-        output = root / arm
+            attempt = root
+        output = attempt / "recovery"
         cmd = [
             self.exe,
             "roundtrip",
@@ -152,100 +150,53 @@ class Study:
             self.args.seeds,
         ]
         if stages:
-            cmd.extend(["--baseline", root / BASE / "report.json"])
+            cmd.extend(["--baseline", base])
         for stage in stages:
             cmd.extend(["--pass", stage])
-        with (root / f"{arm}.log").open("wb") as log:
-            run = subprocess.run(cmd, stdout=log, check=False)
+        with (attempt / "native.log").open("wb") as log:
+            run = subprocess.run(
+                cmd, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=self.args.ttl
+            )
         if run.returncode and not (output / "report.json").exists():
-            raise RuntimeError(f"{arm} failed with status {run.returncode}")
+            raise Rejected(f"native failure {run.returncode} in {log.name}")
         report = read(output / "report.json")
         if bool(run.returncode) != bool(report["regressions"]):
             raise ValueError("native gate disagrees with exit status")
+        if report["regressions"]:
+            raise Rejected(f"{output}: {report['regressions']}")
         return report
 
-    def evaluate(self, plan, proposal, attempt):
-        root = self.root / plan["scope"]
-        base = root / BASE / "report.json"
-        before = read(base) if base.exists() else self.native(root, BASE, [])
-        arm = proposal["arm"]
-        pair = root / f"pair-{attempt}"
-        try:
-            after = self.native(root, f"run-{attempt}", proposal["passes"])
-        except RuntimeError as error:
-            bundle(pair, plan, BASE, arm, [], [], {"error": str(error)}, status="invalid")
-            return pair
-        if before["config"] != after["config"]:
-            raise ValueError("incompatible native reports")
-        gates = [{"key": "replay", "verdict": "fail" if after["regressions"] else "pass"}]
-        protected_bundle(
-            pair,
-            plan,
-            BASE,
-            arm,
-            measurements(plan, before, after),
-            measurements(plan, after, before),
-            gates,
-            case_witnesses=True,
-        )
-        return pair
-
-    def develop(self, ledger, study, plan):
-        history = ledger.history(study)
-        attempted = {item["proposal"]["arm"] for item in history if item["state"] != "expired"}
-        seen = set()
-        prefixes = [[]]
-        root = self.root / "development"
-
-        def observe(report, passes):
-            key = tuple(g["recovered"]["ir_sha256"] for _, g in sorted(report["games"].items()))
-            if key not in seen:
-                seen.add(key)
-                if passes:
-                    prefixes.append(passes)
-
-        if (root / BASE / "report.json").exists():
-            observe(read(root / BASE / "report.json"), [])
-        for n, item in enumerate(history):
-            if item["state"] not in ("expired", "invalid", "active"):
-                observe(read(root / f"run-{n}/report.json"), item["proposal"]["passes"])
-        state = ledger.resume(study)
-        if state.active:
-            raise ValueError("study has active leases")
-        for n in tqdm(range(len(history), len(history) + state.remaining), unit="schedule"):
-            choices = proposals(self.protocol["stages"], prefixes, self.args.depth)
-            lease = ledger.ask(
-                study,
-                (c for c in choices if c["arm"] not in attempted),
-                ttl=self.args.ttl,
-                revision=state.revision,
-            )
-            if lease is None:
-                break
-            proposal = lease["proposal"]
-            attempted.add(proposal["arm"])
-            pair = self.evaluate(plan, proposal, n)
-            outcome = ledger.ingest(pair, token=lease["token"])
-            if not seen:
-                observe(read(root / BASE / "report.json"), [])
-            if outcome["decision"] != "invalid":
-                observe(read(root / f"run-{n}/report.json"), proposal["passes"])
-        return ledger.show(study)
-
     def run(self):
-        self.root.mkdir(exist_ok=self.args.resume)
-        manifest, plan = self.freeze("development")
-        with Ledger(self.root / "study.sqlite") as ledger:
-            study = ledger.register(manifest, BASE)
-            if not self.args.confirm:
-                return self.develop(ledger, study, plan)
-            arm = self.args.confirm
-            proposal = next(
-                item["proposal"] for item in ledger.history(study) if item["proposal"]["arm"] == arm
+        self.args.output.mkdir(exist_ok=self.args.resume)
+        root = self.args.output / "development"
+        cases, evaluate = self.prepare(root, False)
+        study = Study("dezorkify", METRICS, cases, self.context, self.args.budget)
+        result = study.run(root, RECOVERY, self.candidates(), evaluate)
+        if not self.args.confirm:
+            return result
+        arm = self.args.confirm
+        text = result["pipelines"][arm]
+        if text not in result["recommended"]:
+            raise ValueError("confirmation requires a recommended pipeline")
+        sealed = self.args.output / "confirmation"
+        cases, evaluate = self.prepare(sealed, True)
+        plan = read(root / "plan.json")
+        baseline = plan["protocol"]["reference"]
+        plan.update(
+            scope="confirmation",
+            units=sorted(cases),
+            protected_cases={sha: dict.fromkeys(METRICS, keys) for sha, keys in cases.items()},
+        )
+        manifest = sealed / "plan.json"
+        manifest.write_bytes(encode(plan))
+        with Ledger(root / "ledger.sqlite") as ledger:
+            key = ledger.register(root / "plan.json", baseline)
+            ledger.lock(key, arm, self.args.primary + ".gain", manifest)
+            pair = sealed / "pair"
+            protected_bundle(
+                pair, plan, baseline, arm, evaluate(pipeline(RECOVERY)), evaluate(text), []
             )
-            manifest, sealed = self.freeze("confirmation")
-            ledger.lock(study, arm, self.args.primary + ".gain", manifest)
-            return ledger.confirm(self.evaluate(sealed, proposal, 0))
+            return ledger.confirm(pair)
 
 
 def main():
@@ -280,7 +231,7 @@ def main():
     args = parser.parse_args()
     if min(args.depth, args.jobs, args.budget, args.ttl) <= 0:
         parser.error("expected positive limits")
-    print(json.dumps(Study(args).run(), sort_keys=True))
+    print(json.dumps(Campaign(args).run(), sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -33,13 +33,33 @@ def test_study(tmp_path, story):
     ]
     subprocess.run(command, check=True)
     campaign = root / "development"
-    trial = campaign / "run-0/report.json"
-    games = json.loads(trial.read_bytes())["games"]
+    result = json.loads((campaign / "result.json").read_bytes())
+    assert result["spent"] == 1 and not result["failures"]
+    (arm,) = result["arms"]
+    assert result["pipelines"][arm].startswith("builtin.module(func.func(cse),z-recover{")
+    (trial,) = campaign.glob("trial-*/recovery/report.json")
+    report = json.loads(trial.read_bytes())
+    assert not report["regressions"]
+    assert report["pipeline"]["prefix"] == "func.func(cse)"
+    games = report["games"]
     assert set(games) == {"play"}
     assert games["play"]["recovered"]["ir_sha256"]
     assert not (root / "confirmation").exists()
     subprocess.run([*command, "--resume"], check=True)
-    assert not (campaign / "run-1").exists()
+    assert list(campaign.glob("trial-*/recovery/report.json")) == [trial]
+    scores = json.loads((campaign / f"{arm}.json").read_bytes())
+    title = games["play"]
+    assert (
+        scores[title["sha256"]]["prefix"]["short:1"]
+        == title["recovered"]["runs"]["short:1"]["prefix"]
+    )
+    failed = tmp_path / "invalid"
+    subprocess.run([*command[:3], failed, *command[4:], "--pass", "canonicalize"], check=True)
+    outcome = json.loads((failed / "development/result.json").read_bytes())
+    (rejected,) = outcome["failures"]
+    assert "func.func(canonicalize)" in outcome["pipelines"][rejected]
+    assert rejected not in outcome["arms"]
+    assert arm in outcome["arms"]
     (corpus / "short.txt").write_text("quit\n")
     result = subprocess.run([*command, "--resume"], capture_output=True, check=False)
-    assert result.returncode and b"study inputs changed" in result.stderr
+    assert result.returncode and b"output belongs to a different study" in result.stderr
