@@ -627,6 +627,7 @@ pub(super) fn measure(
     forms: &[String],
     graph: &[Vec<u32>],
     irreducible: bool,
+    terminal_ladders: bool,
     plan: &mut Plan,
 ) -> Result<(String, Metrics), String> {
     let mut g = Graph::new(r, graph, irreducible)?;
@@ -771,7 +772,7 @@ pub(super) fn measure(
             m.decisions += tests.len();
             m.cognitive += usize::from(tests.len() > 1);
             let yes = tree.block();
-            if g.terminates(&taken) {
+            if terminal_ladders && g.terminates(&taken) {
                 exits.push(yes);
             }
             let no = if g.terminates(&taken) || matches!(other, Step::Skip) {
@@ -806,7 +807,7 @@ pub(super) fn measure(
             }
         }
     }
-    if !g.nodes.iter().any(|node| node.named || node.repeat) {
+    if !exits.is_empty() && !g.nodes.iter().any(|node| node.named || node.repeat) {
         tree.terminal_ladders(exits, &mut m);
     }
     tree.plan(&g, plan);
@@ -888,6 +889,14 @@ mod tests {
     }
 
     fn measured(code: &[u8], forms: &[&str]) -> Result<(String, Metrics), String> {
+        render(code, forms, true)
+    }
+
+    fn render(
+        code: &[u8],
+        forms: &[&str],
+        terminal_ladders: bool,
+    ) -> Result<(String, Metrics), String> {
         let mut bytes = vec![0; 64];
         bytes[0] = 3;
         bytes[7] = 64;
@@ -921,6 +930,7 @@ mod tests {
             &forms.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &facts.flow[&None],
             facts.frames[&None].irreducible,
+            terminal_ladders,
             &mut Plan::default(),
         )
     }
@@ -1018,6 +1028,20 @@ mod tests {
         assert_eq!(
             result,
             "<PROG DONE ()\n  <REPEAT ()\n    <COND (<NOT <ZERO? .X>>\n      <RETURN>)>>\n  <RETURN 4 .DONE>>"
+        );
+    }
+
+    #[test]
+    fn separate_guards_preserve_inform_control_layout() {
+        let (result, _) = render(
+            &[0x90, 0, 0xc0, 0x90, 0, 0x41, 0xba],
+            &["<A>", "<B>", "<QUIT>"],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            "<COND (<A>\n  <RFALSE>)>\n<COND (<NOT <B>>\n  <RTRUE>)>\n<QUIT>"
         );
     }
 

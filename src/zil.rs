@@ -1037,6 +1037,7 @@ pub(crate) fn emit(
             &writer.forms(&mut plan, r, frame)?,
             graph,
             frame.irreducible,
+            !inform::recognizes(story),
             &mut plan,
         )
         .map_err(|e| format!("{name}: {e}"))?;
