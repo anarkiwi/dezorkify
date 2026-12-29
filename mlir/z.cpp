@@ -81,6 +81,8 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
       return success();
     return op->emitOpError() << "needs facts in '" << name << "'";
   }
+  if (name == "z.start_address" && isa<Loadb, Loadw, Storeb, Storew>(op))
+    return within(0, UINT16_MAX - isa<Loadw, Storew>(op));
   if (name == "z.ends") {
     if (list && llvm::all_of(list, llvm::IsaPred<EndAttr>))
       return success();

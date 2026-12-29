@@ -48,6 +48,7 @@ pub struct Fact {
     pub apart: Vec<Known>,
     /// The tables that an access goes to and can leave.
     pub ends: Vec<TableEnd>,
+    pub start_address: Option<u16>,
     /// The globals before it, if it has them.
     pub globals: Vec<Known>,
     /// Whether no run comes to it.
@@ -88,6 +89,7 @@ impl From<Operation<'_>> for Fact {
             from: known(&operation.from()),
             apart: known(&operation.apart()),
             ends: operation.ends().to_vec(),
+            start_address: operation.start_address(),
             globals: known(&globals),
             never: operation.never(),
             needs: Needed {
@@ -307,6 +309,9 @@ impl Facts {
                 from: known(line, "z.from"),
                 apart: known(line, "z.apart"),
                 ends: ends(line),
+                start_address: line
+                    .split_once("z.start_address = ")
+                    .map(|(_, value)| value.split_whitespace().next().unwrap().parse().unwrap()),
                 globals: std::mem::take(&mut globals),
                 never,
                 needs,

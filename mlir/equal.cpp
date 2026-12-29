@@ -19,6 +19,53 @@ bool z::writes(Operation &op) {
          !(effects && effects.onlyHasEffect<MemoryEffects::Read>());
 }
 
+SmallVector<std::pair<Value, Value>> z::frameCopies(Region &body) {
+  if (!body.getParentOp()->hasAttr("z.explicit"))
+    return {};
+  std::array<Value, 16> locals{};
+  SmallVector<Value> stack;
+  Block *prev = nullptr;
+  SmallVector<std::pair<Value, Value>> links;
+  for (Block &block : body) {
+    if (block.getSinglePredecessor() != prev) {
+      locals.fill({});
+      stack.clear();
+    }
+    prev = &block;
+    for (Operation &op : block) {
+      Value def;
+      if (isa<z::Push>(op))
+        stack.push_back(op.getOperand(0));
+      else if (isa<z::Pop>(op)) {
+        if (!stack.empty())
+          def = stack.pop_back_val();
+      } else if (isa<z::Getvar, z::Setvar>(op)) {
+        APInt n;
+        int id = matchPattern(op.getOperand(0), m_ConstantInt(&n))
+                     ? int(uint8_t(n.getZExtValue()))
+                     : -1;
+        if (id < 0) {
+          if (isa<z::Setvar>(op)) {
+            locals.fill({});
+            stack.clear();
+          }
+        } else if (id < 16) {
+          if (!id && stack.empty())
+            continue;
+          Value &slot = id ? locals[id] : stack.back();
+          if (isa<z::Getvar>(op))
+            def = slot;
+          else
+            slot = op.getOperand(1);
+        }
+      }
+      if (def)
+        links.emplace_back(op.getResult(0), def);
+    }
+  }
+  return links;
+}
+
 void Equals::add(Region &body, DominanceInfo &dominance) {
   // All that can be read is one variable in SSA form, whose versions have
   // numbers. A block where several come together starts one.
@@ -47,19 +94,28 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
   };
   bool source = body.getParentOp()->hasAttr("z.source");
   uintptr_t versions = 0;
-  SmallVector<std::pair<Block *, uintptr_t>> work{{&body.front(), 0}};
+  SmallVector<std::tuple<Block *, uintptr_t, uintptr_t>> work{
+      {&body.front(), 0, 0}};
   while (!work.empty()) {
-    auto [block, version] = work.pop_back_val();
+    auto [block, version, globals] = work.pop_back_val();
     if (joins.contains(block))
-      version = ++versions;
+      globals = version = ++versions;
     for (Operation &op : *block) {
       if (writes(op)) {
         version = ++versions;
+        APInt n;
+        if (!isa<Push, Pop>(op) &&
+            !(isa<Setvar>(op) &&
+              matchPattern(op.getOperand(0), m_ConstantInt(&n)) &&
+              uint8_t(n.getZExtValue()) < 16))
+          globals = version;
         continue;
       }
       if (op.getNumResults() != 1 || op.getNumRegions())
         continue;
-      Key key{isMemoryEffectFree(&op) ? 0 : version,
+      Key key{isMemoryEffectFree(&op) ? 0
+              : isa<Get>(op)          ? globals
+                                      : version,
               {op.getName().getAsOpaquePointer(),
                Solution::inputs(op.getAttrDictionary()).getAsOpaquePointer()}};
       for (Value operand : op.getOperands())
@@ -95,8 +151,10 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
     }
     if (!body.hasOneBlock())
       for (DominanceInfoNode *child : dominance.getNode(block)->children())
-        work.push_back({child->getBlock(), version});
+        work.push_back({child->getBlock(), version, globals});
   }
+  for (auto [read, def] : frameCopies(body))
+    firsts[read] = first(def);
 }
 
 /// A comparison whose equality edge is the only edge from source to target.

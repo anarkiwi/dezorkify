@@ -34,8 +34,12 @@ Objects::Objects(ArrayRef<char> bytes, int version)
                              const Data &b) { return a.address == b.address; }),
         all.end());
   }
-  for (const Cell &cell : cells)
+  provided.resize(count + 1);
+  for (const Cell &cell : cells) {
     places[{cell.object, cell.number}] = &cell;
+    if (cell.object)
+      provided[cell.object] |= uint64_t(1) << cell.number;
+  }
 }
 
 bool Objects::read(ArrayRef<char> bytes, int version) {
@@ -97,11 +101,24 @@ bool Objects::read(ArrayRef<char> bytes, int version) {
   return count > 0 && first + count * size <= least;
 }
 
-void Objects::each(Any objects, int number,
-                   function_ref<void(const Cell *)> act) {
-  for (int object = 1; object <= count; ++object)
-    if (objects->contains(int16_t(object)))
-      act(places.lookup({object, number}));
+void Objects::each(Any objects, int number, bool useDefault,
+                   function_ref<void(const Cell &)> act) {
+  auto visit = [&](int object) {
+    auto *cell = places.lookup({object, number});
+    if (!cell && useDefault)
+      cell = places.lookup({0, number});
+    if (cell)
+      act(*cell);
+  };
+  if (!objects->all().empty()) {
+    for (int object : objects->all())
+      if (object > 0 && object <= count)
+        visit(object);
+  } else {
+    for (int object = 1; object <= count; ++object)
+      if (objects->contains(object))
+        visit(object);
+  }
 }
 
 Any Objects::value(Sets &sets, Any objects, int number) {
@@ -111,13 +128,11 @@ Any Objects::value(Sets &sets, Any objects, int number) {
   SmallVector<int> all;
   if (objects->contains(0))
     all.push_back(0);
-  each(objects, number, [&](const Cell *cell) {
-    if (!cell)
-      cell = places.lookup({0, number});
-    int first = uint8_t(bytes[cell->address]);
-    all.push_back(cell->size == 1 ? first
-                                  : int16_t(first << 8 |
-                                            uint8_t(bytes[cell->address + 1])));
+  each(objects, number, true, [&](const Cell &cell) {
+    int first = uint8_t(bytes[cell.address]);
+    all.push_back(cell.size == 1
+                      ? first
+                      : int16_t(first << 8 | uint8_t(bytes[cell.address + 1])));
   });
   return made = sets.listed(all);
 }
@@ -140,9 +155,11 @@ Any Objects::address(Sets &sets, Any objects, int number) {
   SmallVector<int> all;
   if (objects->contains(0))
     all.push_back(0);
-  each(objects, number, [&](const Cell *cell) {
-    all.push_back(cell ? int16_t(cell->address) : 0);
-  });
+  for (int object = 1; object <= count; ++object)
+    if (objects->contains(object)) {
+      auto *cell = places.lookup({object, number});
+      all.push_back(cell ? int16_t(cell->address) : 0);
+    }
   // No object has a property with another number, so that 0 comes from no data.
   bool exists = number > 0 && number <= defaults;
   return made =
@@ -163,13 +180,40 @@ bool Objects::isIn(int number, int address) const {
          address < std::prev(after)->address + std::prev(after)->size;
 }
 
-Any Objects::written(Sets &sets, Any objects, int number, Any value) {
-  Any made = nullptr;
-  each(objects, number, [&](const Cell *cell) {
-    if (cell)
-      made = sets.join(made, sets.low(value, cell->size));
-  });
-  return made;
+Objects::Present Objects::present(Sets &sets, Any objects, Any numbers) {
+  auto [it, fresh] = presentPairs.try_emplace({objects, numbers});
+  if (!fresh)
+    return it->second;
+  uint64_t requested = 0, matched = 0;
+  for (int n = 1; n <= defaults; ++n)
+    if (numbers->contains(n))
+      requested |= uint64_t(1) << n;
+  SmallVector<int> ids, properties;
+  for (int id = 1; id <= count; ++id)
+    if ((provided[id] & requested) && objects->contains(id)) {
+      ids.push_back(id);
+      matched |= provided[id] & requested;
+    }
+  for (int n = 1; n <= defaults; ++n)
+    if (matched & (uint64_t(1) << n))
+      properties.push_back(n);
+  Any found = nullptr;
+  if (numbers->few.empty()) {
+    // Absent properties return zero. An open selector still chooses from
+    // the physical data of the selected objects.
+    SmallVector<int> locations{0}, origins;
+    for (int n : properties)
+      origins.push_back(DataOf + n);
+    for (const Cell &cell : cells)
+      if (cell.object && objects->contains(cell.object) &&
+          numbers->contains(cell.number))
+        locations.push_back(int16_t(cell.address));
+    found = sets.of(locations,
+                    origins.size() > Sets::Few ? sets.anywhere
+                                               : sets.of(origins, nullptr),
+                    true);
+  }
+  return it->second = {sets.listed(ids), sets.listed(properties), found};
 }
 
 void Objects::bounds(function_ref<void(int)> give) const {

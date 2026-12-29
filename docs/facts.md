@@ -107,6 +107,7 @@ A fact has these keys. All but `name` can be absent, which says that there is no
 | `assumes` | `z.assumes` | what was assumed of it |
 | `from`, `apart` | `z.from`, `z.apart` | the addresses that each base comes from, as values without needs. 65536 plus a number is the data of all properties with that number |
 | `ends` | `z.ends` | the tables that an access is assumed to stay in: `why` each ends, its `start` and its `end`, and the `least` and the `most` that the [end](pcode.md#bounds) can be. Since version 1.1 |
+| `start_address` | `z.start_address` | Effective byte address of a load or store on its first visit during deterministic startup. Later visits may differ. Since version 1.5 |
 
 A fact and what it needs are one value, so that no reader takes one without the other. Without `basis` no value has `needs`, and each fact rests on `assumes`. What can be anything needs nothing.
 
@@ -153,7 +154,7 @@ With `globals` and `basis`, for three published stories:
 
 ## Initializer roles
 
-On ordinary p-code, [adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. [ZIL recovery](pcode.md#zil-recovery) uses a private format 1.4 file with additional control flow and direct call arities. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
+Files with a first-visit address use format 1.5 and keep the same recovery fields. Otherwise, on ordinary p-code, [adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. [ZIL recovery](pcode.md#zil-recovery) uses a private format 1.4 file with additional control flow and direct call arities. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
 
 Each source may also carry a `span` and a `demand` mask. The span gives inclusive first and last possible word starts (`low` and `high`), the byte stride `step` (zero for a singleton) and `width` in bytes. The reader checks that the site address belongs to each supplied span. Demands on the read's SSA result use bits 1 for routine, 2 for text, 4 for table and 8 for numeric. Demands include uses through calls, returns and copies.
 

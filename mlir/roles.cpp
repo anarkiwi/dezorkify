@@ -2,6 +2,7 @@
 
 #include "roles.h"
 #include "basis.h"
+#include "equal.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/AnalysisManager.h"
@@ -215,46 +216,7 @@ public:
 
   /// Forward frame definitions only across unambiguous control flow.
   void frame(func::FuncOp fn) {
-    if (!fn->hasAttr("z.explicit"))
-      return;
-    std::array<Value, 16> locals{};
-    SmallVector<Value> stack;
-    Block *prev = nullptr;
-    SmallVector<std::pair<Value, Value>> links;
-    for (Block &block : fn.getBody()) {
-      if (block.getSinglePredecessor() != prev) {
-        locals.fill({});
-        stack.clear();
-      }
-      prev = &block;
-      for (Operation &op : block) {
-        Value def;
-        if (isa<z::Push>(op))
-          stack.push_back(op.getOperand(0));
-        else if (isa<z::Pop>(op)) {
-          if (!stack.empty())
-            def = stack.pop_back_val();
-        } else if (isa<z::Getvar, z::Setvar>(op)) {
-          int id = literal(op.getOperand(0));
-          if (id < 0) {
-            if (isa<z::Setvar>(op)) {
-              locals.fill({});
-              stack.clear();
-            }
-          } else if (id < 16) {
-            if (!id && stack.empty())
-              continue;
-            Value &slot = id ? locals[id] : stack.back();
-            if (isa<z::Getvar>(op))
-              def = slot;
-            else
-              slot = op.getOperand(1);
-          }
-        }
-        if (def)
-          links.emplace_back(op.getResult(0), def);
-      }
-    }
+    auto links = z::frameCopies(fn.getBody());
     for (auto [use, def] : llvm::reverse(links)) {
       copies[use].push_back(def);
       direct[def] |= direct.lookup(use);

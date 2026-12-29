@@ -1110,7 +1110,68 @@ func.func @start() -> i16 {
   // CHECK: z.prop{{.*}}z.out = [#z.numbers<9, 256, 1000>]}
   %5 = z.prop %any[%five]
   z.setprop %two[%five], %value
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<256>]}
+  %unchanged = z.prop %one[%five]
+  // CHECK: z.prop{{.*}}z.out = [#z.numbers<9, 1000>]}
+  %changed = z.prop %two[%five]
   return %5 : i16
+}
+}
+
+// -----
+
+// The nonzero-address edge selects object 1 and property 7 through a
+// saved frame slot. The other object only has property 5.
+module attributes {z.version = 3 : i32, z.entry = @present,
+    z.bytes = dense<[
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 144, 0, 0, 0,
+        0, 0, 0, 0, 0, 151, 0, 7, 3, 37, 1, 0, 0, 0, 37, 0, 9, 0]> : tensor<156xi8>} {
+// CHECK-LABEL: func.func @present
+// PROVEN-LABEL: func.func @present
+func.func @present() -> i16 attributes {z.explicit = "name"} {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %five = arith.constant 5 : i16
+  %any = z.random %two
+  %max = arith.constant 31 : i16
+  %selector = z.random %max
+  // CHECK: z.propaddr {{.*}}z.out = [#z.numbers<0, 146, 148, 153>]}
+  %dynamic = z.propaddr %any[%selector]
+  %seven = arith.constant 7 : i16
+  %number = z.random %seven
+  z.set 16, %any
+  z.set 17, %number
+  %object = z.get 16
+  %field = z.get 17
+  %high = arith.cmpi sgt, %field, %five : i16
+  cf.cond_br %high, ^lookup, ^absent
+^lookup:
+  %addr = z.propaddr %object[%field]
+  z.setvar %one, %addr
+  %copy = z.getvar %one
+  %missing = arith.cmpi eq, %zero, %copy : i16
+  cf.cond_br %missing, ^absent, ^found
+^absent:
+  return %zero : i16
+^found:
+  %again = z.get 16
+  %which = z.get 17
+  // CHECK: z.prop {{.*}}z.in = [#z.numbers<1>, #z.numbers<5>], z.out = [#z.numbers<256>]}
+  // PROVEN: z.prop {{.*}}z.in = [#z.numbers<1, 2>, #z.numbers<5>]}
+  %base = z.prop %again[%five]
+  %index = arith.subi %which, %five : i16
+  z.push %index
+  // CHECK: z.pop {z.out = [#z.numbers<2>]}
+  // PROVEN: z.pop {z.out = [#z.numbers<1, 2>]}
+  %pop = z.pop
+  %value = z.loadw %base[%pop]
+  return %value : i16
 }
 }
 
@@ -1359,12 +1420,12 @@ func.func @start() -> i16 {
   %six = arith.constant 6 : i16
   %table = arith.constant 64 : i16
   %value = arith.constant 500 : i16
-  // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<64>, unit], z.in = [#z.numbers<64>, #z.numbers<0>], z.out = [#z.numbers<1>]}
-  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<1>]}
+  // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<64>, unit], z.in = [#z.numbers<64>, #z.numbers<0>], z.out = [#z.numbers<1>], z.start_address = 64 : i32}
+  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<1>], z.start_address = 64 : i32}
   %0 = z.loadw %table[%zero]
   z.storew %value, %table[%one]
-  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2, 500>]}
-  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<2, 500>]}
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2, 500>], z.start_address = 66 : i32}
+  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<2, 500>], z.start_address = 66 : i32}
   %1 = z.loadw %table[%one]
   %any = z.random %three
   %index = arith.subi %any, %one : i16
@@ -1494,7 +1555,7 @@ func.func @start() -> i16 {
   %seven = arith.constant 7 : i16
   %table = arith.constant 64 : i16
   %extension = arith.constant 70 : i16
-  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1>]}
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1>], z.start_address = 64 : i32}
   %0 = z.loadw %table[%zero]
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<70>, #z.numbers<1>]}
   %1 = z.loadw %extension[%one]
@@ -1591,7 +1652,7 @@ func.func @start() -> i16 {
   %zero = arith.constant 0 : i16
   %one = arith.constant 1 : i16
   %table = arith.constant 64 : i16
-  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64>, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64>, #z.numbers<0>], z.start_address = 64 : i32}
   %0 = z.loadw %table[%zero]
   z.setattr %one[%one], true
   return %0 : i16
@@ -1691,7 +1752,7 @@ func.func @start() -> i16 {
   // CHECK: z.storeb{{.*}}{z.apart = [unit, #z.numbers<64>, unit], z.assumes = ["BOUNDS"]
   z.storeb %zero, %table[%n]
   %next = arith.addi %n, %one : i16
-  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<1>]}
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<1>], z.start_address = 84 : i32}
   %0 = z.loadb %other[%zero]
   %test = arith.cmpi eq, %0, %last : i16
   %1 = arith.cmpi sgt, %next, %last : i16
@@ -1753,7 +1814,7 @@ func.func @start() -> i16 {
   z.storew %zero, %table[%zero]
   cf.br ^step
 ^step:
-  // CHECK: z.loadw{{.*}}z.out = [#z.range<0 to 1000 by 1>]}
+  // CHECK: z.loadw{{.*}}z.out = [#z.range<0 to 1000 by 1>], z.start_address = 64 : i32}
   %0 = z.loadw %table[%zero]
   %test = arith.cmpi slt, %0, %last : i16
   cf.cond_br %test, ^more, ^end
@@ -2362,7 +2423,7 @@ func.func @start() -> i16 {
   %2 = z.loadw %table[%zero]
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<158>, #z.numbers<0>]}
   %3 = z.loadw %next[%zero]
-  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<2>, #z.numbers<5>]}
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<2>, #z.numbers<5>], z.out = [#z.numbers<9, 1000>]}
   %4 = z.prop %two[%five]
   return %1 : i16
 }
@@ -2767,7 +2828,7 @@ func.func @start() -> i16 {
 ^then:
   cf.br ^many(%a, %over : i16, i16)
 ^many(%many.p: i16, %many.n: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<-32768 to 32766 by 2>, #z.numbers<0>]
   %many.word = z.loadw %many.p[%zero]
   %many.next = arith.addi %many.p, %two : i16
   %many.left = arith.subi %many.n, %one : i16
@@ -2871,7 +2932,7 @@ func.func @start() -> i16 {
   %first = arith.addi %table, %one : i16
   cf.br ^turn(%lone, %first, %count : i16, i16, i16)
 ^turn(%q: i16, %p: i16, %n: i16):
-  // CHECK: z.loadw{{.*}}{z.in = [unit, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.range<-32768 to 32766 by 2>, #z.numbers<0>]}
   %0 = z.loadw %q[%zero]
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<7, 8, 9>]}
   %word = z.loadw %p[%zero]
@@ -2910,9 +2971,9 @@ func.func @start() -> i16 {
   %first = arith.addi %a, %one : i16
   cf.br ^turn(%first, %count, %zero : i16, i16, i16)
 ^turn(%p: i16, %n: i16, %last: i16):
-  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<0, 1>]}
+  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<0>], z.out = [#z.numbers<0, 1>], z.start_address = 65 : i32}
   %kind = z.loadb %p[%zero]
-  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<1>], z.out = [#z.numbers<10, 20, 30>]}
+  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<65, 68, 70>, #z.numbers<1>], z.out = [#z.numbers<10, 20, 30>], z.start_address = 66 : i32}
   %value = z.loadb %p[%one]
   %long = arith.cmpi eq, %kind, %one : i16
   cf.cond_br %long, ^long, ^short
@@ -3522,5 +3583,62 @@ func.func @start() -> i16 {
   cf.br ^step(%sum : i16)
 ^exit:
   return %inc : i16
+}
+}
+
+// -----
+
+// The two calls read different versions of the same word. The first access
+// inside the callee is shared, while each caller gets its own return value.
+module attributes {z.entry = @init, z.version = 3 : i32,
+    z.bytes = dense<0> : tensor<256xi8>} {
+// CHECK-LABEL: func.func @init
+// CHECK: z.storew {{.*}}z.start_address = 80
+// CHECK: z.storew {{.*}}z.start_address = 100
+// CHECK: z.storew {{.*}}z.start_address = 106
+// CHECK: z.random
+// CHECK-NOT: z.start_address
+// CHECK: return
+func.func @init() -> i16 {
+  %zero = arith.constant 0 : i16
+  %slot = arith.constant 80 : i16
+  %base = arith.constant 100 : i16
+  z.storew %base, %slot[%zero]
+  %x = func.call @alloc(%slot) : (i16) -> i16
+  z.storew %base, %x[%zero]
+  %y = func.call @alloc(%slot) : (i16) -> i16
+  z.storew %base, %y[%zero]
+  %unknown = z.random %base
+  z.storew %zero, %unknown[%zero]
+  return %zero : i16
+}
+// CHECK-LABEL: func.func @alloc
+// CHECK: z.loadw {{.*}}z.start_address = 80
+func.func @alloc(%p: i16) -> i16 {
+  %zero = arith.constant 0 : i16
+  %six = arith.constant 6 : i16
+  %old = z.loadw %p[%zero]
+  %next = arith.addi %old, %six : i16
+  z.storew %next, %p[%zero]
+  return %old : i16
+}
+}
+
+// -----
+
+// Even offsets survive wrap, including when a negative stride is added.
+// CHECK-LABEL: func.func @wrapped
+module attributes {z.version = 3 : i32, z.entry = @wrapped} {
+func.func @wrapped() -> i16 {
+  %six = arith.constant 6 : i16
+  %one = arith.constant 1 : i16
+  %index = z.get 16
+  // CHECK: arith.muli{{.*}}z.out = [#z.range<-32768 to 32766 by 2>]
+  %offset = arith.muli %index, %six : i16
+  // CHECK: arith.subi{{.*}}z.out = [#z.range<-32767 to 32767 by 2>]
+  %prev = arith.subi %offset, %one : i16
+  // CHECK: arith.addi{{.*}}z.out = [#z.range<-32768 to 32766 by 2>]
+  %next = arith.addi %prev, %one : i16
+  return %next : i16
 }
 }

@@ -583,6 +583,7 @@ pub struct Shadow<'a> {
     pub lost: Option<Lost>,
     /// How often a value was in a fact that does not have all numbers.
     pub held: u64,
+    first_accesses: HashSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -825,6 +826,7 @@ impl<'a> Shadow<'a> {
             seen: 0,
             lost: None,
             held: 0,
+            first_accesses: HashSet::new(),
         };
         shadow.begin(machine);
         shadow
@@ -1186,6 +1188,12 @@ impl<'a> Shadow<'a> {
             "z.copy" => (0, (values[2] as i16).unsigned_abs(), None),
             _ => (0, 1, None),
         };
+        if let Some(expected) = op.fact.start_address
+            && self.first_accesses.insert(op.pc)
+        {
+            let actual = values[table].wrapping_add(values[index].wrapping_mul(step));
+            assert_eq!(actual, expected, "first address at {:#x}", op.pc);
+        }
         for (place, value) in values.iter().enumerate() {
             if width == 0 || !op.fact.ends.is_empty() && place != table {
                 continue;

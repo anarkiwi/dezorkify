@@ -290,6 +290,8 @@ Cycles::Cycles(ModuleOp module,
         node(&from)->far.push_back(node(to));
       of(function)->far.push_back(node(&result));
     }
+    for (auto [use, def] : z::frameCopies(function.getBody()))
+      copy(node(def), node(use));
     bool catches = false;
     function.walk([&](Operation *op) {
       catches |= isa<z::Catch>(op);
@@ -524,7 +526,8 @@ static z::Prop propertyOf(Value value) {
 
 /// A test, the tests that it is made of, all that they compare, and the objects
 /// whose properties they compare.
-static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
+static llvm::SmallSetVector<Value, 8> partsOf(Value test,
+                                              const z::Equals &equals) {
   llvm::SmallSetVector<Value, 8> parts;
   parts.insert(test);
   for (size_t n = 0; n < parts.size(); ++n)
@@ -535,6 +538,10 @@ static llvm::SmallSetVector<Value, 8> partsOf(Value test) {
         parts.insert(part);
         if (z::Prop get = propertyOf(part))
           parts.insert(get.getObject());
+        if (auto address = equals.first(part).getDefiningOp<z::Propaddr>()) {
+          parts.insert(address.getObject());
+          parts.insert(address.getProperty());
+        }
       }
   return parts;
 }
@@ -578,6 +585,9 @@ struct State {
   /// All that is known, but for versions and the results of routines.
   std::vector<Known> values;
   std::array<Known, PropertyCount> properties;
+  llvm::DenseMap<int, Any> propertyWrites;
+  /// Projections of nonzero property lookups in the scope of each lookup.
+  std::map<Operation *, std::array<Known, 2>> present;
   Cells cells;
   Program program;
   /// All places that wait for a visit.
@@ -659,6 +669,7 @@ public:
   void tell(const z::Ends &tables,
             function_ref<bool(Operation &, const z::Facts &)> act);
   /// Preserve final facts for dependent analyses.
+  void startup(Solution &solution);
   void collect(const z::Ends &tables, Solution &solution);
   /// The assumptions of what was told.
   ArrayAttr assumptions();
@@ -702,13 +713,15 @@ private:
   Any tested(Any any, Value value);
   Any limit(Any any, Value value, Value test, bool holds);
   Any compared(Any any, arith::CmpIPredicate how, Any other);
+  void writeProperty(const z::Objects::Cell &cell, Any value);
   Any withProperty(Any any, z::Prop get, arith::CmpIPredicate how, Any other);
   /// The first of the values that are equal to this one.
   Value first(Value value) const { return equals.first(value); }
   /// Whether a test says something of a value.
   bool isAbout(Value test, Value value) const {
-    return llvm::any_of(
-        partsOf(test), [&](Value part) { return first(part) == first(value); });
+    return llvm::any_of(partsOf(test, equals), [&](Value part) {
+      return first(part) == first(value);
+    });
   }
   ArrayRef<Test> testsOf(Block *block, Value value);
   Any compute(Operation *op, ArrayRef<Any> operands, bool grows = true);
@@ -1220,6 +1233,12 @@ bool State::knows(const State &other) const {
   };
   return llvm::equal(values, other.values, same) &&
          llvm::equal(properties, other.properties, same) &&
+         propertyWrites == other.propertyWrites &&
+         llvm::equal(present, other.present,
+                     [&](const auto &a, const auto &b) {
+                       return a.first == b.first &&
+                              llvm::equal(a.second, b.second, same);
+                     }) &&
          llvm::equal(cells.spans, other.cells.spans) &&
          llvm::equal(cells.written, other.cells.written, sameWritten) &&
          flags(program) == flags(other.program) && strays == other.strays &&
@@ -1503,6 +1522,13 @@ Any Analyzer::limit(Any any, Value value, Value test, bool holds) {
       if (z::Prop get = propertyOf(part);
           get && first(get.getObject()) == first(value))
         any = withProperty(any, get, how, other);
+      if (auto address = first(part).getDefiningOp<z::Propaddr>();
+          address && any && other && !compared(sets.of(0), how, other) &&
+          *objects && !read(program).shapeless && mayAssume(address, Tables)) {
+        for (unsigned i : {0u, 1u})
+          if (first(value) == first(address->getOperand(i)))
+            any = sets.meet(any, read(present[address][i]).any);
+      }
     }
     return any;
   }
@@ -1630,10 +1656,13 @@ Any Analyzer::numbersOf(Operation *op, ArrayRef<Any> operands, bool grows) {
 }
 
 Any Analyzer::computeRange(Operation *op, ArrayRef<Any> in) {
-  // Sums and multiples keep a stride if they do not wrap.
+  // Wrapping subtracts a multiple of 2^16 from every result.
   auto exact = [&](int64_t low, int64_t high, int stride) {
-    return low < z::Least || high > z::Most ? sets.all
-                                            : sets.range(low, high, stride);
+    if (low >= z::Least && high <= z::Most)
+      return sets.range(low, high, stride);
+    int step = std::gcd(stride, MemoryBytes);
+    return sets.range(z::Least + uint16_t(low - z::Least) % step, z::Most,
+                      step);
   };
   if (isa<arith::AddIOp>(op))
     return exact(in[0]->low + in[1]->low, in[0]->high + in[1]->high,
@@ -2161,6 +2190,21 @@ void Analyzer::name(llvm::BitVector Program::*all, ArrayRef<int> numbers) {
 // Properties
 //===----------------------------------------------------------------------===//
 
+/// A property number groups the readers. Shared tables alias by address.
+void Analyzer::writeProperty(const z::Objects::Cell &cell, Any value) {
+  if (!value)
+    return;
+  value = sets.low(value, cell.size);
+  Any &old = propertyWrites[cell.address];
+  Any both = sets.join(old, value);
+  if (both != old) {
+    old = both;
+    Known &property = properties[cell.number];
+    property.any = sets.join(property.any, value);
+    change(property, true);
+  }
+}
+
 /// Write to some of the bytes of a span, which can be those of properties.
 void Analyzer::touch(const Span &span, Any value) {
   if (!*objects)
@@ -2177,8 +2221,7 @@ void Analyzer::touch(const Span &span, Any value) {
          at < cell.address + cell.size && !other; ++at)
       other = at != cell.address && starts(at);
     if (exact || other)
-      give(properties[cell.number],
-           sets.low(other ? sets.all : value, cell.size));
+      writeProperty(cell, other ? sets.all : value);
   }
 }
 
@@ -2247,7 +2290,11 @@ Any Analyzer::property(Operation *op, Any objects, Any numbers) {
   Any made = nullptr;
   for (int number : numbers->few) {
     made = sets.join(made, this->objects->value(sets, objects, number));
-    made = sets.join(made, read(properties[number]).any);
+    if (read(properties[number]).any)
+      this->objects->each(
+          objects, number, true, [&](const z::Objects::Cell &cell) {
+            made = sets.join(made, propertyWrites.lookup(cell.address));
+          });
   }
   // No object has such a number, which breaks a rule.
   return made ? made : sets.all;
@@ -2493,7 +2540,7 @@ void Analyzer::makeVersions(func::FuncOp function) {
   // A read whose value is tested starts a version that is equal to that.
   auto isTested = [](Operation *op) {
     return isa<z::Get>(op) && llvm::any_of(op->getUsers(), [](Operation *user) {
-             return isa<arith::CmpIOp>(user) ||
+             return isa<arith::CmpIOp, z::Propaddr>(user) ||
                     (isa<z::Prop>(user) &&
                      llvm::any_of(user->getUsers(),
                                   llvm::IsaPred<arith::CmpIOp>));
@@ -2506,7 +2553,7 @@ void Analyzer::makeVersions(func::FuncOp function) {
   };
   auto tested = [&](Value test) {
     Variables all;
-    for (Value value : partsOf(test)) {
+    for (Value value : partsOf(test, equals)) {
       if (auto get = value.getDefiningOp<z::Get>())
         all.set(get.getVariable());
       for (Operation *user : value.getUsers())
@@ -2630,7 +2677,7 @@ Variables Analyzer::loosen(RangeT &&edges, Variables which) {
 
 /// What is left of a version if a test holds or not.
 Any Analyzer::limited(Any any, const Version *version, Value test, bool holds) {
-  for (Value value : partsOf(test))
+  for (Value value : partsOf(test, equals))
     if (auto found = equal.find(value); found != equal.end())
       if (llvm::any_of(found->second, [&](const Version *other) {
             return other == version->same;
@@ -3140,6 +3187,11 @@ bool Analyzer::act(Operation *op) {
         assign(op, op.getVariable(), in[0], true);
         return true;
       })
+      .Case([&](z::Pop op) {
+        Value def = first(op->getResult(0));
+        give(op->getResult(0), def != op->getResult(0) ? at(def) : sets.all);
+        return true;
+      })
       .Case([&](z::Getvar op) {
         if (record && in[0]->few.empty())
           record->blocked.set(globals,
@@ -3263,9 +3315,15 @@ bool Analyzer::act(Operation *op) {
       })
       .Case([&](z::Propaddr op) {
         Any made = nullptr;
-        if (!in[1]->few.empty() && hasObjects(op))
+        if (hasObjects(op)) {
+          auto [ids, fields, addresses] = objects->present(sets, in[0], in[1]);
+          made = addresses;
+          auto &relation = present[op];
+          give(relation[0], ids);
+          give(relation[1], fields);
           for (int number : in[1]->few)
             made = sets.join(made, objects->address(sets, in[0], number));
+        }
         give(op.getValue(), made ? made : sets.all);
         return true;
       })
@@ -3280,8 +3338,10 @@ bool Analyzer::act(Operation *op) {
           Any updated = update(store, in[2]);
           for (int number = 1; number <= objects->numbers(); ++number)
             if (in[1]->contains(number))
-              give(properties[number],
-                   objects->written(sets, in[0], number, updated));
+              objects->each(in[0], number, false,
+                            [&](const z::Objects::Cell &cell) {
+                              writeProperty(cell, updated);
+                            });
         }
         return true;
       })
@@ -3524,6 +3584,124 @@ ArrayAttr Analyzer::assumptions() {
   return ArrayAttr::get(module.getContext(), all);
 }
 
+/// Evaluate the deterministic prefix from the file image. A result describes
+/// only the first visit, since a dispatch can call even the entry routine.
+void Analyzer::startup(Solution &solution) {
+  auto entry = module->getAttrOfType<FlatSymbolRefAttr>("z.entry");
+  auto image = module->getAttrOfType<DenseIntElementsAttr>("z.bytes");
+  if (!entry || !image || image.size() < HeaderBytes ||
+      !names.count(entry.getAttr()))
+    return;
+  unsigned first = names.lookup(entry.getAttr());
+  auto function = functions[first];
+  if (function.getNumArguments() || function.isExternal())
+    return;
+  int end = std::min<int>(MemoryBytes, image.size());
+  int extension = version < 5 ? 0 : uint16_t(wordAt(0x36));
+  SmallVector<uint8_t> memory(bytes.begin(), bytes.begin() + end);
+  struct Frame {
+    Operation *pc;
+    DenseMap<Value, uint16_t> values;
+    explicit Frame(func::FuncOp f) : pc(&f.front().front()) {}
+  };
+  std::vector<Frame> stack;
+  stack.emplace_back(function);
+  // Bound work by the size of the input even for a nonterminating prefix.
+  size_t remaining = image.size();
+  Builder builder(module.getContext());
+  while (remaining--) {
+    auto &[pc, env] = stack.back();
+    Operation *op = pc;
+    SmallVector<uint16_t> in;
+    for (Value operand : op->getOperands()) {
+      auto it = env.find(operand);
+      if (it == env.end())
+        return;
+      in.push_back(it->second);
+    }
+    if (isa<cf::BranchOp, cf::CondBranchOp>(op)) {
+      unsigned edge = isa<cf::CondBranchOp>(op) && !in.front();
+      Block *dest = op->getSuccessor(edge);
+      auto args = cast<BranchOpInterface>(op).getSuccessorOperands(edge);
+      SmallVector<uint16_t> next;
+      for (unsigned i = 0; i < dest->getNumArguments(); ++i)
+        next.push_back(env.lookup(args[i]));
+      for (auto [arg, value] : llvm::zip(dest->getArguments(), next))
+        env[arg] = value;
+      pc = &dest->front();
+      continue;
+    }
+    if (auto call = dyn_cast<func::CallOp>(op)) {
+      auto target = names.find(call.getCalleeAttr().getAttr());
+      if (target == names.end())
+        return;
+      auto to = functions[target->second];
+      if (to.isExternal() || to.getNumArguments() != in.size() ||
+          call.getNumResults() != 1)
+        return;
+      Frame frame(to);
+      for (auto [arg, value] : llvm::zip(to.getArguments(), in))
+        frame.values[arg] = value;
+      stack.push_back(std::move(frame));
+      continue;
+    }
+    if (isa<func::ReturnOp>(op)) {
+      if (stack.size() == 1 || in.size() != 1)
+        return;
+      stack.pop_back();
+      Frame &caller = stack.back();
+      caller.values[caller.pc->getResult(0)] = in.front();
+      caller.pc = caller.pc->getNextNode();
+      continue;
+    }
+    pc = op->getNextNode();
+    if (auto c = dyn_cast<arith::ConstantIntOp>(op)) {
+      if (c.getType().getIntOrFloatBitWidth() > 16)
+        return;
+      env[c.getResult()] = c.value();
+      continue;
+    }
+    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::CmpIOp,
+            arith::AndIOp, arith::OrIOp, arith::XOrIOp>(op)) {
+      if (!op->getOperand(0).getType().isInteger(16))
+        return;
+      Any value = numbersOf(
+          op, {sets.of(int16_t(in[0])), sets.of(int16_t(in[1]))}, false);
+      if (!value || value->low != value->high)
+        return;
+      env[op->getResult(0)] = value->low;
+      continue;
+    }
+    int width = isa<z::Loadb, z::Storeb>(op) ? 1 : 2;
+    int at;
+    if (auto global = globalOf(op); global && isa<z::Get, z::Set>(op))
+      at = globals + 2 * (*global - FirstGlobal);
+    else if (isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op))
+      at = uint16_t(in[in.size() - 2] + width * in.back());
+    else
+      return;
+    if (at < HeaderBytes || at + width > end ||
+        (extension && at + width > extension &&
+         at < extension + ExtensionBytes))
+      return;
+    if (!op->getNumResults() && at + width > dynamicEnd)
+      return;
+    if (!isa<z::Get, z::Set>(op) && !solution.get(op, "z.start_address")) {
+      NamedAttrList attrs(solution.lookup(op));
+      attrs.append("z.start_address", builder.getI32IntegerAttr(at));
+      solution.put(op, attrs);
+    }
+    if (op->getNumResults())
+      env[op->getResult(0)] =
+          width == 1 ? memory[at] : (memory[at] << 8) | memory[at + 1];
+    else {
+      memory[at + width - 1] = in.front();
+      if (width == 2)
+        memory[at] = in.front() >> 8;
+    }
+  }
+}
+
 void Analyzer::collect(const z::Ends &tables, Solution &solution) {
   record = &solution.memory;
   Builder builder(module.getContext());
@@ -3557,6 +3735,8 @@ void Analyzer::collect(const z::Ends &tables, Solution &solution) {
       return true;
     });
   record = nullptr;
+  if (!program.lost)
+    startup(solution);
   NamedAttrList attrs;
   attrs.append("z.assumes", assumptions());
   solution.put(module, attrs);

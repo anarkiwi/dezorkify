@@ -41,9 +41,10 @@ struct Solution {
   }
 
   static bool owns(llvm::StringRef name) {
-    return llvm::is_contained({"z.in", "z.out", "z.globals", "z.never",
-                               "z.from", "z.apart", "z.ends", "z.assumes",
-                               "z.needs", "z.needs_globals", "z.without"},
+    return llvm::is_contained({"z.start_address", "z.in", "z.out", "z.globals",
+                               "z.never", "z.from", "z.apart", "z.ends",
+                               "z.assumes", "z.needs", "z.needs_globals",
+                               "z.without"},
                               name);
   }
 
