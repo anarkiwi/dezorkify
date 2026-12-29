@@ -617,6 +617,13 @@ pub(super) fn measure(
         }
         let targets = &g.edges[i];
         if let Some(b) = insn.branch {
+            if let Some(&join) = plan.selections.get(&(r.entry, insn.pc)) {
+                if next >= g.order.len() || r.code[g.order[next]].insn.pc != join {
+                    return Err(format!("invalid value join at {:x}", insn.pc));
+                }
+                m.decisions += 1;
+                continue;
+            }
             let mut taken = match b.to {
                 Target::Return(true) => Step::Form("<RTRUE>".into()),
                 Target::Return(false) => Step::Form("<RFALSE>".into()),
@@ -640,7 +647,10 @@ pub(super) fn measure(
                 let Some(branch) = r.code[at].insn.branch else {
                     break;
                 };
-                if branch.to != b.to || b.to == Target::Address(r.code[at].insn.next) {
+                if forms[at].is_empty()
+                    || branch.to != b.to
+                    || b.to == Target::Address(r.code[at].insn.next)
+                {
                     break;
                 }
                 tests.push((branch.when, forms[at].clone()));

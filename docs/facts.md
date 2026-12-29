@@ -184,8 +184,10 @@ The low bits 1, 2, 4, 8, 16, 32 and 64 denote routine, text, table, number, obje
 
 ## Emission facts
 
-Private format 1.4 adds routine-scoped `frame` rows. Each contains the instruction PC, live local mask, ordering constraint, unused call result flag, stack operand count, equivalent operand mask and stack producer PCs. Producer order runs from the deepest linked value to the top. Bit zero of the equivalent operand mask selects the first operand. An empty list of producers leaves the physical stack intact.
+Private format 1.4 adds routine-scoped `frame` rows. Each contains the instruction PC, live local mask, ordering constraint, unneeded stack result flag, stack operand count, equivalent operand mask and stack producer PCs. Producer order runs from the deepest linked value to the top. Bit zero of the equivalent operand mask selects the first operand. An empty list of producers leaves the physical stack intact.
 
 `checked` bounds the optional slots needed by argument tests. `irreducible` selects loop routing. `load_bases` lists constant word-load bases. `string_bounds` records comparison PC and packed string and routine bases. `checked_loads` records comparison PC, readable limit and load width. The writer validates the addresses against the story layout.
+
+Each `selects` row lists the consumer, test, true producer and false producer PCs of a conditional value. The arms must be exclusive and supply a single block argument with one use in the join block. The writer accepts simple read-only arms and keeps other joins explicit.
 
 The type spaces `byte-base`, `word-base` and `table-base` describe address arguments by routine and one-based argument index. Mixed widths establish only a base. `computed-base` records constants in address additions. The spaces `dispatch-global` and `dispatch-table` associate an action table with the global receiving its index through a shared SSA value.

@@ -245,3 +245,55 @@ fn equivalent_operands_preserve_effects_and_stack_consumption() {
     );
     assert_eq!(zap::play(&rebuild(&source), ""), "17");
 }
+
+#[test]
+fn conditional_values_flow_into_expressions_in_branch_order() {
+    for (test, expected) in [("?zero", "27"), ("?~zero", "72")] {
+        let story = game(&format!(
+            "go(0)
+            call_2s @choose 0 -> sp
+            print_num sp
+            call_2s @choose 1 -> sp
+            print_num sp
+            quit
+            choose(1)
+            jz l1 {test}
+            push 6
+            jump end
+            zero:
+            push 1
+            end:
+            add 1 sp -> sp
+            ret_popped"
+        ))
+        .story();
+        assert_eq!(zap::play(&story, ""), expected);
+        let source = recover(story);
+        assert!(
+            source.contains("<+ 1 <COND") && !source.contains("<PUSH "),
+            "{source}"
+        );
+        assert_eq!(zap::play(&rebuild(&source), ""), expected);
+    }
+}
+
+#[test]
+fn object_tests_retain_only_results_with_later_consumers() {
+    for (after, retain) in [("print_num 3", false), ("print_num sp", true)] {
+        let mut story = game(&format!(
+            "go(0)
+            get_child 1 -> sp ?found
+            print_num 9
+            quit
+            found:
+            {after}
+            quit"
+        ));
+        story.objects.push((1, vec![]));
+        let bytes = story.story();
+        let expected = zap::play(&bytes, "");
+        let source = recover(bytes);
+        assert_eq!(source.contains("<PUSH <FIRST?"), retain, "{source}");
+        assert_eq!(zap::play(&rebuild(&source), ""), expected);
+    }
+}

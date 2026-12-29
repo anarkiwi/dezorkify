@@ -267,6 +267,8 @@ struct Routine {
     #[serde(default)]
     checked_loads: Vec<[u32; 3]>,
     #[serde(default)]
+    selects: Vec<[u32; 4]>,
+    #[serde(default)]
     load_bases: Vec<u32>,
     #[serde(flatten)]
     others: Others,
@@ -391,7 +393,7 @@ pub(crate) struct FrameSite {
     pc: u32,
     pub live: u16,
     pub ordered: bool,
-    pub unused_call: bool,
+    pub unused_result: bool,
     pub pops: usize,
     pub alternatives: u8,
     pub inputs: Vec<u32>,
@@ -402,6 +404,7 @@ pub(crate) struct Frame {
     pub irreducible: bool,
     pub sites: BTreeMap<u32, FrameSite>,
     pub checked_loads: Vec<[u32; 3]>,
+    pub selects: Vec<[u32; 4]>,
     pub load_bases: Vec<u32>,
 }
 
@@ -540,6 +543,7 @@ impl Facts {
             frame,
             string_bounds: bounds,
             checked_loads,
+            selects,
             load_bases,
             ..
         } in file.routines
@@ -556,6 +560,11 @@ impl Facts {
                         checked <= 7
                             && count == sites.len()
                             && sites.len() == rows.len()
+                            && selects.iter().all(|row| {
+                                row.iter().all(|pc| sites.contains_key(pc))
+                                    && row[1] < row[2].min(row[3])
+                                    && row[2].max(row[3]) < row[0]
+                            })
                             && checked_loads.iter().all(|[pc, _, width]| {
                                 sites.contains_key(pc) && (1..=2).contains(width)
                             })
@@ -576,6 +585,7 @@ impl Facts {
                             irreducible,
                             sites,
                             checked_loads,
+                            selects,
                             load_bases,
                         },
                     );

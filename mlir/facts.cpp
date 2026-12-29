@@ -507,7 +507,7 @@ void Writer::write(json::OStream &to) {
                   to.value(pc);
                   to.value(site.live);
                   to.value(site.ordered);
-                  to.value(site.unusedCall);
+                  to.value(site.unusedResult);
                   to.value(site.pops);
                   to.value(site.alternatives);
                   to.array([&] {
@@ -520,7 +520,7 @@ void Writer::write(json::OStream &to) {
               for (auto base : code.frame.bases)
                 to.value(base);
             });
-            auto triples = [&](StringRef name, const auto &rows) {
+            auto records = [&](StringRef name, const auto &rows) {
               if (!rows.empty())
                 to.attributeArray(name, [&] {
                   for (auto &row : rows)
@@ -530,8 +530,9 @@ void Writer::write(json::OStream &to) {
                     });
                 });
             };
-            triples("string_bounds", code.bounds);
-            triples("checked_loads", code.loads);
+            records("selects", code.frame.selects);
+            records("string_bounds", code.bounds);
+            records("checked_loads", code.loads);
           }
           to.attributeArray("code", [&] {
             ArrayRef<Place> rest = code.places;

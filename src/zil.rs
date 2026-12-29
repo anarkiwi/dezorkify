@@ -547,6 +547,34 @@ impl Writer<'_> {
                 targets.insert(to);
             }
         }
+        let mut selects = BTreeMap::new();
+        let mut arms = BTreeSet::new();
+        if !frame.irreducible {
+            for &[join, test, yes, no] in &frame.selects {
+                let [consumer, condition, a, b] = [join, test, yes, no]
+                    .map(|pc| r.code.binary_search_by_key(&pc, |l| l.insn.pc).unwrap());
+                let guard = r.code[condition].insn;
+                if !matches!(
+                    guard.op,
+                    Op::Jz | Op::Je | Op::Jl | Op::Jg | Op::Test | Op::TestAttr
+                ) || !matches!(
+                    guard.branch.map(|branch| branch.to),
+                    Some(Target::Address(_))
+                ) || ![a, b]
+                    .iter()
+                    .all(|&i| matches!(r.code[i].insn.op, Op::Push | Op::Loadb | Op::Loadw))
+                    || !r.code[consumer]
+                        .insn
+                        .operands()
+                        .contains(&Operand::Variable(0))
+                {
+                    continue;
+                }
+                selects.insert(join, [condition, a, b]);
+                arms.extend([yes, no]);
+                plan.selections.insert((r.entry, test), join);
+            }
+        }
         let mut forms: Vec<String> = Vec::new();
         let mut tell: Option<usize> = None;
         let mut expressions = BTreeMap::<u32, (usize, String, bool)>::new();
@@ -564,7 +592,11 @@ impl Writer<'_> {
             let site = &frame.sites[&ins.pc];
             let mut pure = !site.ordered;
             let reads = site.pops;
-            if reads > 0 {
+            if let Some(&[condition, a, b]) = selects.get(&ins.pc) {
+                let [test, yes, no] = [condition, a, b].map(|i| std::mem::take(&mut forms[i]));
+                stack.push(format!("<COND ({test} {yes}) (T {no})>"));
+                plan.stack_inputs(1, 1);
+            } else if reads > 0 {
                 let sources = &site.inputs;
                 if reads == sources.len()
                     && sources.iter().all(|pc| expressions.contains_key(pc))
@@ -655,9 +687,20 @@ impl Writer<'_> {
             };
             tell = None;
             let dst = ins.store.or((ins.op == Op::Push).then_some(0));
-            let form = if dst == Some(0)
+            let form = if arms.contains(&ins.pc) {
+                expressions.clear();
+                value
+            } else if dst == Some(0)
+                && ins.branch.is_some()
+                && site.unused_result
+                && matches!(ins.op, Op::GetChild | Op::GetSibling)
+            {
+                expressions.clear();
+                plan.tests.push((r.entry, ins.pc));
+                value
+            } else if dst == Some(0)
                 && ins.branch.is_none()
-                && site.unused_call
+                && site.unused_result
                 && ins.routine().is_some()
             {
                 expressions.clear();

@@ -3,9 +3,11 @@
 #define Z_EMISSION_H
 
 #include "equal.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Matchers.h"
 #include "z.h"
 #include "llvm/ADT/SetVector.h"
+#include <array>
 
 namespace z {
 struct SourceFrame {
@@ -13,10 +15,55 @@ struct SourceFrame {
     unsigned live = 0, writes = 0, pops = 0, alternatives = 0;
     bool pushes = false;
     llvm::SmallVector<unsigned, 2> inputs;
-    bool demanded = true, ordered = false, unusedCall = false;
+    bool demanded = true, ordered = false, unusedResult = false;
   };
   llvm::MapVector<unsigned, Site> sites;
   unsigned checked = 0;
+  llvm::SmallVector<std::array<unsigned, 4>> selects;
+
+  // A single block argument carries the result of two exclusive value arms.
+  // Each arm may end in a separate jump instruction.
+  void select(mlir::cf::CondBranchOp branch) {
+    using namespace mlir;
+    auto pc = [](Block *b) {
+      return cast<FileLineColLoc>(b->getTerminator()->getLoc()).getLine();
+    };
+    unsigned test = pc(branch->getBlock());
+    auto movable = [&](unsigned at) {
+      auto &site = sites[at];
+      return !site.ordered && !site.writes && !site.pops;
+    };
+    if (!movable(test))
+      return;
+    Block *join = nullptr;
+    for (auto *arm : branch->getSuccessors()) {
+      if (!arm->getSinglePredecessor() || !sites[pc(arm)].pushes ||
+          !movable(pc(arm)))
+        return;
+      auto jump = dyn_cast<cf::BranchOp>(arm->getTerminator());
+      if (!jump)
+        return;
+      auto *to = jump.getDest();
+      if (to->getSinglePredecessor() && to->getOperations().size() == 1 &&
+          !sites[pc(to)].pushes && movable(pc(to))) {
+        jump = dyn_cast<cf::BranchOp>(to->getTerminator());
+        if (!jump)
+          return;
+        to = jump.getDest();
+      }
+      if (join && join != to)
+        return;
+      join = to;
+    }
+    if (join->getNumArguments() != 1 || !join->getArgument(0).hasOneUse() ||
+        (*join->getArgument(0).getUsers().begin())->getBlock() != join ||
+        llvm::range_size(join->getPredecessors()) != 2 ||
+        sites[pc(join)].pops != 1)
+      return;
+    unsigned yes = pc(branch.getTrueDest()), no = pc(branch.getFalseDest());
+    if (test < std::min(yes, no) && std::max(yes, no) < pc(join))
+      selects.push_back({pc(join), test, yes, no});
+  }
   llvm::SmallSetVector<unsigned, 8> bases;
 
   mlir::LogicalResult
@@ -44,7 +91,14 @@ struct SourceFrame {
         site.alternatives |= equals.alternatives(&op);
         site.ordered |= writes(op) || isa<Div, Rem>(op);
         if (isa<func::CallOp, Dispatch>(op) && op.use_empty() && !explicitFrame)
-          site.unusedCall = true;
+          site.unusedResult = true;
+        if (!explicitFrame && isa<Child, Sibling>(op) && op.hasOneUse()) {
+          auto cmp = dyn_cast<arith::CmpIOp>(*op.getUsers().begin());
+          if (cmp && cmp->hasOneUse() && cmp->getBlock() == &block &&
+              *cmp->getUsers().begin() == block.getTerminator() &&
+              isa<cf::CondBranchOp>(block.getTerminator()))
+            site.unusedResult = true;
+        }
         if (isa<Loadw>(op)) {
           APInt base;
           if (matchPattern(op.getOperand(0), m_ConstantInt(&base)))
@@ -61,6 +115,10 @@ struct SourceFrame {
         }
       }
     }
+    if (!explicitFrame)
+      for (Block &block : llvm::drop_begin(fn.getBody()))
+        if (auto cond = dyn_cast<cf::CondBranchOp>(block.getTerminator()))
+          select(cond);
     // A dead SSA result still occupies a physical slot if any successor
     // consumes it. Local slots are reusable only when dead on every path.
     llvm::DenseMap<unsigned, SmallVector<unsigned, 2>> predecessors;
@@ -70,7 +128,7 @@ struct SourceFrame {
       for (auto next : ArrayRef<unsigned>(row).drop_front(2)) {
         predecessors[next].push_back(row[0]);
         if (sites[next].demanded)
-          site.unusedCall = false;
+          site.unusedResult = false;
       }
       if (site.live)
         work.insert(row[0]);
@@ -92,7 +150,7 @@ struct SourceFrame {
       roots.resize(roots.size() - take);
       if (take != site.pops)
         site.ordered = true;
-      if (site.pushes && !site.unusedCall)
+      if (site.pushes && !site.unusedResult)
         roots.push_back(pc);
       else
         roots.clear();

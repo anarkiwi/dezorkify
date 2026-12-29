@@ -10,6 +10,8 @@ pub(super) struct Plan {
     entry: u32,
     signatures: Vec<Signature>,
     discarded: Vec<(u32, u32)>,
+    pub tests: Vec<(u32, u32)>,
+    pub selections: BTreeMap<(u32, u32), u32>,
     choices: Vec<Value>,
     linked_inputs: usize,
     materialized_inputs: usize,
@@ -29,6 +31,13 @@ impl Plan {
     pub fn report(self) -> Value {
         let mut report =
             json!({"signatures":self.signatures, "discarded_call_results":self.discarded});
+        report["branch_only_results"] = json!(self.tests);
+        report["conditional_values"] = json!(
+            self.selections
+                .into_iter()
+                .map(|((entry, pc), join)| [entry, pc, join])
+                .collect::<Vec<_>>()
+        );
         report["stack_inputs"] =
             json!({"linked":self.linked_inputs,"materialized":self.materialized_inputs});
         report["choices"] = Value::Array(self.choices);
