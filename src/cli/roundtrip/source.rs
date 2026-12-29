@@ -2,7 +2,7 @@
 use crate::zil::metrics::{distributions, ratio};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Serialize)]
 struct Shape {
@@ -15,6 +15,11 @@ struct Shape {
     joins: usize,
     predicates: usize,
     numbers: usize,
+    comparison_numbers: usize,
+    comparison_objects: usize,
+    comparison_actions: usize,
+    comparison_properties: usize,
+    comparison_other: usize,
     forms: usize,
 }
 
@@ -80,7 +85,65 @@ fn tokens(mut text: &str) -> impl Iterator<Item = &str> + Clone {
     })
 }
 
-fn parse(text: &str) -> Vec<Routine> {
+fn definitions<'a>(files: impl IntoIterator<Item = &'a str> + Clone) -> Vec<Routine> {
+    let mut objects = BTreeSet::new();
+    for text in files.clone() {
+        let mut words = tokens(text).peekable();
+        while let Some(word) = words.next() {
+            if word == "<"
+                && words.next_if(|w| matches!(*w, "OBJECT" | "ROOM")).is_some()
+                && let Some(name) = words.next()
+            {
+                objects.insert(name);
+            }
+        }
+    }
+    files
+        .into_iter()
+        .flat_map(|text| parse(text, &objects))
+        .collect()
+}
+
+fn comparison<'a>(
+    shape: &mut Shape,
+    objects: &BTreeSet<&str>,
+    mut words: impl Iterator<Item = &'a str>,
+) {
+    let op = words.next();
+    if op == Some("EQUAL?") && !words.next().is_some_and(|w| w.starts_with([',', '.'])) {
+        return;
+    }
+    let mut depth = 0;
+    for word in words {
+        match word {
+            ">" | ")" | "]" if depth == 0 => break,
+            "<" | "(" | "[" => {
+                if depth == 0 {
+                    shape.comparison_other += 1;
+                }
+                depth += 1;
+            }
+            ">" | ")" | "]" => depth -= 1,
+            _ if depth > 0 => (),
+            _ if word.parse::<i32>().is_ok() => shape.comparison_numbers += 1,
+            _ if word.starts_with(",P?") => shape.comparison_properties += 1,
+            _ if word.starts_with(",V?")
+                || word.starts_with(",ACT-")
+                || (op == Some("VERB?") && !word.starts_with(['.', ',', '"'])) =>
+            {
+                shape.comparison_actions += 1
+            }
+            _ if !word.starts_with('.')
+                && objects.contains(word.strip_prefix(',').unwrap_or(word)) =>
+            {
+                shape.comparison_objects += 1;
+            }
+            _ => shape.comparison_other += 1,
+        }
+    }
+}
+
+fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
     let mut result = vec![];
     let mut words = tokens(text).peekable();
     while let Some(word) = words.next() {
@@ -128,6 +191,9 @@ fn parse(text: &str) -> Vec<Routine> {
                             shape.joins += 1
                         }
                         "AGAIN" => shape.transfers += 1,
+                        "EQUAL?" | "PRSO?" | "PRSI?" | "ROOM?" | "VERB?" => {
+                            comparison(&mut shape, objects, words.clone());
+                        }
                         _ if op == name => recursive = true,
                         _ => (),
                     }
@@ -236,8 +302,8 @@ fn difference(a: &Routine, b: &Routine) -> usize {
 }
 
 pub(super) fn compare(files: &[String], emitted: &str) -> Value {
-    let original: Vec<_> = files.iter().flat_map(|s| parse(s)).collect();
-    let recovered = parse(emitted);
+    let original = definitions(files.iter().map(String::as_str));
+    let recovered = definitions([emitted]);
     let before = unique(&original);
     let after = unique(&recovered);
     let mut pairs = vec![];
@@ -284,7 +350,16 @@ pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
         let Some(shape) = b["after"].as_object() else {
             continue;
         };
-        if a["before"] != b["before"] {
+        let (Some(old_source), Some(new_source)) =
+            (a["before"].as_object(), b["before"].as_object())
+        else {
+            continue;
+        };
+        if old_source.iter().any(|(k, v)| new_source.get(k) != Some(v))
+            || new_source
+                .keys()
+                .any(|k| !old_source.contains_key(k) && !k.starts_with("comparison_"))
+        {
             continue;
         }
         stable += 1;
@@ -316,6 +391,55 @@ pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_roles_use_each_sources_own_declarations() {
+        let files = [
+            r#"<ROUTINE A () <TELL "a"> <VERB? GET TAKE> <PRSO? BOX ,KEY .BOX>
+                <ROOM? HALL> <EQUAL? ,PRSO ,P?NORTH ,V?GO ,COIN ;15 -2 <GET ,DATA 9>>
+                <EQUAL? <GET ,DATA 1> 12>>"#
+                .into(),
+            "<OBJECT BOX> <OBJECT KEY> <ROOM HALL> ;<OBJECT COIN>".into(),
+        ];
+        let old = compare(
+            &files,
+            r#"<ROUTINE R () <TELL "a"> <EQUAL? ,G1 3 4 ,KEY ,ACT-LOOK>>"#,
+        );
+        let new = compare(
+            &files,
+            r#"<OBJECT BOX> <ROUTINE R () <TELL "a">
+            <EQUAL? ,G1 ,BOX 4 ,KEY ,ACT-LOOK>>"#,
+        );
+        let pair = &new["pairs"][0];
+        assert_eq!(pair["before"]["comparison_objects"], 3);
+        assert_eq!(pair["before"]["comparison_numbers"], 1);
+        assert_eq!(pair["before"]["comparison_actions"], 3);
+        assert_eq!(pair["before"]["comparison_properties"], 1);
+        assert_eq!(pair["before"]["comparison_other"], 3);
+        assert_eq!(pair["after"]["comparison_objects"], 1);
+        assert_eq!(pair["after"]["comparison_actions"], 1);
+        assert_eq!(pair["after"]["comparison_other"], 1);
+        let delta = quality_delta(&old, &new);
+        assert_eq!(delta["delta"]["comparison_objects"], 1);
+        assert_eq!(delta["delta"]["comparison_numbers"], -1);
+    }
+
+    #[test]
+    fn quality_preserves_pre_comparison_baselines() {
+        let routine = r#"<ROUTINE A () <TELL "a"> <EQUAL? ,G1 42>>"#;
+        let new = compare(&[routine.into()], routine);
+        let mut old = new.clone();
+        for side in ["before", "after"] {
+            old["pairs"][0][side]
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| !k.starts_with("comparison_"));
+        }
+        let delta = quality_delta(&old, &new);
+        assert_eq!(delta["stable"], 1);
+        assert_eq!(delta["delta"]["numbers"], 0);
+        assert!(delta["delta"]["comparison_numbers"].is_null());
+    }
 
     #[test]
     fn quality_compares_only_stable_pairs() {

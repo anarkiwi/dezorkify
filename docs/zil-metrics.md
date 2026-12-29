@@ -70,6 +70,25 @@ Each recovered build in [roundtrip](roundtrip.md) has a `source.json` file. The 
 
 For each pair, `before` and `after` count control depth, cognitive complexity, COND forms and arms, REPEAT loops, explicit AGAIN transfers, generated JOIN blocks, logical chains, decimal integer tokens and nested forms. Source counts include local initializers. Names beginning with `.LOOP-` or `.JOIN-` identify generated named transfers for the cognitive count. Decimal integers include intentional constants.
 
+The `comparison_*` fields count each value compared with a global or local in
+`EQUAL?` and each argument to `PRSO?`, `PRSI?`, `ROOM?` and `VERB?`. For example,
+`<EQUAL? ,PRSO ,BOX 7>` contributes one object and one number if the same
+source set declares `BOX`. Each side uses its own declarations.
+
+| Field | Operands |
+| --- | --- |
+| `comparison_numbers` | Decimal integers, including intentional constants |
+| `comparison_properties` | Property references beginning with `,P?`, including directions |
+| `comparison_actions` | References beginning with `,V?` or `,ACT-` and bare verb names in `VERB?` |
+| `comparison_objects` | Remaining global references or bare names matching a literal `OBJECT` or `ROOM` declaration |
+| `comparison_other` | Other operands, including locals and nested expressions |
+
+The scanner recognizes these uppercase spellings without expanding macros.
+Counts measure visible symbols. They cannot establish whether a particular
+symbol is correct, match individual comparisons across builds or determine
+which remaining numbers denote objects. Older baselines contribute deltas
+only for the measurements they contain.
+
 For paired routines, `different_subtrees` counts the unmatched subtrees on both sides, including duplicate occurrences. The comparison preserves the order of children, lists and control operators. It ignores atomic operands, names and distinctions between ordinary calls. Zero indicates the same form structure under those rules. `cognitive_ratio` divides the recovered cognitive complexity by the original and is null when the original has zero complexity.
 
 ### Comparing decompiler revisions
