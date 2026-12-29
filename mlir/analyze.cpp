@@ -39,6 +39,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include <array>
 #include <bitset>
@@ -944,6 +945,8 @@ private:
   bool isOpen(Operation *op) const;
   bool stays(Operation *op, Any from, z::EndKind why);
   bool excludesFlags(Operation *op, Any base);
+  Any legal(Any operand, int scale, int low, int high, int last);
+  Any afterStores(Operation *op, Value value, Any any);
   void project(Operation *op, Any &base, Any &index, ArrayRef<z::End> tables);
   Any afterLoads(Operation *op, Value value, Any any);
   ArrayRef<z::End> endsOf(const z::Ends *ends, Operation *op, Any base);
@@ -1867,18 +1870,41 @@ ArrayRef<z::End> Analyzer::endsOf(const z::Ends *ends, Operation *op,
   return all ? tables : ArrayRef<z::End>();
 }
 
+/// Project 0 <= (scale * operand + displacement) mod 65536 <= last.
+/// Each multiple of the address space lifts one copy of the legal interval.
+Any Analyzer::legal(Any operand, int scale, int low, int high, int last) {
+  if (!operand->all().empty() || last < 0 || last >= MemoryBytes - 1)
+    return operand;
+  Any allowed = nullptr;
+  int start =
+      llvm::divideCeilSigned(scale * operand->low + low - last, MemoryBytes);
+  int end = llvm::divideFloorSigned(scale * operand->high + high, MemoryBytes);
+  for (int wrap = start; wrap <= end; ++wrap) {
+    int by = wrap * MemoryBytes;
+    int first = llvm::divideCeilSigned(by - high, scale);
+    int limit = llvm::divideFloorSigned(by + last - low, scale);
+    allowed = sets.join(allowed, sets.clamp(operand, first, limit));
+  }
+  return allowed ? allowed : operand;
+}
+
 /// Invert the guarded effective address in the 16-bit address ring. Word
 /// indices differing by half the address space have the same image.
 void Analyzer::project(Operation *op, Any &base, Any &index,
                        ArrayRef<z::End> tables) {
-  bool findBase = base->all().empty();
-  if (findBase == index->all().empty() ||
-      !isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op) ||
-      !llvm::all_of(tables, [&](const auto &end) {
-        return stays(op, base->from, end.why);
-      }))
+  if (!isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op))
     return;
   int width = isa<z::Loadw, z::Storew>(op) ? 2 : 1;
+  int last = (isa<z::Storeb, z::Storew>(op) ? dynamicEnd : staticEnd) - width;
+  bool findBase = base->all().empty();
+  if (tables.empty() || findBase == index->all().empty() ||
+      !llvm::all_of(tables, [&](const auto &end) {
+        return stays(op, base->from, end.why);
+      })) {
+    base = legal(base, 1, width * index->low, width * index->high, last);
+    index = legal(index, width, base->low, base->high, last);
+    return;
+  }
   llvm::BitVector allowed(MemoryBytes);
   if (findBase) {
     // A computed base may lie outside every table. Only its displaced
@@ -1888,7 +1914,8 @@ void Analyzer::project(Operation *op, Any &base, Any &index,
       for (auto &table : tables) {
         for (int by : {-offset, MemoryBytes - offset}) {
           int first = std::max(0, table.start + by);
-          int limit = std::min(MemoryBytes, table.end + by - width + 1);
+          int limit =
+              std::min(MemoryBytes, std::min(table.end - width, last) + by + 1);
           if (first < limit)
             allowed.set(first, limit);
         }
@@ -1902,7 +1929,8 @@ void Analyzer::project(Operation *op, Any &base, Any &index,
         for (int wrap = 0; wrap <= width; ++wrap) {
           int by = wrap * MemoryBytes - start;
           int first = std::max(0, table.start + by + width - 1) / width;
-          int limit = std::min(MemoryBytes, (table.end + by) / width);
+          int limit = std::min(
+              MemoryBytes, (std::min(table.end, last + width) + by) / width);
           if (first < limit)
             allowed.set(first, limit);
         }
@@ -1918,6 +1946,24 @@ void Analyzer::project(Operation *op, Any &base, Any &index,
   // An empty projection signals a possible violation to the checker.
   if (!values.empty())
     operand = sets.of(values, operand->from, !findBase);
+}
+
+/// A dominating store bounds later uses of its base. Apply this to solved
+/// operands so that a writable interval cannot become a table origin.
+Any Analyzer::afterStores(Operation *op, Value value, Any any) {
+  if (any && any->all().empty())
+    for (Operation *user : value.getUsers()) {
+      if (!isa<z::Storeb, z::Storew>(user) || user->getOperand(1) != value)
+        continue;
+      APInt index;
+      if (!matchPattern(user->getOperand(2), m_ConstantInt(&index)) ||
+          !dominance.properlyDominates(user, op))
+        continue;
+      int width = isa<z::Storew>(user) ? 2 : 1;
+      int by = width * index.getSExtValue();
+      any = legal(any, 1, by, by, dynamicEnd - width);
+    }
+  return any;
 }
 
 /// A dereference also constrains subsequent uses of the same SSA value.
@@ -3924,10 +3970,10 @@ void Analyzer::tell(const z::Ends &tables,
           auto access = accesses.find(&op);
           Any base = access == accesses.end() ? nullptr : access->second.base;
           auto ends = base ? endsOf(&tables, &op, base) : ArrayRef<z::End>();
-          if (!ends.empty() && in.size() >= 2 && base == in[in.size() - 2])
+          if (base && in.size() >= 2 && base == in[in.size() - 2])
             project(&op, in[in.size() - 2], in.back(), ends);
-          for (Any any : in)
-            told.in.push_back(fact(any));
+          for (auto [operand, any] : llvm::zip(op.getOperands(), in))
+            told.in.push_back(fact(afterStores(&op, operand, any)));
           for (const z::End &end : ends) {
             stays(&op, base->from, end.why);
             within.push_back(z::EndAttr::get(context, end.why, end.start,
