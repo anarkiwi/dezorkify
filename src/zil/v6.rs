@@ -1,4 +1,5 @@
 //! Version 6 has separate bases for packed routines and strings.
+use super::grammar::Actions;
 use crate::{Layout, Routine, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -109,14 +110,18 @@ pub(super) struct Parser {
 
 /// The new parser puts eight-byte verb descriptors before two action vectors.
 /// Dictionary words point to descriptors, which point to counted syntax lines.
-pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<Parser> {
+pub(super) fn parser(
+    story: &Story,
+    code: &[Routine],
+    words: &[Word],
+) -> Option<(Parser, Actions, u32)> {
     let layout = story.layout();
     if layout.version != 6 {
         return None;
     }
     let w = |at| story.memory().word(at).ok().map(u32::from);
     let start = layout.static_base;
-    let actions = (0..239).find_map(|i| {
+    let (actions, table) = (0..239).find_map(|i| {
         let at = layout.globals + 2 * i;
         let (a, b) = (w(at)?, w(at + 2)?);
         (start < a
@@ -124,7 +129,7 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
             && (a - start).is_multiple_of(8)
             && (b - a).is_multiple_of(2)
             && (b + b - a..=b + b - a + 2).contains(&layout.dictionary))
-        .then_some([a, b])
+        .then_some(([a, b], i + 16))
     })?;
     let [first, second] = actions;
     let class = |word: &Word| match word.data.as_slice() {
@@ -156,6 +161,7 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
             .ok()
             .and_then(|i| word_name(&words[i]))
     };
+    let mut verbs = BTreeMap::new();
     let mut directions = BTreeSet::new();
     for word in words {
         let n = w(word.address + 6)?;
@@ -164,6 +170,11 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
             directions.insert((n >> 8) as u8);
             (n >> 8).to_string()
         } else if (start..first).contains(&n) && (n - start).is_multiple_of(8) {
+            if c & 1 != 0 && word.text.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                verbs
+                    .entry(n)
+                    .or_insert_with(|| word.text.to_ascii_uppercase());
+            }
             format!("VERB-{n:X}")
         } else {
             name(n).unwrap_or_else(|| n.to_string())
@@ -190,6 +201,7 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
             writeln!(source, "<LEXEME \"{alias}\" {} 0>", class(word)).unwrap();
         }
     }
+    let mut labels = BTreeMap::new();
     let mut syntax = BTreeMap::new();
     for addr in (start..first).step_by(8) {
         write!(
@@ -199,6 +211,7 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
             w(addr + 2)?
         )
         .unwrap();
+        let mut ids = BTreeSet::from([w(addr)?]);
         for (offset, width) in [(4, 6), (6, 10)] {
             let ptr = w(addr + offset)?;
             if ptr == 0 {
@@ -208,7 +221,20 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
                     return None;
                 }
                 syntax.insert(ptr, width);
+                for i in 0..w(ptr)? {
+                    ids.insert(w(ptr + 2 + i * width)?);
+                }
                 write!(source, " SYN-{ptr:X}").unwrap();
+            }
+        }
+        if let Some(verb) = verbs.get(&addr) {
+            ids.retain(|&id| id < (second - first) / 2);
+            let unique = ids.len() == 1;
+            for id in ids {
+                let label = labels.entry(id as u16).or_insert((verb.as_str(), unique));
+                if unique && !label.1 {
+                    *label = (verb.as_str(), true);
+                }
             }
         }
         source.push_str(">>\n");
@@ -238,6 +264,7 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
         }
         source.push_str(">>\n");
     }
+    let names = Actions::new(story, first, labels)?;
     for a in actions {
         write!(source, "<CONSTANT T{a:X} <TABLE (PURE)").unwrap();
         for i in (a..a + second - first).step_by(2) {
@@ -247,16 +274,24 @@ pub(super) fn parser(story: &Story, code: &[Routine], words: &[Word]) -> Option<
             } else {
                 let addr = layout.routine(n as u16);
                 code.binary_search_by_key(&addr, Routine::start).ok()?;
-                write!(source, " R{addr:X}").unwrap();
+                if let Some(name) = names.handlers.get(&addr) {
+                    write!(source, " {name}").unwrap();
+                } else {
+                    write!(source, " R{addr:X}").unwrap();
+                }
             }
         }
         source.push_str(">>\n");
     }
-    Some(Parser {
-        actions,
-        source,
-        directions,
-    })
+    Some((
+        Parser {
+            actions,
+            source,
+            directions,
+        },
+        names,
+        table,
+    ))
 }
 
 #[cfg(test)]
@@ -363,7 +398,7 @@ mod tests {
         let facts = crate::mlir::recover(&story, &found).unwrap();
         let types = crate::zil::types::Types::read(&found.routines, &facts).unwrap();
         assert_eq!(types.computed_bases, [0x300].into());
-        let p = parser(&story, &found.routines, &story.dictionary().unwrap()).unwrap();
+        let (p, names, _) = parser(&story, &found.routines, &story.dictionary().unwrap()).unwrap();
         assert_eq!(types.parameters[&(0x410, 1)], crate::zil::Kind::Object);
         assert!(p.source.contains("<LEXEME \"A\" 1 VERB-200>"));
         assert!(p.source.contains("<LEXEME \"C\" 64 63>"));
@@ -371,6 +406,7 @@ mod tests {
             p.source
                 .contains("<CONSTANT SYN-240 <TABLE (PURE) 1 0 W?B 16>>")
         );
-        assert!(p.source.contains("<CONSTANT T208 <TABLE (PURE) R410>>"));
+        assert!(p.source.contains("<CONSTANT T208 <TABLE (PURE) V-A>>"));
+        assert_eq!(names.handlers[&0x410], "V-A");
     }
 }

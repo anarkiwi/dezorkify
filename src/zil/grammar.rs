@@ -23,23 +23,91 @@ pub(super) struct Grammar {
     action_offset: u16,
     pub syntax: String,
     dispatch: Vec<u8>,
-    action_global: Option<u8>,
-    actions: BTreeMap<u8, String>,
 }
 
-impl Grammar {
+#[derive(Default)]
+pub(super) struct Actions {
+    global: Option<u8>,
+    names: BTreeMap<u16, String>,
+    pub player: Option<u16>,
+    pub property: Option<u16>,
+    pub handlers: BTreeMap<u32, String>,
+}
+
+impl Actions {
+    pub fn new(story: &Story, actions: u32, labels: BTreeMap<u16, (&str, bool)>) -> Option<Self> {
+        let mut names = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        let mut handlers = BTreeMap::new();
+        for (id, (verb, unique)) in labels {
+            let name = if unique && used.insert(verb) {
+                verb.to_owned()
+            } else {
+                format!("{verb}-{id}")
+            };
+            let packed = story.memory().word(actions + 2 * u32::from(id)).ok()?;
+            if packed != 0 {
+                handlers
+                    .entry(story.layout().routine(packed))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(format!("V-{name}")));
+            }
+            names.insert(id, name);
+        }
+        let handlers: BTreeMap<_, _> = handlers
+            .into_iter()
+            .filter_map(|(at, name)| Some((at, name?)))
+            .collect();
+        Some(Self {
+            names,
+            handlers,
+            ..Self::default()
+        })
+    }
+
+    pub fn bind(mut self, found: &mut super::Symbols<'_>, table: (bool, u32), syntax: &mut String) {
+        let action_global = found
+            .types
+            .dispatch
+            .get(&table)
+            .filter(|vars| vars.len() == 1)
+            .and_then(|vars| vars.first().copied())
+            .filter(|&v| v >= 16);
+        if let Some(v) = action_global {
+            found.global_names.insert(v, "PRSA");
+            if let Some([direct, indirect]) = found.types.parser_objects(v) {
+                found.global_names.insert(direct, "PRSO");
+                found.global_names.insert(indirect, "PRSI");
+            }
+            if let Some((actor, room, player, property)) = found.types.actor(v)
+                && !found.global_names.contains_key(&actor)
+                && !found.global_names.contains_key(&room)
+            {
+                found.global_names.insert(actor, "WINNER");
+                found.global_names.insert(room, "HERE");
+                self.player = Some(player);
+                self.property = Some(property);
+                writeln!(syntax, "<CONSTANT P?ACTION {property}>").unwrap();
+            }
+            for (id, name) in &self.names {
+                writeln!(syntax, "<CONSTANT ACT-{name} {id}>").unwrap();
+            }
+        }
+        self.global = action_global;
+        found.actions = self;
+    }
+
     pub fn action_name(&self, operands: &[Operand], i: usize, id: u16) -> Option<&str> {
-        let global = Operand::Variable(self.action_global?);
+        let global = Operand::Variable(self.global?);
         // JE compares its first operand with each alternative independently.
         if operands.first() == Some(&global) || (i == 0 && operands.get(1..) == Some(&[global])) {
-            self.actions
-                .get(&u8::try_from(id).ok()?)
-                .map(String::as_str)
+            self.names.get(&id).map(String::as_str)
         } else {
             None
         }
     }
-
+}
+impl Grammar {
     pub fn translates(&self, ins: Insn) -> bool {
         ins.op == Op::Loadb
             && ins.operands().get(1).and_then(|v| v.constant()) == Some(self.action_offset)
@@ -263,38 +331,17 @@ pub(super) fn find(
             if line[0] > 2 || actions + 2 * u32::from(action) >= before {
                 return None;
             }
-            let label = labels.entry(action).or_insert_with(|| {
+            let label = labels.entry(u16::from(action)).or_insert_with(|| {
                 old.push(action);
-                (verb, unique)
+                (verb.as_str(), unique)
             });
             if unique && !label.1 {
-                *label = (verb, true);
+                *label = (verb.as_str(), true);
             }
             rows.push((verb, line));
         }
     }
-    let mut names = BTreeMap::new();
-    let mut used = BTreeSet::new();
-    let mut handlers = BTreeMap::new();
-    for (id, (verb, unique)) in labels {
-        let name = if unique && used.insert(verb) {
-            verb.clone()
-        } else {
-            format!("{verb}-{id}")
-        };
-        let packed = memory.word(actions + 2 * u32::from(id)).ok()?;
-        if packed != 0 {
-            handlers
-                .entry(layout.routine(packed))
-                .and_modify(|v| *v = None)
-                .or_insert(Some(format!("V-{name}")));
-        }
-        names.insert(id, name);
-    }
-    let handlers: BTreeMap<_, _> = handlers
-        .into_iter()
-        .filter_map(|(at, name)| Some((at, name?)))
-        .collect();
+    let names = Actions::new(story, actions, labels)?;
     for (verb, line) in rows {
         write!(syntax, "<SYNTAX {verb}").unwrap();
         for i in 0..usize::from(line[0]) {
@@ -334,7 +381,7 @@ pub(super) fn find(
             write!(
                 syntax,
                 " {}",
-                handlers.get(&layout.routine(n)).unwrap_or(&name)
+                names.handlers.get(&layout.routine(n)).unwrap_or(&name)
             )
             .unwrap();
         }
@@ -344,19 +391,8 @@ pub(super) fn find(
     if null_action {
         syntax.push_str("<ROUTINE NULL-ACTION () <RFALSE>>\n");
     }
-    found.handlers = handlers;
     let action = base.map_or((false, actions), |n| (true, n + 17));
     let globals = found.types.dispatch.get(&action);
-    let action_global = globals
-        .filter(|vars| vars.len() == 1)
-        .and_then(|vars| vars.first().copied())
-        .filter(|&v| v >= 16);
-    if let Some(v) = action_global {
-        found.global_names.insert(v, "PRSA");
-        for (id, name) in &names {
-            writeln!(syntax, "<CONSTANT ACT-{name} {id}>").unwrap();
-        }
-    }
     let mut dispatch = Vec::new();
     if old.iter().enumerate().any(|(i, &n)| i != usize::from(n)) {
         if let Some(globals) = globals {
@@ -374,14 +410,13 @@ pub(super) fn find(
             syntax.push_str(">>\n");
         }
     }
+    names.bind(found, action, &mut syntax);
     Some(Grammar {
         base,
         addresses: [prep, actions, before, table],
         action_offset: if packed { 1 } else { 7 },
         syntax,
         dispatch,
-        action_global,
-        actions: names,
     })
 }
 

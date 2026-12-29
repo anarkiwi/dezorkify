@@ -321,10 +321,36 @@ pub(super) fn compare(files: &[String], emitted: &str) -> Value {
     json!({"original":stats(&original),"recovered":stats(&recovered),"definitions":original.len(),"generated":recovered.len(),"pairs":pairs})
 }
 
+/// Address identities keep the same handler paired across naming changes.
+pub(super) fn identify(report: &mut Value, handlers: &Value) {
+    let Some(handlers) = handlers.as_object() else {
+        return;
+    };
+    let addresses: BTreeMap<_, _> = handlers
+        .iter()
+        .filter_map(|(at, name)| Some((name.as_str()?, at.parse::<u32>().ok()?)))
+        .collect();
+    if let Some(pairs) = report["pairs"].as_array_mut() {
+        for pair in pairs {
+            if let Some(at) = pair["recovered"]
+                .as_str()
+                .and_then(|name| addresses.get(name))
+            {
+                pair["address_name"] = json!(format!("R{at:X}"));
+            }
+        }
+    }
+}
+
 fn pair_index(pairs: &[Value]) -> BTreeMap<(&str, &str), Option<&Value>> {
     let mut index = BTreeMap::new();
     for pair in pairs {
-        if let (Some(a), Some(b)) = (pair["original"].as_str(), pair["recovered"].as_str()) {
+        if let (Some(a), Some(b)) = (
+            pair["original"].as_str(),
+            pair["address_name"]
+                .as_str()
+                .or_else(|| pair["recovered"].as_str()),
+        ) {
             index
                 .entry((a, b))
                 .and_modify(|v| *v = None)
@@ -381,7 +407,7 @@ pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
             }
         }
         if !delta.is_empty() {
-            changes.push(json!({"original":key.0,"recovered":key.1,"delta":delta}));
+            changes.push(json!({"original":key.0,"recovered":b["recovered"],"delta":delta}));
         }
     }
     json!({"stable":stable,"lost":before.len()-stable,"gained":after.len()-stable,
@@ -422,6 +448,16 @@ mod tests {
         let delta = quality_delta(&old, &new);
         assert_eq!(delta["delta"]["comparison_objects"], 1);
         assert_eq!(delta["delta"]["comparison_numbers"], -1);
+    }
+
+    #[test]
+    fn quality_tracks_renamed_handlers_by_address() {
+        let original = r#"<ROUTINE SAMPLE () <TELL "sample">>"#;
+        let old = compare(&[original.into()], &original.replace("SAMPLE", "R1A"));
+        let mut new = compare(&[original.into()], &original.replace("SAMPLE", "V-TASTE"));
+        identify(&mut new, &json!({"26":"V-TASTE"}));
+        assert_eq!(quality_delta(&old, &new)["stable"], 1);
+        assert_eq!(new["pairs"][0]["recovered"], "V-TASTE");
     }
 
     #[test]

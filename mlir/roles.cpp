@@ -292,9 +292,66 @@ public:
           emit("induction-base", uint16_t(c.value()), 0, Table);
     }
     DenseMap<Value, SmallVector<unsigned, 1>> saved;
+    DenseSet<std::pair<unsigned, unsigned>> assignments;
+    DenseMap<Operation *, std::map<std::pair<unsigned, int>, unsigned>>
+        callbacks;
+    module.walk([&](z::Dispatch call) {
+      auto prop = call.getAddress().getDefiningOp<z::Prop>();
+      if (!prop || literal(prop.getProperty()) <= 0)
+        return;
+      Value object = prop.getObject();
+      auto parent = object.getDefiningOp<z::Parent>();
+      if (parent)
+        object = parent.getObject();
+      if (auto read = object.getDefiningOp<z::Get>())
+        callbacks[call->getParentOfType<func::FuncOp>()]
+                 [{read.getVariable(), literal(prop.getProperty())}] |=
+            parent ? 2 : 1;
+    });
     module.walk([&](z::Set set) {
       if (!matchPattern(set.getValue(), m_Constant()))
         saved[set.getValue()].push_back(set.getVariable());
+      else if (int object = literal(set.getValue()); object > 0)
+        assignments.insert({set.getVariable(), unsigned(object)});
+    });
+    // Both object slots can replace a pronoun with the same global.
+    // Restrict these merges to the two incoming values of each slot.
+    using Slots = std::array<SmallVector<unsigned, 1>, 2>;
+    DenseMap<Operation *, std::map<unsigned, Slots>> substitutions;
+    for (auto &[value, destinations] : saved) {
+      auto join = dyn_cast<BlockArgument>(value);
+      if (!join || join.getOwner()->isEntryBlock())
+        continue;
+      auto fn = dyn_cast<func::FuncOp>(join.getOwner()->getParentOp());
+      auto incoming = copies.find(value);
+      if (!fn || fn.getNumArguments() < 3 || incoming == copies.end() ||
+          incoming->second.size() != 2)
+        continue;
+      for (unsigned i : {0u, 1u}) {
+        auto read = incoming->second[i].getDefiningOp<z::Get>();
+        if (!read)
+          continue;
+        for (unsigned j : {1u, 2u})
+          if (incoming->second[1 - i] == fn.getArgument(j))
+            substitutions[fn][read.getVariable()][j - 1].append(destinations);
+      }
+    }
+    // A room change moves the actor and saves the same destination. The
+    // destination global receives the room's property callback.
+    std::multimap<int, std::pair<unsigned, unsigned>> moves;
+    module.walk([&](z::Insert move) {
+      int object = literal(move.getObject());
+      auto dest = saved.find(move.getParent());
+      if (object <= 0 || dest == saved.end())
+        return;
+      auto fn = move->getParentOfType<func::FuncOp>();
+      auto calls = callbacks.find(fn);
+      if (calls == callbacks.end())
+        return;
+      for (auto [key, mask] : calls->second)
+        if ((mask & 1) && llvm::is_contained(dest->second, key.first))
+          moves.emplace(key.second,
+                        std::make_pair(unsigned(object), key.first));
     });
     DenseMap<unsigned, unsigned> properties;
     DenseSet<Value> readers;
@@ -386,11 +443,33 @@ public:
             auto fn = load->getParentOfType<func::FuncOp>();
             if (fn && fn.getNumArguments() >= 3 &&
                 load.getIndex() == fn.getArgument(0)) {
-              for (unsigned i : {1u, 2u})
-                for (unsigned dest : saved.lookup(fn.getArgument(i)))
+              // The actor and its parent share an action property. Require
+              // the moving object to be a possible value of that actor.
+              for (auto [key, mask] : callbacks[fn]) {
+                if (mask != 3)
+                  continue;
+                auto [actor, property] = key;
+                auto [start, end] = moves.equal_range(property);
+                for (auto it = start; it != end; ++it) {
+                  auto [player, room] = it->second;
+                  if (actor != room && assignments.contains({actor, player})) {
+                    emit("dispatch-actor", id, actor, Object);
+                    emit("dispatch-room", id, room, Object);
+                    emit("dispatch-player", id, player, Object);
+                    emit("dispatch-property", id, property, Property);
+                  }
+                }
+              }
+              for (unsigned i : {1u, 2u}) {
+                auto destinations = saved.lookup(fn.getArgument(i));
+                for (auto &[global, slots] : substitutions[fn])
+                  if (!slots[0].empty() && !slots[1].empty())
+                    destinations.append(slots[i - 1]);
+                for (unsigned dest : destinations)
                   if (dest != id && dest >= 16)
                     emit(i == 1 ? "dispatch-direct" : "dispatch-indirect", id,
                          dest, Object);
+              }
             }
             if (global)
               emit("dispatch-global", global.getVariable(), id, Table);

@@ -6,7 +6,10 @@ use std::{
     fmt::Write,
 };
 
-pub(super) fn object_name(object: &Object) -> String {
+pub(super) fn object_name(object: &Object, player: Option<u16>) -> String {
+    if player == Some(object.id) {
+        return "PLAYER".into();
+    }
     let mut name = format!("O{}", object.id);
     for part in object
         .name
@@ -537,8 +540,10 @@ fn scalar_fields(
     Ok(fields)
 }
 
-fn object_ref(objects: &[Object], n: u16) -> Option<String> {
-    objects.get(usize::from(n.checked_sub(1)?)).map(object_name)
+fn object_ref(objects: &[Object], n: u16, player: Option<u16>) -> Option<String> {
+    objects
+        .get(usize::from(n.checked_sub(1)?))
+        .map(|o| object_name(o, player))
 }
 
 fn globals(
@@ -604,7 +609,7 @@ fn globals(
             object_tables.insert(u32::from(n));
         }
         let value = if found.types.globals[i + 16] == Kind::Object
-            && let Some(name) = object_ref(objects, n)
+            && let Some(name) = object_ref(objects, n, found.actions.player)
         {
             name
         } else if let Some(name) = found
@@ -684,7 +689,7 @@ fn globals(
                         super::routine_symbol(story, found, n).unwrap_or_else(|| n.to_string())
                     }
                 } else if (field == Kind::Object || object_vector && field == Kind::Unknown)
-                    && let Some(name) = object_ref(objects, n)
+                    && let Some(name) = object_ref(objects, n, found.actions.player)
                 {
                     name
                 } else if object_vector
@@ -735,7 +740,7 @@ fn exit(
     let object = |id: u16| {
         objects
             .get(usize::from(id.checked_sub(1)?))
-            .map(object_name)
+            .map(|o| object_name(o, found.actions.player))
     };
     let string = |n| {
         story
@@ -954,13 +959,13 @@ pub(super) fn emit(
     for o in &objects {
         let room = o.parent != 0 && o.properties.iter().any(|p| directions[usize::from(p.id)]);
         let kind = if room { "ROOM" } else { "OBJECT" };
-        write!(out, "<{kind} {}", object_name(o)).unwrap();
+        write!(out, "<{kind} {}", object_name(o, found.actions.player)).unwrap();
         if let Some(p) = o
             .parent
             .checked_sub(1)
             .and_then(|i| objects.get(usize::from(i)))
         {
-            write!(out, " (IN {})", object_name(p)).unwrap();
+            write!(out, " (IN {})", object_name(p, found.actions.player)).unwrap();
         }
         if !o.name.is_empty() {
             write!(out, " (DESC {})", quote(&o.name)).unwrap();
@@ -979,7 +984,14 @@ pub(super) fn emit(
             } else if directions[usize::from(p.id)] {
                 write!(out, " {}", exits[&p.address]).unwrap();
             } else if object_vectors.contains(&usize::from(p.id)) {
-                let item = |n| write!(out, " {}", object_ref(&objects, n).unwrap()).unwrap();
+                let item = |n| {
+                    write!(
+                        out,
+                        " {}",
+                        object_ref(&objects, n, found.actions.player).unwrap()
+                    )
+                    .unwrap()
+                };
                 if bytes[usize::from(p.id)] {
                     p.data.iter().map(|&n| u16::from(n)).for_each(item);
                 } else {
@@ -1040,7 +1052,7 @@ pub(super) fn emit(
 }
 
 /// MOVE prepends a child. Keep the longest suffix already in reverse definition order.
-pub(super) fn reorder(objects: &[Object]) -> String {
+pub(super) fn reorder(objects: &[Object], player: Option<u16>) -> String {
     let mut out = String::new();
     let mut children = Vec::new();
     for parent in objects {
@@ -1065,8 +1077,8 @@ pub(super) fn reorder(objects: &[Object]) -> String {
                 writeln!(
                     out,
                     "  <MOVE ,{} ,{}>",
-                    object_name(child),
-                    object_name(parent)
+                    object_name(child, player),
+                    object_name(parent, player)
                 )
                 .unwrap();
             }
@@ -1173,8 +1185,8 @@ mod tests {
             object(3, 1, 0, 0, "red key"),
             object(4, 1, 3, 0, ""),
         ];
-        assert_eq!(reorder(&objects), "  <MOVE ,O2-RED-KEY ,O1-HALL>\n");
+        assert_eq!(reorder(&objects, None), "  <MOVE ,O2-RED-KEY ,O1-HALL>\n");
         objects[2].sibling = 2;
-        assert!(reorder(&objects).is_empty());
+        assert!(reorder(&objects, None).is_empty());
     }
 }

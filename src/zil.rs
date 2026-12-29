@@ -40,7 +40,7 @@ struct Symbols<'a> {
     lalr: Option<[u32; 2]>,
     types: types::Types,
     global_names: BTreeMap<u8, &'static str>,
-    handlers: BTreeMap<u32, String>,
+    actions: grammar::Actions,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
     text_tables: BTreeSet<u32>,
@@ -90,8 +90,17 @@ pub(crate) fn packed_code(
 }
 
 impl<'a> Symbols<'a> {
+    fn property_name(&self, n: u16) -> String {
+        if self.actions.property == Some(n) {
+            ",P?ACTION".into()
+        } else {
+            format!(",P?PROP{n}")
+        }
+    }
+
     fn routine_name(&self, at: u32) -> String {
-        self.handlers
+        self.actions
+            .handlers
             .get(&at)
             .cloned()
             .unwrap_or_else(|| format!("R{at:X}"))
@@ -160,7 +169,7 @@ impl<'a> Symbols<'a> {
             lalr: None,
             types: types::Types::default(),
             global_names: BTreeMap::new(),
-            handlers: BTreeMap::new(),
+            actions: grammar::Actions::default(),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
             text_tables: BTreeSet::new(),
@@ -248,7 +257,7 @@ impl Writer<'_> {
                 };
             }
             (GetProp | GetPropAddr | PutProp | GetNextProp, 1) if n != 0 => {
-                return format!(",P?PROP{n}");
+                return self.found.property_name(n);
             }
             (TestAttr | SetAttr | ClearAttr, 1) => {
                 let count = if self.story.layout().version == 3 {
@@ -318,10 +327,7 @@ impl Writer<'_> {
             return Some("<GET 0 2>".into());
         }
         if line.insn.op == Op::Je
-            && let Some(name) = self
-                .grammar
-                .as_ref()
-                .and_then(|g| g.action_name(line.insn.operands(), i, n))
+            && let Some(name) = self.found.actions.action_name(line.insn.operands(), i, n)
         {
             return Some(plan.literal(line.insn, i, Kind::Action, n, format!(",ACT-{name}")));
         }
@@ -332,7 +338,9 @@ impl Writer<'_> {
                 .objects
                 .get(usize::from(n.checked_sub(1)?))
                 .map(|s| format!(",{s}")),
-            Kind::Property if n > 0 && n <= if v3 { 31 } else { 63 } => Some(format!(",P?PROP{n}")),
+            Kind::Property if n > 0 && n <= if v3 { 31 } else { 63 } => {
+                Some(self.found.property_name(n))
+            }
             Kind::Attribute if n < if v3 { 32 } else { 48 } => Some(format!(",FLAG{n}")),
             Kind::Text if n != 0 && self.found.strings.contains(&n) => self
                 .story
@@ -900,7 +908,8 @@ pub(crate) fn emit(
     let mut symbols = Symbols::new(story, found)?;
     symbols.string_bounds = recovery::string_bounds(story, facts, &symbols.strings);
     symbols.types = types::Types::read(symbols.code, facts)?;
-    if let Some(mut parser) = v6::parser(story, symbols.code, &dictionary) {
+    if let Some((mut parser, actions, table)) = v6::parser(story, symbols.code, &dictionary) {
+        actions.bind(&mut symbols, (true, table), &mut parser.source);
         if let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary) {
             symbols.lalr = Some(addresses);
             parser.source.push_str(&source);
@@ -939,7 +948,10 @@ pub(crate) fn emit(
     symbols.tables = tables.bounds;
     symbols.pointers = tables.pointers;
     symbols.text_tables = tables.text_tables;
-    let objects = tree.iter().map(data::object_name).collect();
+    let objects = tree
+        .iter()
+        .map(|o| data::object_name(o, symbols.actions.player))
+        .collect();
     let writer = Writer {
         story,
         found: &symbols,
@@ -996,7 +1008,7 @@ pub(crate) fn emit(
             writeln!(
                 out,
                 "\n<ROUTINE GO ()\n{}  <R{:X}>\n  <QUIT>\n>",
-                data::reorder(&tree),
+                data::reorder(&tree, symbols.actions.player),
                 r.address.unwrap()
             )
             .unwrap();
@@ -1069,7 +1081,7 @@ pub(crate) fn emit(
         rows.push(row);
         out.push_str(")\n");
         if entry && !callable {
-            out.push_str(&data::reorder(&tree));
+            out.push_str(&data::reorder(&tree, symbols.actions.player));
         }
         for line in body.lines() {
             writeln!(out, "  {line}").unwrap();
@@ -1083,6 +1095,11 @@ pub(crate) fn emit(
     }
     report["types"] = serde_json::json!({
         "literals":counts.into_iter().map(|(k,v)|(format!("{k:?}"),v)).collect::<BTreeMap<_,_>>(),
+        "named_globals":symbols.global_names,
+        "player":symbols.actions.player,
+        "action_property":symbols.actions.property,
+        "named_handlers":symbols.actions.handlers,
+        "comparison_contexts":symbols.types.comparisons.len(),
         "parameters":symbols.types.parameters.len(),
         "table_parameters":symbols.types.table_parameters.len(),
         "computed_bases":symbols.types.computed_bases.len(),

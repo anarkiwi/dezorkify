@@ -701,3 +701,29 @@ fn action_comparisons_use_original_numbers() {
         zap::play(story.bytes(), "")
     );
 }
+
+#[test]
+fn parser_object_arguments_keep_distinct_globals() {
+    let bytes = compile(
+        r#"<VERSION 3>
+<GLOBAL CURRENT 0>
+<GLOBAL DIRECT 0>
+<GLOBAL INDIRECT 0>
+<SYNTAX OFFER OBJECT TO OBJECT = GIVE>
+<OBJECT COIN (DESC "coin")>
+<OBJECT BOX (DESC "box")>
+<ROUTINE GO () <PERFORM 0 ,COIN ,BOX> <QUIT>>
+<ROUTINE PERFORM (N A B)
+  <SETG CURRENT .N>
+  <SETG DIRECT .A>
+  <SETG INDIRECT .B>
+  <APPLY <GET ,ACTIONS .N>>>
+<ROUTINE GIVE () <TELL D ,DIRECT " to " D ,INDIRECT>>"#,
+        3,
+    );
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<SETG PRSO .L2>"), "{source}");
+    assert!(source.contains("<SETG PRSI .L3>"));
+    assert_eq!(zap::play(&compile(&source, 3), ""), "coin to box");
+}

@@ -17,6 +17,8 @@ The JSON report has a `routines` array keyed by `entry` (the byte address of the
 | `forms` | Forms in the emitted body, including nested calls, expressions and control forms. Excludes the ROUTINE declaration, the false literal and delimiters inside quoted text |
 | `forms_per_instruction` | Forms divided by instructions |
 
+The `types` section includes `named_globals` keyed by raw variable number and `named_handlers` keyed by routine address. The optional `player` and `action_property` fields are numeric IDs. `comparison_contexts` counts comparison operands with a more specific role than the storage-wide demand. The literal planner records which symbols were emitted.
+
 ## Emission plan
 
 `planner.signatures` records each routine's entry address, encoded local count, maximum direct and proven indirect call arities, highest possible argument slot tested and selected frame size. A null call count means no observed call of that kind. Zero denotes a call without arguments. The smallest frame satisfying all four bounds preserves surplus arguments and dynamic argument-count tests.
@@ -95,7 +97,7 @@ For paired routines, `different_subtrees` counts the unmatched subtrees on both 
 
 Keep the previous build directories alongside the baseline report. With `--baseline`, the runner reads each corresponding `source.json` when present. The build's `quality` summary reports stable, lost and gained pair counts, signed totals in `delta` and a count of changed pairs. The new build's `quality.json` lists the changes by routine.
 
-A stable pair has the same original and recovered names, unique as a pair in both reports, with unchanged original measurements. Only stable pairs contribute to deltas. Positive values mean an increase in the measured count. Lost and gained counts include ambiguous pairs. These diagnostics do not affect the replay gate.
+For renamed handlers `address_name` preserves the routine’s address-based identifier. A stable pair has the same original and recovered identifiers, using this address when available, unique as a pair in both reports, with unchanged original measurements. Only stable pairs contribute to deltas. Positive values mean an increase in the measured count. Lost and gained counts include ambiguous pairs. These diagnostics do not affect the replay gate.
 
 ### Expression evidence
 
