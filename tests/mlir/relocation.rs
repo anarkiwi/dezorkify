@@ -76,3 +76,66 @@ fn word_roles_survive_the_roundtrip() {
     let rebuilt = fs::read(output.join("recovered.z5")).unwrap();
     assert_eq!(zap::play(&rebuilt, ""), "42 42 42 0");
 }
+
+#[test]
+fn emission_plans_only_choose_available_initializer_forms() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let game = dir.join("corpus/pointers");
+    fs::create_dir_all(&game).unwrap();
+    let story = Story::new(play::compile("addresses", 5)).unwrap();
+    fs::write(game.join("input.z5"), story.bytes()).unwrap();
+    fs::write(dir.join("corpus/start.txt"), "").unwrap();
+    let run = |name: &str, choice: Option<(String, &str)>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dezorkify"));
+        cmd.arg("roundtrip")
+            .args([dir.join("corpus"), dir.join(name)])
+            .args(["--stories-only", "--record-mlir", "--seeds", "1"]);
+        if let Some((address, key)) = choice {
+            let path = dir.join("plan.json");
+            let plan =
+                serde_json::json!({"pointers":{"sha256": story.sha256(), "choices":{address:key}}});
+            fs::write(&path, plan.to_string()).unwrap();
+            cmd.arg("--emission-plan").arg(path);
+        }
+        cmd.output().unwrap()
+    };
+    let metrics = |name: &str| {
+        let path = dir.join(name).join("pointers/recovered/metrics.json");
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+    };
+    let control = run("control", None);
+    assert!(control.status.success(), "{control:?}");
+    let original = metrics("control");
+    let sites = original["roles"]["sites"].as_array().unwrap();
+    let i = sites
+        .iter()
+        .position(|site| site["selected"] == "table" && site["candidate"] != site["original"])
+        .unwrap();
+    let site = &sites[i];
+    assert_eq!(site["forms"]["table"], site["candidate"]);
+    assert_eq!(site["forms"]["numeric"], site["word"].to_string());
+    assert_eq!(site["sources"][0]["span"]["width"], 2);
+    let address = site["address"].to_string();
+    let edited = run("edited", Some((address.clone(), "numeric")));
+    assert!(edited.status.success(), "{edited:?}");
+    assert_eq!(
+        metrics("edited")["roles"]["sites"][i]["selected"],
+        "numeric"
+    );
+    let zil =
+        |name: &str| fs::read(dir.join(name).join("pointers/recovered/recovered.zil")).unwrap();
+    assert_ne!(zil("edited"), zil("control"));
+    for (tag, addr, key) in [
+        ("bad_form", address, "<QUIT>"),
+        ("bad_address", "0".into(), "numeric"),
+    ] {
+        let bad = run(tag, Some((addr, key)));
+        assert!(!bad.status.success(), "{bad:?}");
+        assert!(
+            !dir.join(tag)
+                .join("pointers/recovered/recovered.zil")
+                .exists()
+        );
+    }
+}

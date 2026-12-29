@@ -27,6 +27,13 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Traces = BTreeMap<String, Vec<Value>>;
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Emission {
+    sha256: String,
+    choices: BTreeMap<u32, String>,
+}
+
 #[derive(Args)]
 pub struct Options {
     /// MLIR stages before recovery, in order. Repeat to compose stages.
@@ -35,6 +42,9 @@ pub struct Options {
     /// Keep the source MLIR, solver facts and pass timings alongside replay results.
     #[arg(long)]
     record_mlir: bool,
+    /// Test specific initializer renderings from a story-bound JSON plan.
+    #[arg(long, requires = "record_mlir")]
+    emission_plan: Option<PathBuf>,
     /// Directory of trusted game sources, stories and input scripts.
     corpus: PathBuf,
     /// New directory for builds, transcripts and report.json.
@@ -217,6 +227,7 @@ fn objects(expected: &[Object], actual: &[Object]) -> Value {
 }
 
 struct Game<'a> {
+    choices: BTreeMap<u32, String>,
     path: &'a Path,
     out: PathBuf,
     story: Story,
@@ -277,14 +288,20 @@ impl Game<'_> {
                 crate::mlir::recover(&self.story, found)?
             };
             report["mlir"] = tune::profile(&facts);
-            let (mut text, metrics) =
-                match zil::emit(&self.story, found, self.options.experimental_inform, &facts) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        report["error"] = json!(e);
-                        return Ok(report);
-                    }
-                };
+            let (mut text, metrics) = match zil::emit(
+                &self.story,
+                found,
+                self.options.experimental_inform,
+                &facts,
+                &self.choices,
+            ) {
+                Ok(pair) => pair,
+                Err(e) if !self.choices.is_empty() => return Err(e.into()),
+                Err(e) => {
+                    report["error"] = json!(e);
+                    return Ok(report);
+                }
+            };
             fs::write(
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
@@ -594,7 +611,13 @@ fn input(path: &Path, name: &str) -> Result<PathBuf> {
     Ok(input.clone())
 }
 
-fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Result<Value> {
+fn measure(
+    name: &str,
+    path: &Path,
+    common: &[PathBuf],
+    options: &Options,
+    emission: Option<&Emission>,
+) -> Result<Value> {
     let mut scripts = common.to_vec();
     let local = path.join("scripts");
     if local.is_dir() {
@@ -613,8 +636,16 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
     fs::create_dir_all(&archive)?;
     let input = input(path, name)?;
     let replays = scripts.len() * options.seeds.len();
-    let story = match Story::new(fs::read(input)?) {
-        Err(e) if options.stories_only => {
+    let bytes = fs::read(input)?;
+    let mut choices = BTreeMap::new();
+    if let Some(plan) = emission {
+        if plan.sha256 != hex(&Sha256::digest(&bytes)) || plan.choices.is_empty() {
+            return Err("invalid emission plan or story digest".into());
+        }
+        choices.clone_from(&plan.choices);
+    }
+    let story = match Story::new(bytes) {
+        Err(e) if options.stories_only && emission.is_none() => {
             return Ok(json!({"archive_error":e.to_string(), "replays":replays}));
         }
         result => result?,
@@ -633,6 +664,7 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
     }
     original.traces.retain(|key, _| !failures.contains_key(key));
     let game = Game {
+        choices,
         path,
         out,
         story,
@@ -651,7 +683,12 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
     Ok(result)
 }
 
-fn run_set(options: &Options, dirs: &[&PathBuf], scripts: &[PathBuf]) -> Result<Value> {
+fn run_set(
+    options: &Options,
+    dirs: &[&PathBuf],
+    scripts: &[PathBuf],
+    plans: &BTreeMap<String, Emission>,
+) -> Result<Value> {
     let start = Instant::now();
     let done = AtomicUsize::new(0);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -665,8 +702,8 @@ fn run_set(options: &Options, dirs: &[&PathBuf], scripts: &[PathBuf]) -> Result<
                     .unwrap()
                     .to_str()
                     .ok_or("invalid game name")?;
-                let measured =
-                    measure(name, path, scripts, options).map_err(|e| format!("{name}: {e}"))?;
+                let measured = measure(name, path, scripts, options, plans.get(name))
+                    .map_err(|e| format!("{name}: {e}"))?;
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 eprintln!(
                     "[{n}/{}] {name} ({:.2} games/min)",
@@ -720,7 +757,20 @@ pub fn run(options: &Options) -> Result<bool> {
         json!({})
     };
     fs::create_dir(&options.output).map_err(|e| format!("{}: {e}", options.output.display()))?;
-    let games = run_set(options, &dirs, &scripts)?;
+    let mut plans = BTreeMap::new();
+    if let Some(file) = &options.emission_plan {
+        plans = serde_json::from_slice::<BTreeMap<String, Emission>>(&fs::read(file)?)?;
+        if plans.is_empty()
+            || plans.keys().any(|k| {
+                !dirs
+                    .iter()
+                    .any(|d| d.file_name().and_then(|n| n.to_str()) == Some(k.as_str()))
+            })
+        {
+            return Err("empty emission plan or unknown title".into());
+        }
+    }
+    let games = run_set(options, &dirs, &scripts, &plans)?;
     let benchmark = benchmark::report(&games, &old);
     let mut lost = regressions(&old, &games);
     for name in benchmark["lost"].as_array().unwrap() {
@@ -760,6 +810,9 @@ pub fn run(options: &Options) -> Result<bool> {
     }
     let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"benchmark":benchmark});
     report["pipeline"] = json!({"prefix":options.prefix(),"recovery":crate::mlir::RECOVERY});
+    if !plans.is_empty() {
+        report["emission_plan"] = json!(plans);
+    }
     report["games"] = games;
     report["regressions"] = json!(lost);
     report["summary"] = scores;

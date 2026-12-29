@@ -30,6 +30,8 @@ dezorkify zap STORY [--facts=FILE] [--built=FILE] [--move-code=N]
 dezorkify zil STORY [--routine=HEX ...] [--no-sweep] [--metrics=FILE [--built=FILE]]
 dezorkify roundtrip CORPUS OUTPUT [--stories-only] [--baseline REPORT] [--jobs N] [--seeds 1,2,3]
 python3 tools/study.py CORPUS OUTPUT --pass cse --depth 2 --budget 2 --holdout TITLE
+python3 -m tools.plan profile OUTPUT --holdout TITLE
+python3 -m tools.plan probe CORPUS PROBES --budget N --holdout TITLE
 dezorkify audit STORY [--json]
 dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]
 dezorkify repeat STORY --line=TEXT ... [--key=N] [--inputs=FILE] [--turns=N] [--json]

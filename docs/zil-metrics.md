@@ -17,6 +17,22 @@ The JSON report has a `routines` array keyed by `entry` (the byte address of the
 | `forms` | Forms in the emitted body, including nested calls, expressions and control forms. Excludes the ROUTINE declaration, the false literal and delimiters inside quoted text |
 | `forms_per_instruction` | Forms divided by instructions |
 
+## Emission plan
+
+`planner.signatures` records each routine's entry address, encoded local count, maximum direct and proven indirect call arities, highest possible argument slot tested and selected frame size. A null call count means no observed call of that kind. Zero denotes a call without arguments. The smallest frame satisfying all four bounds preserves surplus arguments and dynamic argument-count tests.
+
+Each item in `planner.choices` identifies the routine `entry`, instruction `pc`, choice `kind`, input `predicates`, admissible `alternatives` and `selected` alternative. The planner minimizes the cost vectors lexicographically and keeps the original orientation on ties. A forced decision has no row. Word relocations and blocked alternatives are recorded separately in `roles.sites`.
+
+| Kind | Alternatives | Cost dimensions, in order |
+| --- | --- | --- |
+| `branch` | `forward`, `inverted` | COND forms, total enclosing COND depth across source tests, NOT forms introduced by predicate orientation |
+| `stack` | `materialize`, `inline` | Explicit stack pushes and pops, temporary slots for multiple pops |
+| `literal` | `number`, `symbol` | Unnamed fixed IDs, spelling length in bytes |
+
+The control planner works bottom-up after normalizing loop exits. A single conditional in the fallback arm can join the parent's COND. Swapping arms also negates the predicate, preserving short-circuit evaluation order. The child test count and eligibility to merge remain invariant under that swap, so the best child plans compose exactly for this grammar. Branch costs include the child subtrees and cannot be summed across sites.
+
+Stack folding only consumes adjacent values within a straight-line region while preserving effect order and local capacity. Literal alternatives cover known object, property and attribute IDs. Relocatable routine, table and string addresses require separate evidence.
+
 ## Cognitive complexity
 
 The rules adapt [Cognitive Complexity, version 1.7](https://assets-eu-01.kc-usercontent.com/5a869490-919a-0159-3da4-b8c3c397c0bc/39475230-c3ff-4e73-8ab3-fe0c9f21e9dd/Cognitive_Complexity_Sonar_Guide_2023.pdf) to the generated forms. The emitter counts structural costs on the control tree and counts expression forms in its leaves.

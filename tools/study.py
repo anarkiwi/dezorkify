@@ -9,8 +9,8 @@ import shutil
 import subprocess
 from tempfile import mkdtemp
 
-from stoneburner import Ledger, digest, encode, protected_bundle
-from stoneburner_mlir import Rejected, Study, pipeline, pipelines
+from stoneburner import digest
+from stoneburner_mlir import Corpus, Rejected, Study, pipeline, pipelines
 
 METRICS = dict.fromkeys(("exact", "built", "output", "objects", "prefix"), "max")
 RECOVERY = ("z-recover{facts=facts.json globals=false basis=true}",)
@@ -20,17 +20,28 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def schedules(args):
-    """Associate rendered MLIR with native flags without parsing pass syntax."""
-    for stages in pipelines(args.stages, args.depth):
-        steps = (
-            tuple(
-                "z-recover{globals=false basis=false}" if s == "z-recover" else f"func.func({s})"
-                for s in stages
-            )
-            + RECOVERY
-        )
-        yield steps, stages
+def prefix(stages):
+    return tuple(
+        "z-recover{globals=false basis=false}" if s == "z-recover" else f"func.func({s})"
+        for s in stages
+    )
+
+
+def project(mlir, stages, ttl):
+    plugin = Path(os.environ["Z_PLUGIN"]).resolve()
+    cmd = [
+        "mlir-opt",
+        "--load-dialect-plugin",
+        plugin,
+        "--load-pass-plugin",
+        plugin,
+        "--mlir-disable-threading",
+        "--mlir-print-debuginfo",
+        "--pass-pipeline=" + pipeline(prefix(stages)),
+        "story.mlir",
+    ]
+    result = subprocess.run(cmd, cwd=mlir.parent, capture_output=True, timeout=ttl, check=True)
+    return digest(result.stdout)
 
 
 def measurements(stories, cases, report):
@@ -94,13 +105,47 @@ class Campaign:
         }
         self.flags = {}
 
+    def schedules(self):
+        args = self.args
+        if not args.profiles:
+            yield from pipelines(args.stages, args.depth)
+            return
+        report = read(args.profiles / "report.json")
+        if report["pipeline"]["prefix"] or report.get("emission_plan"):
+            raise ValueError("need unmodified IR profiles")
+        inputs = {}
+        fingerprints = {}
+        for name in sorted(self.stories.keys() - set(args.holdout)):
+            game = report["games"][name]
+            path = args.profiles / name / "recovered/story.mlir"
+            fingerprints[name] = digest(path.read_bytes())
+            if (
+                game["sha256"] != self.stories[name]
+                or fingerprints[name] != game["recovered"]["ir_sha256"]
+            ):
+                raise ValueError("changed profile inputs")
+            inputs[name] = path
+        self.context["profiles"] = fingerprints
+
+        def observe(name, stages):
+            return project(inputs[name], stages, args.ttl)
+
+        inventory = Corpus((), sorted(inputs), observe, args.projection_budget)
+        yield ()
+        yield from inventory.proposals(groups={s: (s,) for s in args.stages}, depth=args.depth)
+
     def candidates(self):
-        for steps, stages in schedules(self.args):
+        for stages in self.schedules():
+            steps = prefix(stages) + RECOVERY
             self.flags[pipeline(steps)] = stages
             yield steps
 
-    def prepare(self, root, held):
-        selected = {k: v for k, v in self.stories.items() if (k in self.args.holdout) == held}
+    def prepare(self, root, held, only=None):
+        selected = {
+            k: v
+            for k, v in self.stories.items()
+            if (k in self.args.holdout) == held and (only is None or k == only)
+        }
         corpus = root / "corpus"
         corpus.mkdir(parents=True, exist_ok=True)
         cases = {}
@@ -130,9 +175,9 @@ class Campaign:
 
         return cases, evaluate
 
-    def native(self, root, stages):
+    def native(self, root, stages, emission=None):
         base = root / "recovery" / "report.json"
-        if stages:
+        if stages or emission:
             attempt = Path(mkdtemp(dir=root, prefix="trial-"))
         else:
             attempt = root
@@ -149,8 +194,12 @@ class Campaign:
             "--seeds",
             self.args.seeds,
         ]
-        if stages:
+        if stages or emission:
             cmd.extend(["--baseline", base])
+        if emission:
+            path = attempt / "emission.json"
+            path.write_text(json.dumps(emission, sort_keys=True))
+            cmd.extend(["--emission-plan", path])
         for stage in stages:
             cmd.extend(["--pass", stage])
         with (attempt / "native.log").open("wb") as log:
@@ -158,10 +207,14 @@ class Campaign:
                 cmd, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=self.args.ttl
             )
         if run.returncode and not (output / "report.json").exists():
+            if emission:
+                raise RuntimeError(f"emission evaluation failed in {log.name}")
             raise Rejected(f"native failure {run.returncode} in {log.name}")
         report = read(output / "report.json")
         if bool(run.returncode) != bool(report["regressions"]):
             raise ValueError("native gate disagrees with exit status")
+        if emission and report.get("emission_plan") != emission:
+            raise ValueError("native emission choices differ from requested plan")
         if report["regressions"]:
             raise Rejected(f"{output}: {report['regressions']}")
         return report
@@ -174,29 +227,9 @@ class Campaign:
         result = study.run(root, RECOVERY, self.candidates(), evaluate)
         if not self.args.confirm:
             return result
-        arm = self.args.confirm
-        text = result["pipelines"][arm]
-        if text not in result["recommended"]:
-            raise ValueError("confirmation requires a recommended pipeline")
-        sealed = self.args.output / "confirmation"
-        cases, evaluate = self.prepare(sealed, True)
-        plan = read(root / "plan.json")
-        baseline = plan["protocol"]["reference"]
-        plan.update(
-            scope="confirmation",
-            units=sorted(cases),
-            protected_cases={sha: dict.fromkeys(METRICS, keys) for sha, keys in cases.items()},
-        )
-        manifest = sealed / "plan.json"
-        manifest.write_bytes(encode(plan))
-        with Ledger(root / "ledger.sqlite") as ledger:
-            key = ledger.register(root / "plan.json", baseline)
-            ledger.lock(key, arm, self.args.primary + ".gain", manifest)
-            pair = sealed / "pair"
-            protected_bundle(
-                pair, plan, baseline, arm, evaluate(pipeline(RECOVERY)), evaluate(text), []
-            )
-            return ledger.confirm(pair)
+        cases, evaluate = self.prepare(self.args.output / "confirmation", True)
+        held = Study("dezorkify", METRICS, cases, self.context, self.args.budget)
+        return held.confirm(root, self.args.confirm, self.args.primary, evaluate)
 
 
 def main():
@@ -219,6 +252,8 @@ def main():
             "z-recover",
         ],
     )
+    parser.add_argument("--profiles", type=Path)
+    parser.add_argument("--projection-budget", type=int)
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--budget", type=int, required=True)
     parser.add_argument("--holdout", nargs="+", required=True)
@@ -229,6 +264,10 @@ def main():
     parser.add_argument("--confirm")
     parser.add_argument("--primary", choices=METRICS, default="exact")
     args = parser.parse_args()
+    if bool(args.profiles) != (args.projection_budget is not None) or (
+        args.profiles and args.projection_budget < 1
+    ):
+        parser.error("use --profiles with a positive --projection-budget")
     if min(args.depth, args.jobs, args.budget, args.ttl) <= 0:
         parser.error("expected positive limits")
     print(json.dumps(Campaign(args).run(), sort_keys=True))

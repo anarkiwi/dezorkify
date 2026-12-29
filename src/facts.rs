@@ -280,12 +280,38 @@ pub enum Role {
     Conflict,
 }
 
+/// Byte offsets of an initializer read. The high endpoint is inclusive.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReadSpan {
+    pub low: u32,
+    pub high: u32,
+    pub step: u32,
+    pub width: u32,
+}
+
+impl ReadSpan {
+    fn reads_word(&self, address: u32) -> bool {
+        self.width == 2
+            && self.high < u32::from(u16::MAX)
+            && (self.low..=self.high).contains(&address)
+            && if self.step == 0 {
+                self.low == self.high
+            } else {
+                (address - self.low).is_multiple_of(self.step)
+            }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Origin {
     pub routine: Option<u32>,
     pub pc: u32,
     pub ordinal: u32,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<ReadSpan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demand: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -294,6 +320,8 @@ pub struct Initializer {
     pub word: u16,
     pub role: Role,
     pub sources: Vec<Origin>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
     needs: Option<usize>,
 }
 
@@ -586,10 +614,12 @@ impl Facts {
                 story.memory().word(at).ok() == Some(init.word)
                     && init.needs.is_none_or(|n| n < facts.needs.len())
                     && !init.sources.is_empty()
+                    && (init.reasons.is_empty() || init.role == Role::Conflict)
                     && init.sources.iter().all(|source| {
-                        facts
-                            .source(source)
-                            .is_some_and(|op| op.name() == source.name && !op.never())
+                        source.span.as_ref().is_none_or(|span| span.reads_word(at))
+                            && facts
+                                .source(source)
+                                .is_some_and(|op| op.name() == source.name && !op.never())
                     }),
                 || format!("invalid initializer evidence at {at:x}"),
             )?;

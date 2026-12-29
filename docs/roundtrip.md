@@ -113,7 +113,7 @@ The pinned corpus uses routine hints for Enchanter and Planetfall and restored t
 
 ## Searching pass orders
 
-Install `stoneburner-mlir==0.1.0`. Set `Z_PLUGIN` to the absolute plugin path and put `dezorkify`, `mlir-opt`, `zilf` and `zapf` on PATH. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
+Install `stoneburner-mlir==0.3.0`. Set `Z_PLUGIN` to the absolute plugin path and put `dezorkify`, `mlir-opt`, `zilf` and `zapf` on PATH. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
 
 ```sh
 dezorkify roundtrip games out/profile --stories-only --record-mlir --jobs 4
@@ -126,3 +126,31 @@ Stoneburner-MLIR enumerates prefixes by length and name before mandatory recover
 Under `development/`, inspect `plan.json` for fingerprints, `result.json` for arm IDs, failures and recommendations, `recovery/report.json` for the reference and `trial-*/recovery/report.json` for completed trials. The ledger is `ledger.sqlite`. Each title’s `recovered/` directory contains `story.mlir`, `passes.json`, `solve.json` and `facts.json`. Keep artifacts local because they contain story data.
 
 Repeat the same study command with `--resume` to continue. Successful measurements are cached and failed pipelines retried. Add `--confirm ARM` with the ID of a recommended schedule to lock the choice and evaluate the held-out titles. The replay regression gate protects individual cases. Stoneburner compares exact titles, builds, transcript matches, object matches and matching prefix lengths. Timing is diagnostic. A positive result applies only to the tested inputs. Adoption requires a separate code change.
+
+### Discovering distinct pipeline states
+
+Pass `--profiles out/profile --projection-budget N` to `tools/study.py` to use Stoneburner MLIR's corpus search. Each projection runs a prefix with mlir-opt on one recorded development module. The budget includes empty-prefix evaluations. The adapter checks story and IR digests, considers only the development titles and prunes duplicate vectors of output digests. The separate replay budget applies to complete native evaluations. The profiles must come from the empty prefix without emission overrides. Use enumeration when pass history or timing is part of the objective.
+
+### Discovering facts and testing emission plans
+
+Run these commands from the project root with the same environment as pipeline search.
+
+```sh
+python3 -m tools.plan profile out/profile --holdout lamp clock >out/decisions.json
+python3 -m tools.plan probe games out/probes --jobs 4 --budget 12 \
+  --holdout lamp clock >out/experiments.json
+```
+
+`profile` reads [planner decisions](zil-metrics.md) and initializer observations. For each decision kind it finds a minimum set of categorical predicates that preserves the observed sets of choices. The model lists witness pairs, the columns that separate them and contradictory observations that remain ambiguous even with all available predicates. Match counts are per distinct predicate vector and label. A match explains what the writer chose. It cannot certify that the choice was correct.
+
+`probe` builds its own baseline from story directories. Use a small panel of trusted inputs. It takes turns across titles, testing one representative per distinct question within each title. A question specifies the current form, replacement, access pattern, demand and conflict evidence. Overlapping words are excluded. Each trial changes one initializer and runs the affected title through native compilation and replay. A regression supplies a negative label. Exact recovery without losses supplies a positive label. Inexact results without new losses are inconclusive and excluded from rule synthesis.
+
+The development planner combines individually exact alternatives, minimizing unnamed words and then edits. It verifies the combination and excludes failing assignments before replanning. Its candidate space is limited to sampled sites. The probe budget applies separately to development substitutions, joint plans and held-out substitutions. The per-title baselines are free. Set `--ttl` to limit seconds per native run. Use `--resume` with identical inputs to reuse observations. Rules freeze before held-out trials. Nothing is automatically deployed.
+
+For a manual counterfactual, use `roundtrip --record-mlir --emission-plan choices.json`. The plan maps each affected title to its input SHA-256 and a map of decimal byte addresses to available keys in `roles.sites[].forms`. An example schema follows.
+
+```json
+{"lamp":{"sha256":"<story digest>","choices":{"2048":"table"}}}
+```
+
+The native evaluator rejects stale hashes, unknown or overlapping sites and unavailable forms. This experimental option permits deliberately wrong relocations. Use it only to measure alternatives. Keep the plan, reports, IR, recovered source and native logs together in a local ignored output directory.

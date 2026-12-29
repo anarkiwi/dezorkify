@@ -71,16 +71,27 @@ fn a_returned_argument_retains_its_provenance() {
     assert_eq!(init.role, Role::Text);
     assert!(why.unwrap().proven);
     assert_eq!(init.sources[0].pc, (make::SINGLE + 1) as u32);
+    assert_eq!(init.sources[0].demand, Some(2));
+    assert!(init.reasons.is_empty());
+    let span = init.sources[0].span.as_ref().unwrap();
+    assert_eq!(
+        (span.low, span.high, span.width),
+        (init.address, init.address, 2)
+    );
 }
 
 #[test]
 fn a_mixed_use_or_overlapping_store_blocks_relocation() {
     let [a, b] = (make::TABLES as u16).to_be_bytes();
     // print_num l1, or storeb TABLES 1 0.
-    for extra in [&[0xe6, 0xbf, 1][..], &[0xe2, 0x17, a, b, 1, 0]] {
+    for (extra, reason) in [
+        (&[0xe6, 0xbf, 1][..], "numeric"),
+        (&[0xe2, 0x17, a, b, 1, 0], "blocked"),
+    ] {
         let facts = packed_print(extra);
         let (init, _) = facts.initializers().next().unwrap();
         assert_eq!(init.role, Role::Conflict);
+        assert!(init.reasons.iter().any(|value| value == reason), "{init:?}");
     }
 }
 
@@ -116,4 +127,25 @@ fn scan_fields_block_only_the_bytes_read() {
         let facts = packed_print(&[0xf7, 0x45, 0, a, b, 1, form, 0, 0xc2]);
         assert_eq!(facts.initializers().next().unwrap().0.role, expected);
     }
+}
+
+#[test]
+fn distinct_address_uses_and_shifted_reads_have_separate_witnesses() {
+    // loadw l1 0 -> l3, using the packed string argument as a table.
+    let mixed = packed_print(&[0x6f, 1, 0, 3]);
+    let (init, _) = mixed.initializers().next().unwrap();
+    assert_eq!(init.role, Role::Conflict);
+    assert_eq!(init.sources[0].demand, Some(2 | 4));
+    assert_eq!(init.reasons, ["blocked", "mixed_roles"]);
+
+    // loadw TABLES+1 0 -> l3; print_paddr l3.
+    let [a, b] = ((make::TABLES + 1) as u16).to_be_bytes();
+    let shifted = packed_print(&[0xcf, 0x1f, a, b, 0, 3, 0xad, 3]);
+    let mut sites = vec![];
+    for (init, _) in shifted.initializers() {
+        assert_eq!(init.role, Role::Conflict);
+        assert_eq!(init.reasons, ["overlap"]);
+        sites.push(init.address);
+    }
+    assert_eq!(sites, [make::TABLES as u32, (make::TABLES + 1) as u32]);
 }

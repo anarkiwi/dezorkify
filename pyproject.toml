@@ -24,7 +24,7 @@ classifiers = [
 dependencies = ["numpy>=2"]
 
 [project.optional-dependencies]
-dev = ["black", "maturin>=1.5,<2", "mypy", "pylint", "pyfixturecache==0.1.0", "pysayme>=0.17", "stoneburner-mlir==0.1.0", "pytest", "pytest-cov", "pytest-xdist"]
+dev = ["black", "maturin>=1.5,<2", "mypy", "pylint", "pyfixturecache==0.1.0", "pysayme>=0.17", "stoneburner-mlir==0.3.0", "pytest", "pytest-cov", "pytest-xdist"]
 
 [project.scripts]
 dezorkify = "dezorkify.cli:main"
