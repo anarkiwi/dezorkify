@@ -991,6 +991,37 @@ impl<'a> Operation<'a> {
         &self.fact.ends
     }
 
+    /// Unsigned index intervals allowed by the table ends for a given base.
+    /// Intersect these with the index operand. No table constraint gives None.
+    pub fn table_indices(self, base: u16) -> Option<Vec<Range<u32>>> {
+        let width = match self.name() {
+            "z.loadb" | "z.storeb" => 1,
+            "z.loadw" | "z.storew" => 2,
+            _ => return None,
+        };
+        let base = u32::from(base);
+        let tables = self.ends();
+        if tables.is_empty() {
+            return None;
+        }
+        let own = tables.iter().find(|t| (t.start..t.end).contains(&base));
+        let tables = own.map_or(tables, std::slice::from_ref);
+        let mut ranges = Vec::new();
+        // Lift each byte interval into the unwrapped base + width * index domain.
+        const SPACE: u32 = 1 << 16;
+        for wrap in 0..=width {
+            for table in tables {
+                let offset = |at: u32| (at.min(SPACE) + wrap * SPACE).saturating_sub(base);
+                let start = offset(table.start).div_ceil(width);
+                let end = (offset(table.end) / width).min(SPACE);
+                if start < end {
+                    ranges.push(start..end);
+                }
+            }
+        }
+        Some(ranges)
+    }
+
     /// What was assumed of it.
     pub fn assumes(self) -> &'a [String] {
         &self.fact.assumes

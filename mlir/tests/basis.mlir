@@ -220,7 +220,7 @@ func.func @start() -> i16 {
   %table = arith.constant 1000 : i16
   %next = arith.constant 1010 : i16
   %any = z.loadw %zero[%zero]
-  // CHECK: z.loadw{{.*}}z.needs = array<i8: -128, -128, 64>, z.out = [#z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}z.needs = array<i8: -128, 64, 64>, z.out = [#z.numbers<0>]}
   %0 = z.loadw %table[%any]
   // CHECK: arith.addi{{.*}}z.needs = array<i8: 64, -128, 64>, z.out = [#z.numbers<1>]}
   %1 = arith.addi %0, %one : i16

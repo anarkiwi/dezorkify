@@ -202,7 +202,7 @@ public:
   Finder(const Ends::Story &story,
          const llvm::MapVector<Operation *, Access> &accesses);
 
-  void findStarts();
+  void findStarts(ArrayRef<int> records);
   void findLengths();
   void findFamilies();
   /// The tables that an operation goes to, if one can be left.
@@ -232,8 +232,9 @@ bool z::canBeHeader(Any base) {
     return llvm::any_of(base->all(), [](int n) { return n > 0 && n < 64; });
   // A full residue class constrains alignment alone. Use the table
   // origins for its extent, as for a completely unknown offset.
-  if ((1 << 16) % base->stride == 0 && base->low - base->stride < Least &&
-      base->high + base->stride > Most)
+  int step = base->payload ? base->payload : base->stride;
+  if ((1 << 16) % step == 0 && base->low - step < Least &&
+      base->high + step > Most)
     return false;
   for (int address = 1; address < 64; ++address)
     if (base->contains(address))
@@ -294,7 +295,9 @@ static int entryOf(const User &user) {
   return low + stride;
 }
 
-void Finder::findStarts() {
+void Finder::findStarts(ArrayRef<int> records) {
+  for (int start : records)
+    starts[start];
   auto reach = [&](int start, int from, const User &user) {
     int &cover = starts[start];
     cover = std::max(cover, from + widthOf(user.op) * (entryOf(user) + 1));
@@ -469,27 +472,33 @@ SmallVector<End, 1> Finder::of(const User &user) {
 }
 
 Ends::Ends(const Story &story,
-           const llvm::MapVector<Operation *, Access> &accesses) {
+           const llvm::MapVector<Operation *, Access> &accesses,
+           ArrayRef<int> roots)
+    : records(roots) {
   Finder finder(story, accesses);
   finder.findLengths();
-  finder.findStarts();
+  finder.findStarts(records);
   finder.findFamilies();
   for (const User &user : finder.users)
     if (auto all = finder.of(user); !all.empty())
       ends[user.op] = std::move(all);
 }
 
-bool Ends::refines(const Ends &previous) const {
-  bool improved = ends.size() > previous.ends.size();
+bool Ends::refine(const Ends &previous) {
+  bool improved = false;
   for (const auto &[op, old] : previous.ends) {
     auto next = of(op);
-    if (next.size() != old.size())
-      return false;
-    for (auto [before, after] : llvm::zip(old, next)) {
-      if (before.start != after.start || before.end < after.end)
-        return false;
-      improved |= after.end < before.end;
+    if (next.size() != old.size() ||
+        !std::equal(old.begin(), old.end(), next.begin(),
+                    [](const End &before, const End &after) {
+                      return before.start == after.start &&
+                             after.end <= before.end;
+                    })) {
+      ends[op] = old;
+      continue;
     }
+    for (auto [before, after] : llvm::zip(old, next))
+      improved |= after.end < before.end;
   }
-  return improved;
+  return improved || ends.size() > previous.ends.size();
 }

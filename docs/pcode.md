@@ -153,6 +153,12 @@ An effect is a place or a set of places, and there is no place "anything":
 * A dispatch that is not `complete` makes its effects *open*, with its address as the cause.
 * A question about a place answers no, yes, or "only if", with the operations and assumptions that the answer hangs on.
 
+### Input and table copies
+
+Line input and tokenisation write the token count and four-byte records. Each record contains a dictionary address, a length and an input offset. An immutable dictionary supplies a finite list of possible addresses. Unknown words can supply zero or leave an existing record untouched. Program writes can still change individual fields. A load of the first header word combines the story version with an unknown flags byte.
+
+When a load and store share an SSA index, each copied field retains its possible values. A read after an equal-index store can use the stored value across a unique predecessor path with no intervening writes. Equal ranges on independent indices do not imply equality.
+
 ## Bounds
 
 A table starts at an address that the base of an access is, unless that address
@@ -171,11 +177,19 @@ How far an access goes from there is derived in this order, and `z.ends` says by
 
 All ends but *Range* need `NEXT`, or `BOUNDS` for a base that comes only from the data of properties. The least end is as far as accesses with a known index certainly go, and the most is the next end by *Format*. An end that is less than the least is not used. A `z.scan` with a constant count says how long its table is. An access has no end if a known number or range of its base has an address in the header, where no table is. Null, which is 0, is not one: an access through it is also outside of every table.
 
-The first solve has no inferred ends. After writes stabilize, the solver infers bounds for the next solve. It repeats only if the candidate preserves every bounded access and its ordered table starts, never lengthens an interval, and bounds a new access or shortens an interval. The number of operations and the address space are finite, so this process terminates. For example, bounding a vector of pointers can reveal the base of another table and allow its loads to be bounded on the next solve. In each refinement
+A count-controlled loop can reveal a vector of word pointers in fixed memory. Its first pointer must immediately follow the vector. Every subsequent pointer must equal the end computed from the preceding block's count, first record offset and loop stride. All counts must be positive and every block must fit in fixed memory. The resulting boundaries require `NEXT`.
+
+A cursor can share a value with boolean flags. The analysis retains a separate congruence for values other than zero and one. A successful load rules out the flags for dominated uses only when the displacement from either flag misses every candidate table under the active assumptions. Word indices wrap at 32768. The low bits of the effective address come from both operands even if the access can wrap.
+
+When the possible bases are enumerated and a structural table bound is active, the analysis can restrict an index range at the access. It solves `start <= (base + width * index) mod 65536 <= end - width` for every relevant base and table, unions the solutions and intersects them with the incoming index. The result in `z.in` is conditional on that access staying in its table. An independent checker must test the actual address against `z.ends` before validating this operand. Opening the access removes its assumption. Source recovery must distinguish this set of permitted indices from a choice of literal fields in the code.
+
+A separate countdown can bound a cursor at the loop header. The decrement must guard every back edge and the initial counter must exclude signed underflow. The summary includes the last test and declines a cursor range that could wrap.
+
+The first solve has no inferred ends. After writes stabilize, the solver infers bounds for the next solve. The solver keeps the previous intervals for an access if its ordered table starts change or an interval grows. It repeats when a new access gains a bound or an interval shrinks. The number of operations and the address space are finite, so this process terminates. For example, bounding a vector of pointers can reveal the base of another table and allow its loads to be bounded on the next solve. In each refinement
 
 * a load reads only what is in its tables;
 * a store whose address has a range writes only there, and then `z.apart` has nothing of it;
-* a store without a range writes to what is read through its addresses, which `BOUNDS` says already, and that is before the ends;
+* a wrapping store uses its inferred table limits when available. With only format boundaries it uses the reads that share its origins under `BOUNDS`;
 * an access whose base comes from more addresses than the preceding run found has no end.
 
 A newly resolved base can reveal a write previously assumed to miss. If refinement loses the solution or opens a previously resolved dispatch, the solver restores the preceding bounds and writes, replays that solve and stops refining. When the first refinement fails, `z.ends` still reports the independently inferred bounds for diagnostics.

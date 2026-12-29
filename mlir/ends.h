@@ -54,9 +54,13 @@ public:
     llvm::function_ref<llvm::ArrayRef<Test>(mlir::Block *, mlir::Value)> tests;
   };
 
+  /// Fixed record blocks targeted by a contiguous vector of word pointers.
+  llvm::SmallVector<int> records;
+
   Ends() = default;
   Ends(const Story &story,
-       const llvm::MapVector<mlir::Operation *, Access> &accesses);
+       const llvm::MapVector<mlir::Operation *, Access> &accesses,
+       llvm::ArrayRef<int> starts);
 
   /// The ends of the tables that an operation goes to, in order. Tables without
   /// one are not there.
@@ -65,8 +69,8 @@ public:
     return found == ends.end() ? llvm::ArrayRef<End>() : found->second;
   }
 
-  /// True if every previous interval survives and at least one bound improves.
-  bool refines(const Ends &previous) const;
+  /// Keep prior intervals when rediscovery changes their table partition.
+  bool refine(const Ends &previous);
 
 private:
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<End, 1>> ends;

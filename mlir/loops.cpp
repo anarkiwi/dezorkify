@@ -5,6 +5,7 @@
 #include "mlir/IR/Matchers.h"
 #include "z.h"
 #include "llvm/ADT/SetVector.h"
+#include <numeric>
 
 using namespace mlir;
 using namespace z;
@@ -130,8 +131,49 @@ static int step(Value next, Value current) {
   return (isa<arith::AddIOp>(op) ? 1 : -1) * by.getSExtValue();
 }
 
-std::optional<std::pair<unsigned, Any>>
-Loop::records(Sets &sets, const Facts &facts) const {
+void Loop::countdown(Sets &sets, const Facts &facts,
+                     MutableArrayRef<std::optional<Any>> values) const {
+  if (in.size() != 1 || back.size() != 1)
+    return;
+  auto branch = dyn_cast<cf::CondBranchOp>(header->getTerminator());
+  if (!branch)
+    return;
+  auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp || !matchPattern(cmp.getRhs(), m_Zero()))
+    return;
+  using Is = arith::CmpIPredicate;
+  if (cmp.getPredicate() != Is::slt && cmp.getPredicate() != Is::sge)
+    return;
+  Block *body = branch->getSuccessor(cmp.getPredicate() == Is::slt);
+  if (body->getSinglePredecessor() != header ||
+      !dominance.dominates(body, back.front().first))
+    return;
+  for (auto [n, count] : llvm::enumerate(header->getArguments())) {
+    if (givenBy(back.front(), n) != cmp.getLhs() ||
+        step(cmp.getLhs(), count) != -1)
+      continue;
+    Any size = facts.known(givenBy(in.front(), n));
+    if (!size || size->low == Least)
+      return;
+    for (auto [i, arg] : llvm::enumerate(header->getArguments())) {
+      int by = step(givenBy(back.front(), i), arg);
+      if (!by || values[i])
+        continue;
+      Any start = facts.known(givenBy(in.front(), i));
+      if (!start)
+        continue;
+      int distance = by * std::max(0, size->high);
+      int low = start->low + std::min(0, distance);
+      int high = start->high + std::max(0, distance);
+      if (low >= Least && high <= Most)
+        values[i] =
+            sets.range(low, high, std::gcd(start->stride, by), start->from);
+    }
+    return;
+  }
+}
+
+std::optional<Loop::Layout> Loop::layout() const {
   if (in.size() != 1 || back.size() != 1)
     return {};
   Edge latch = back.front();
@@ -162,35 +204,43 @@ Loop::records(Sets &sets, const Facts &facts) const {
         !matchPattern(load->getOperand(1), m_Zero()))
       continue;
     Value base = load->getOperand(0);
-    Any roots = facts.known(base);
-    if (!roots || roots->all().empty())
-      return {};
     for (auto [i, ptr] : llvm::enumerate(header->getArguments())) {
       int first = step(givenBy(in.front(), i), base);
       int stride = step(givenBy(latch, i), ptr);
-      if (first <= 0 || stride <= 0)
-        continue;
-      // Starts are sorted. For overlapping tables, emit each progression
-      // only beyond its previous end, even when the counts are large.
-      SmallVector<int> records;
-      SmallVector<int> ends(stride, INT16_MIN);
-      for (int root : roots->all()) {
-        Any size = facts.compute(load, {sets.of(root), sets.of(0)});
-        if (!size || size->low != size->high || size->low <= 0)
-          return {};
-        int start = root + first;
-        int end = start + stride * size->low;
-        if (end > (root < 0 ? 0 : 1 << 16))
-          return {};
-        int &previous = ends[(start - INT16_MIN) % stride];
-        for (int at = std::max(start, previous); at < end; at += stride)
-          records.push_back(int16_t(at));
-        previous = std::max(previous, end);
-      }
-      return std::make_pair(i, sets.of(records, roots->from, true));
+      if (first > 0 && stride > 0)
+        return Layout{load, unsigned(i), first, stride};
     }
   }
   return {};
+}
+
+std::optional<std::pair<unsigned, Any>>
+Loop::records(Sets &sets, const Facts &facts) const {
+  auto shape = layout();
+  if (!shape)
+    return {};
+  auto [load, i, first, stride] = *shape;
+  Any roots = facts.known(load->getOperand(0));
+  if (!roots || roots->all().empty())
+    return {};
+  // Starts are sorted. For overlapping tables, emit each progression
+  // only beyond its previous end, even when the counts are large.
+  SmallVector<int> records;
+  SmallVector<int> ends(stride, INT16_MIN);
+  for (int root : roots->all()) {
+    Any size = facts.compute(load, {sets.of(root), sets.of(0)});
+    if (!size || size->low != size->high || size->low <= 0)
+      return {};
+    int start = root + first;
+    int end = start + stride * size->low;
+    if (end > (root < 0 ? 0 : 1 << 16))
+      return {};
+    int &previous = ends[(start - INT16_MIN) % stride];
+    for (int at = std::max(start, previous); at < end; at += stride)
+      records.push_back(int16_t(at));
+    previous = std::max(previous, end);
+  }
+  return std::make_pair(i, sets.of(records, roots->from, true));
 }
 
 SmallVector<Loop::Tuple> Loop::run(Value root, Sets &sets, const Facts &facts,

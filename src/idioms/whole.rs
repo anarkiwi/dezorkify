@@ -237,7 +237,13 @@ impl<'a> Whole<'a> {
         let place = operand + usize::from(op == Op::Storew);
         let mut facts = self.facts.at(pc);
         let fact = facts.find(|o| o.name().strip_prefix("z.") == Some(op.name()));
-        let known = fact.and_then(|fact| fact.operands().get(place).copied());
+        // Resolve guarded indices from their sources. The table can
+        // admit more fields than the instruction selects.
+        let known = fact
+            .filter(|fact| {
+                operand != 1 || !matches!(op, Op::Loadw | Op::Storew) || fact.ends().is_empty()
+            })
+            .and_then(|fact| fact.operands().get(place).copied());
         if let Some(known @ Known::Numbers(_)) = known.map(|value| &value.known) {
             return Some(known.values());
         }
