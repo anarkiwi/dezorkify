@@ -42,6 +42,8 @@ pub(super) struct Types {
     pub induction_bases: BTreeSet<u32>,
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
+    bindings: BTreeMap<u8, [BTreeSet<u8>; 2]>,
+    pub comparisons: BTreeMap<(u32, usize), Kind>,
     pub text_parameters: BTreeSet<(u32, usize)>,
     pub table_parameters: BTreeMap<(u32, usize), TableUse>,
     pub parameters: BTreeMap<(u32, usize), Kind>,
@@ -58,6 +60,13 @@ pub(super) struct Types {
 }
 
 impl Types {
+    pub fn parser_objects(&self, action: u8) -> Option<[u8; 2]> {
+        let [direct, indirect] = self.bindings.get(&action)?;
+        let (&a, &b) = (direct.first()?, indirect.first()?);
+        (direct.len() == 1 && indirect.len() == 1 && a != b && a != action && b != action)
+            .then_some([a, b])
+    }
+
     pub fn field(&self, address: u32, index: usize) -> Kind {
         let (Ok(base), Ok(offset)) = (u16::try_from(address), u16::try_from(index)) else {
             return Kind::Unknown;
@@ -101,6 +110,18 @@ impl Types {
                 }
                 "computed-base" => {
                     result.computed_bases.insert(*id);
+                }
+                "dispatch-direct" | "dispatch-indirect" => {
+                    let action = u8::try_from(*id).map_err(|_| "invalid dispatch variable")?;
+                    let dest = u8::try_from(*index).map_err(|_| "invalid object variable")?;
+                    result.bindings.entry(action).or_default()
+                        [usize::from(space == "dispatch-indirect")]
+                    .insert(dest);
+                }
+                "comparison-context" => {
+                    let index =
+                        usize::try_from(*index).map_err(|_| "invalid comparison operand")?;
+                    result.comparisons.insert((*id, index), kind);
                 }
                 "dispatch-global" | "dispatch-table" => {
                     let dst = u8::try_from(*index).map_err(|_| "invalid action global")?;
@@ -173,6 +194,11 @@ impl Types {
                     );
                 }
                 _ => return Err(format!("invalid source role {space}")),
+            }
+        }
+        for (&key, &kind) in &result.comparisons {
+            if let Some(literal @ Kind::Conflict) = result.literals.get_mut(&key) {
+                *literal = kind;
             }
         }
         for line in code.iter().flat_map(|r| &r.code) {
@@ -379,6 +405,32 @@ mod tests {
         let t = infer(&[r]);
         assert_eq!(t.field(100, 1), Kind::Object);
         assert_eq!(t.field(100, 2), Kind::Conflict);
+    }
+
+    #[test]
+    fn comparison_uses_only_the_matching_global_version() {
+        let object = routine(64, &[0x41, 16, 7, 0xc1, 0xaa, 16, 0xb0]);
+        let property = routine(96, &[0x41, 16, 7, 0xc1, 0x32, 1, 16, 1, 0xb0]);
+        let overwritten = routine(128, &[0x41, 16, 7, 0xc1, 0x0d, 16, 1, 0xaa, 16, 0xb0]);
+        let t = infer(&[object, property, overwritten]);
+        assert_eq!(t.globals[16], Kind::Conflict);
+        assert_eq!(t.literals[&(65, 1)], Kind::Object);
+        assert_eq!(t.literals[&(97, 1)], Kind::Property);
+        assert_eq!(t.literals[&(129, 1)], Kind::Conflict);
+    }
+
+    #[test]
+    fn dispatch_arguments_need_distinct_unique_destinations() {
+        let dispatch = routine(
+            64,
+            &[0x2d, 17, 1, 0x2d, 18, 2, 0x2d, 19, 3, 0x6f, 16, 1, 0, 0xb8],
+        );
+        let mut t = infer(&[dispatch]);
+        assert_eq!(t.parser_objects(17), Some([18, 19]));
+        t.bindings.get_mut(&17).unwrap()[0].insert(20);
+        assert_eq!(t.parser_objects(17), None);
+        t.bindings.insert(17, [[18].into(), [18].into()]);
+        assert_eq!(t.parser_objects(17), None);
     }
 
     #[test]

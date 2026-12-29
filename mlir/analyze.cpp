@@ -4468,6 +4468,10 @@ struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
 
 } // namespace
 
+const z::Equals &z::Roles::equalValues(AnalysisManager &manager) {
+  return manager.getAnalysis<Structure, ModuleOp>().equals;
+}
+
 void z::registerAnalysis() {
   PassRegistration<Analyze>();
   PassPipelineRegistration<Recovery>(

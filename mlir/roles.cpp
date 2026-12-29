@@ -44,6 +44,7 @@ class Requirements {
 
   const bool source;
   DenseMap<unsigned, Value> cells;
+  SmallVector<std::pair<Value, Value>> shared, comparisons;
   DenseMap<unsigned, SmallVector<Value>> stores;
 
   void require(Value v, unsigned mask) {
@@ -90,10 +91,8 @@ public:
 
   void cell(unsigned key, Value value) {
     auto [it, fresh] = cells.try_emplace(key, value);
-    if (!fresh) {
-      copies[it->second].push_back(value);
-      copies[value].push_back(it->second);
-    }
+    if (!fresh)
+      shared.emplace_back(it->second, value);
   }
 
   void visit(Operation *op, const z::Solution &solution) {
@@ -155,8 +154,11 @@ public:
           cmp && (cmp.getPredicate() == arith::CmpIPredicate::eq ||
                   cmp.getPredicate() == arith::CmpIPredicate::ne)) {
         for (unsigned i : {0u, 1u})
-          if (literal(op->getOperand(i)) >= 0)
-            copies[op->getOperand(1 - i)].push_back(op->getOperand(i));
+          if (literal(op->getOperand(i)) >= 0) {
+            Value subject = op->getOperand(1 - i), arg = op->getOperand(i);
+            copies[subject].push_back(arg);
+            comparisons.emplace_back(subject, arg);
+          }
         return;
       }
     }
@@ -224,13 +226,34 @@ public:
   }
 
   /// Scalar, byte-element and word-element demands share the same SSA edges.
-  void recover(ModuleOp module, const z::Solution &solution, z::Roles &out) {
+  void recover(ModuleOp module, const z::Solution &solution,
+               const z::Equals &equals, z::Roles &out) {
     module.walk([&](Operation *op) { visit(op, solution); });
-    for (auto &[key, values] : stores)
-      if (auto read = cells.lookup(key))
-        copies[read].append(values);
     for (auto fn : module.getOps<func::FuncOp>())
       frame(fn);
+    // Keep demands on the same SSA value or memory version separate from
+    // demands on the storage location across all versions.
+    solve();
+    auto version = module->getAttrOfType<IntegerAttr>("z.version");
+    const int lastProperty = version && version.getInt() == 3 ? 31 : 63;
+    DenseMap<Value, unsigned> local, context;
+    for (auto [value, mask] : roles)
+      if (value.getDefiningOp<z::Get>())
+        local[equals.first(value)] |= mask & Scalar;
+    for (auto [value, arg] : comparisons)
+      context[arg] |= (get(value) & Scalar) | local.lookup(equals.first(value));
+    auto connect = [&](Value use, Value def) {
+      copies[use].push_back(def);
+      require(def, get(use));
+    };
+    for (auto [a, b] : shared) {
+      connect(a, b);
+      connect(b, a);
+    }
+    for (auto &[key, values] : stores)
+      if (auto read = cells.lookup(key))
+        for (Value value : values)
+          connect(read, value);
     solve();
     auto emit = [&](StringRef kind, unsigned id, int field, unsigned mask) {
       if (mask & Scalar)
@@ -321,8 +344,18 @@ public:
         if (get(c.getResult()) & Method)
           emit("method", literal(c.getResult()), 0, Routine);
         if (auto index = op->getAttrOfType<IntegerAttr>("z.operand"))
-          if (auto loc = dyn_cast<FileLineColLoc>(op->getLoc()))
-            emit("literal", loc.getLine(), index.getInt(), get(c.getResult()));
+          if (auto loc = dyn_cast<FileLineColLoc>(op->getLoc())) {
+            unsigned mask = get(c.getResult());
+            unsigned use = context.lookup(c.getResult());
+            if ((mask & Scalar) == (Object | Property) &&
+                context.count(c.getResult())) {
+              if (!use && literal(c.getResult()) > lastProperty)
+                use = Object;
+              if (use == Object || use == Property)
+                emit("comparison-context", loc.getLine(), index.getInt(), use);
+            }
+            emit("literal", loc.getLine(), index.getInt(), mask);
+          }
       }
       if (isa<z::Propaddr>(op)) {
         int p = literal(op->getOperand(1));
@@ -349,6 +382,16 @@ public:
           auto global = load.getBase().getDefiningOp<z::Get>();
           int base = literal(load.getBase());
           for (auto id : found->second) {
+            // A dispatcher binds its action and object arguments to globals.
+            auto fn = load->getParentOfType<func::FuncOp>();
+            if (fn && fn.getNumArguments() >= 3 &&
+                load.getIndex() == fn.getArgument(0)) {
+              for (unsigned i : {1u, 2u})
+                for (unsigned dest : saved.lookup(fn.getArgument(i)))
+                  if (dest != id && dest >= 16)
+                    emit(i == 1 ? "dispatch-direct" : "dispatch-indirect", id,
+                         dest, Object);
+            }
             if (global)
               emit("dispatch-global", global.getVariable(), id, Table);
             else if (base >= 0)
@@ -417,7 +460,8 @@ z::Roles::Roles(ModuleOp module, AnalysisManager &manager) {
 
   if (llvm::any_of(module.getOps<func::FuncOp>(),
                    [](func::FuncOp fn) { return fn->hasAttr("z.source"); }))
-    Requirements(module, true).recover(module, solution, *this);
+    Requirements(module, true)
+        .recover(module, solution, equalValues(manager), *this);
   Requirements requirements(module);
   for (auto fn : module.getOps<func::FuncOp>())
     for (Block &block : fn.getBody())

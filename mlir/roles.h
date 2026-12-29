@@ -11,6 +11,7 @@ namespace mlir {
 class AnalysisManager;
 }
 namespace z {
+class Equals;
 
 /// A module analysis of the solved SSA program. A role describes an
 /// initializer at one byte address, not all occurrences of its value.
@@ -27,6 +28,7 @@ struct Roles {
     llvm::SmallVector<llvm::StringRef, 2> reasons;
   };
 
+  static const Equals &equalValues(mlir::AnalysisManager &manager);
   Roles(mlir::ModuleOp module, mlir::AnalysisManager &manager);
   std::map<unsigned, Word> words;
   /// Source roles indexed by location, storage and field. A missing index
