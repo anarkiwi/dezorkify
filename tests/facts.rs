@@ -392,7 +392,7 @@ r840 841.1 func.return
     let about: Json = serde_json::from_str(&text).unwrap();
     assert!(good && about["story"] == EXAMPLE["story"]);
 
-    let mut newer = with("/version", json!([1, 4]));
+    let mut newer = with("/version", json!([1, 5]));
     newer["later"] = json!(1);
     let (good, _, errors) = run(&newer, &[]);
     assert!(good && errors.contains("does not know later of the facts"));
@@ -473,4 +473,38 @@ fn an_origin_uses_the_operation_order_of_its_own_routine() {
     assert!(read(&file).is_ok());
     file["roles"][0]["sources"][0]["routine"] = json!(2112);
     assert!(matches!(read(&file), Err(FactsError::Damaged(_))));
+}
+
+#[test]
+fn source_frames_bind_inputs_to_earlier_producers() {
+    let mut file = with("/version", json!([1, 4]));
+    let r = &mut file["routines"][0];
+    r["flow"] = json!([[100, 100, 101], [101, 100]]);
+    r["frame"] = json!([
+        [100, 0, false, false, 0, 0, [], false, false, []],
+        [101, 0, true, false, 1, 0, [100], false, false, []]
+    ]);
+    read(&file).unwrap();
+    for (field, value) in [
+        ("checked", json!(8)),
+        ("checked_loads", json!([[100, 128, 3]])),
+        (
+            "frame",
+            json!([
+                [100, 0, false, false, 0, 0, [], false, false, []],
+                [101, 0, true, false, 1, 0, [101], false, false, []]
+            ]),
+        ),
+        (
+            "frame",
+            json!([
+                [100, 0, false, false, 0, 0, [], false, false, []],
+                [100, 0, true, false, 0, 0, [], false, false, []]
+            ]),
+        ),
+    ] {
+        let mut invalid = file.clone();
+        invalid["routines"][0][field] = value;
+        assert!(matches!(read(&invalid), Err(FactsError::Damaged(_))));
+    }
 }

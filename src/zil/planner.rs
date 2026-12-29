@@ -5,11 +5,27 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[derive(PartialEq, Eq, Debug)]
+pub(super) enum Stack {
+    Inline,
+    Materialize,
+    Constrained,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
+    overrides: BTreeMap<String, String>,
+    retain: bool,
+    blocked: Vec<Value>,
+    pub spills: usize,
     entry: u32,
     signatures: Vec<Signature>,
+    discarded: Vec<(u32, u32)>,
+    pub tests: Vec<(u32, u32)>,
+    pub selections: BTreeMap<(u32, u32), u32>,
     choices: Vec<Value>,
+    linked_inputs: usize,
+    materialized_inputs: usize,
 }
 
 #[derive(Serialize)]
@@ -23,10 +39,54 @@ struct Signature {
 }
 
 impl Plan {
-    pub fn report(self) -> Value {
-        let mut report = json!({"signatures":self.signatures});
+    pub fn new(overrides: &BTreeMap<String, String>, retain: bool) -> Self {
+        Self {
+            overrides: overrides.clone(),
+            retain,
+            ..Self::default()
+        }
+    }
+
+    pub fn block(
+        &mut self,
+        ins: Insn,
+        site: &crate::facts::FrameSite,
+        kind: &str,
+        reason: &str,
+        count: usize,
+    ) {
+        self.blocked.push(json!({"entry":self.entry, "pc":ins.pc, "opcode":ins.op.name(), "kind":kind, "reason":reason,
+        "count":count, "ssa_users":site.users, "stack_demand":site.required, "explicit_frame":site.explicit_stack,
+        "inputs":site.inputs, "ordered":site.ordered, "live":site.live, "unused_result":site.unused_result}));
+    }
+
+    pub fn report(self) -> Result<Value, String> {
+        if let Some((key, value)) = self.overrides.first_key_value() {
+            return Err(format!("unavailable expression {key}={value}"));
+        }
+        let mut report =
+            json!({"signatures":self.signatures, "discarded_call_results":self.discarded});
+        report["branch_only_results"] = json!(self.tests);
+        report["conditional_values"] = json!(
+            self.selections
+                .into_iter()
+                .map(|((entry, pc), join)| [entry, pc, join])
+                .collect::<Vec<_>>()
+        );
+        report["stack_inputs"] =
+            json!({"linked":self.linked_inputs,"materialized":self.materialized_inputs});
         report["choices"] = Value::Array(self.choices);
-        report
+        report["blocked"] = Value::Array(self.blocked);
+        Ok(report)
+    }
+
+    pub fn stack_inputs(&mut self, reads: usize, linked: usize) {
+        self.linked_inputs += linked;
+        self.materialized_inputs += reads - linked;
+    }
+
+    pub fn discard(&mut self, pc: u32) {
+        self.discarded.push((self.entry, pc));
     }
 
     /// The smallest frame satisfying the encoded locals and every observed call.
@@ -36,24 +96,11 @@ impl Plan {
         routine: &Routine,
         direct: &BTreeMap<u32, usize>,
         indirect: &BTreeMap<u32, usize>,
+        checked: usize,
     ) -> (usize, bool) {
         self.entry = routine.entry;
         let direct = routine.address.and_then(|a| direct.get(&a).copied());
         let indirect = routine.address.and_then(|a| indirect.get(&a).copied());
-        let checked = routine
-            .code
-            .iter()
-            .filter(|l| routine.address.is_some() && l.insn.op == Op::CheckArgCount)
-            .map(|l| {
-                l.insn
-                    .operands()
-                    .first()
-                    .and_then(|x| x.constant())
-                    .unwrap_or(7) as usize
-            })
-            .filter(|&n| n <= 7)
-            .max()
-            .unwrap_or_default();
         let locals = routine.locals.len();
         let slots = locals
             .max(checked)
@@ -78,12 +125,28 @@ impl Plan {
         predicates: Value,
         [(left, a), (right, b)]: [(&'static str, [usize; N]); 2],
     ) -> bool {
-        let second = b < a;
-        self.choices.push(json!({
+        let mut second = b < a;
+        let mut row = json!({
             "entry": self.entry, "pc": pc, "kind": kind, "predicates": predicates,
             "alternatives": {(left): a.as_slice(), (right): b.as_slice()},
-            "selected": if second { right } else { left }
-        }));
+        });
+        if matches!(
+            kind,
+            "stack" | "effect" | "test" | "select" | "expression" | "call"
+        ) {
+            let key = format!("{}/{pc}/{kind}", self.entry);
+            if let Some(choice) = self.overrides.get(&key) {
+                second = choice == right;
+                if second || choice == left {
+                    self.overrides.remove(&key);
+                }
+            } else if self.retain && kind != "stack" {
+                second = false;
+            }
+            row["key"] = json!(key);
+        }
+        row["selected"] = json!(if second { right } else { left });
+        self.choices.push(row);
         second
     }
 
@@ -104,26 +167,26 @@ impl Plan {
 
     /// A folded call after a global operand would read the global before
     /// the call. Multiple effectful operands can reverse evaluation order.
-    pub fn inline(&mut self, ins: Insn, reads: usize, pure: bool, locals: usize) -> bool {
+    pub fn stack(&mut self, ins: Insn, reads: usize, pure: bool, locals: usize) -> Stack {
         let global_first = ins
             .operands()
             .iter()
             .take_while(|&&v| v != crate::Operand::Variable(0))
             .any(|v| matches!(v, crate::Operand::Variable(16..)));
         if ins.op == Op::Pop || (!pure && (reads > 1 || global_first)) {
-            return false;
+            return Stack::Constrained;
         }
         let slots = reads - 1;
-        locals + slots > 15 || self.choose(ins.pc, "stack",
+        if locals + slots > 15 || self.choose(ins.pc, "stack",
             json!({"opcode": ins.op.name(), "reads": reads, "pure": pure, "global_first": global_first}),
-            [("materialize", [2 * reads, slots]), ("inline", [0, 0])])
+            [("materialize", [2 * reads, slots]), ("inline", [0, 0])]) {Stack::Inline} else {Stack::Materialize}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Basis, Ground, Line, Story};
+    use crate::{Basis, Ground, Story};
 
     fn instruction(code: &[u8]) -> Insn {
         let mut bytes = vec![0; 64];
@@ -138,12 +201,12 @@ mod tests {
         let global_first = instruction(&[0x74, 16, 0, 1]);
         let double_pop = instruction(&[0x74, 0, 0, 1]);
         let single_pop = instruction(&[0x74, 0, 16, 1]);
-        assert!(!plan.inline(global_first, 1, false, 0));
-        assert!(!plan.inline(double_pop, 2, false, 0));
-        assert!(plan.inline(double_pop, 2, true, 15));
+        assert_eq!(plan.stack(global_first, 1, false, 0), Stack::Constrained);
+        assert_eq!(plan.stack(double_pop, 2, false, 0), Stack::Constrained);
+        assert_eq!(plan.stack(double_pop, 2, true, 15), Stack::Inline);
         assert!(plan.choices.is_empty());
-        assert!(plan.inline(single_pop, 1, false, 0));
-        assert!(plan.inline(double_pop, 2, true, 14));
+        assert_eq!(plan.stack(single_pop, 1, false, 0), Stack::Inline);
+        assert_eq!(plan.stack(double_pop, 2, true, 14), Stack::Inline);
         let row = &plan.choices[1];
         assert_eq!(row["alternatives"]["materialize"], json!([4, 1]));
         assert_eq!(row["selected"], "inline");
@@ -165,7 +228,7 @@ mod tests {
     #[test]
     fn signature_binds_all_callers_and_dynamic_argument_tests() {
         let mut plan = Plan::default();
-        let mut r = Routine {
+        let r = Routine {
             entry: 64,
             address: Some(63),
             locals: vec![0; 2],
@@ -174,17 +237,11 @@ mod tests {
             ground: Ground::Reached,
         };
         let empty = BTreeMap::new();
-        assert_eq!(plan.signature(&r, &empty, &empty), (2, false));
+        assert_eq!(plan.signature(&r, &empty, &empty, 0), (2, false));
         let direct = BTreeMap::from([(63, 0)]);
-        assert_eq!(plan.signature(&r, &direct, &empty), (2, true));
+        assert_eq!(plan.signature(&r, &direct, &empty, 0), (2, true));
         let indirect = BTreeMap::from([(63, 4)]);
-        assert_eq!(plan.signature(&r, &direct, &indirect), (4, true));
-        r.code.push(Line {
-            insn: instruction(&[0xff, 0xbf, 1, 0xc1]),
-            text: None,
-            call: None,
-            successors: vec![],
-        });
-        assert_eq!(plan.signature(&r, &direct, &indirect), (7, true));
+        assert_eq!(plan.signature(&r, &direct, &indirect, 0), (4, true));
+        assert_eq!(plan.signature(&r, &direct, &indirect, 7), (7, true));
     }
 }

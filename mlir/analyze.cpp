@@ -3593,7 +3593,8 @@ template <class Base> struct Settings : Base {
   }
   LogicalResult emit(ModuleOp module, const Solution &solution,
                      const z::Roles *roles = nullptr,
-                     DominanceInfo *dominance = nullptr) {
+                     DominanceInfo *dominance = nullptr,
+                     const z::Equals *equals = nullptr) {
     unsigned changed = solution.annotate(module);
     if (trace)
       llvm::errs() << "z-analyze changed=" << changed << "\n";
@@ -3601,7 +3602,8 @@ template <class Base> struct Settings : Base {
       return success();
     z::Told told{{},      {open.begin(), open.end()},
                  globals, basis && leaveOut.empty(),
-                 roles,   dominance};
+                 roles,   dominance,
+                 equals};
     for (const std::string &name : assumed)
       if (name != leaveOut && (leaveOut != "ALL" || name == Found))
         told.assumed.push_back(name);
@@ -3885,7 +3887,8 @@ struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
                      << " visits=" << (cached ? 0 : roles->visits) << "\n";
     }
     if (failed(emit(getOperation(), getAnalysis<Solution>(), roles,
-                    &getAnalysis<DominanceInfo>())))
+                    &getAnalysis<DominanceInfo>(),
+                    &getAnalysis<Structure>().equals)))
       signalPassFailure();
     markAllAnalysesPreserved();
   }

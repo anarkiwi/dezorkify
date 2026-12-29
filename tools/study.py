@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from tempfile import mkdtemp
 
-from stoneburner import digest
+from stoneburner import digest, encode
 from stoneburner_mlir import Corpus, Rejected, Study, pipeline, pipelines
 
 METRICS = dict.fromkeys(("exact", "built", "output", "objects", "prefix"), "max")
@@ -104,6 +104,20 @@ class Campaign:
             },
         }
         self.flags = {}
+        self.replay_options = [] if getattr(args, "with_source", False) else ["--stories-only"]
+        if getattr(args, "retain_expressions", False):
+            self.replay_options.append("--retain-expressions")
+
+    def register(self, planner, **settings):
+        root = self.args.output
+        root.mkdir(exist_ok=self.args.resume)
+        manifest = root / "protocol.json"
+        self.context.update(
+            planner=digest(Path(planner).read_bytes()), budget=self.args.budget, **settings
+        )
+        if manifest.exists() and read(manifest) != self.context:
+            raise ValueError("changed experiment inputs")
+        manifest.write_bytes(encode(self.context))
 
     def schedules(self):
         args = self.args
@@ -187,13 +201,13 @@ class Campaign:
             "roundtrip",
             root / "corpus",
             output,
-            "--stories-only",
             "--record-mlir",
             "--jobs",
             str(self.args.jobs),
             "--seeds",
             self.args.seeds,
         ]
+        cmd.extend(self.replay_options)
         if stages or emission:
             cmd.extend(["--baseline", base])
         if emission:
@@ -207,6 +221,8 @@ class Campaign:
                 cmd, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=self.args.ttl
             )
         if run.returncode and not (output / "report.json").exists():
+            if emission and b"unavailable expression" in Path(log.name).read_bytes():
+                raise Rejected(f"unavailable expression in {log.name}")
             if emission:
                 raise RuntimeError(f"emission evaluation failed in {log.name}")
             raise Rejected(f"native failure {run.returncode} in {log.name}")

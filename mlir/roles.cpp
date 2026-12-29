@@ -25,6 +25,9 @@ enum Role : unsigned {
   ByteShift = 16,
   WordAccess = 1u << 24,
   Method = 1u << 25,
+  TableBase = 1u << 26,
+  ReadByte = 1u << 27,
+  ReadWord = 1u << 28,
   Address = Routine | Text | Table
 };
 
@@ -181,6 +184,16 @@ public:
           role = Table;
       }
       if (source) {
+        if (auto sys = dyn_cast<z::Sys>(op);
+            sys && sys.getName() == "tokenise" && i < 2)
+          role = Table;
+        if (role == Table && !isa<z::Proplen>(op)) {
+          role |= TableBase;
+          if (isa<z::Loadb>(op))
+            role |= ReadByte;
+          if (isa<z::Loadw>(op))
+            role |= ReadWord;
+        }
         if (isa<z::Set>(op) || (i == 0 && isa<z::Storew, z::Storeb>(op)) ||
             (i == 2 && isa<z::Setprop>(op)))
           continue;
@@ -263,8 +276,41 @@ public:
     };
     for (auto fn : module.getOps<func::FuncOp>())
       if (auto at = fn->getAttrOfType<IntegerAttr>("z.address"))
-        for (auto [index, arg] : llvm::enumerate(fn.getArguments()))
-          emit("parameter", at.getInt(), index + 1, get(arg));
+        for (auto [index, arg] : llvm::enumerate(fn.getArguments())) {
+          unsigned mask = get(arg);
+          emit("parameter", at.getInt(), index + 1, mask);
+          if ((mask & Scalar) != Table || !(mask & TableBase))
+            continue;
+          // Mixed widths establish a base but do not justify a vector layout.
+          unsigned reads = mask & (ReadByte | ReadWord);
+          StringRef access = reads == ReadByte   ? "byte-base"
+                             : reads == ReadWord ? "word-base"
+                                                 : "table-base";
+          emit(access, at.getInt(), index + 1, Table);
+          unsigned elements = (mask >> WordShift) & Scalar;
+          if (reads == ReadWord && (elements & Address) == Text)
+            emit("text-elements", at.getInt(), index + 1, Text);
+        }
+    // An advancing pointer has an initial base and a recurrence on the
+    // same block argument. An invariant table with a changing index does not.
+    for (auto &[arg, incoming] : copies) {
+      if (!isa<BlockArgument>(arg) || !(get(arg) & TableBase))
+        continue;
+      if (!llvm::any_of(incoming, [&](Value value) {
+            auto add = value.getDefiningOp<arith::AddIOp>();
+            return add && (add.getLhs() == arg || add.getRhs() == arg);
+          }))
+        continue;
+      for (Value initial : incoming)
+        if (auto c = initial.getDefiningOp<arith::ConstantIntOp>();
+            c && c->hasAttr("z.operand"))
+          emit("induction-base", uint16_t(c.value()), 0, Table);
+    }
+    DenseMap<Value, SmallVector<unsigned, 1>> saved;
+    module.walk([&](z::Set set) {
+      if (!matchPattern(set.getValue(), m_Constant()))
+        saved[set.getValue()].push_back(set.getVariable());
+    });
     DenseMap<unsigned, unsigned> properties;
     DenseSet<Value> readers;
     auto elements = [&](Value base, Value result) {
@@ -326,6 +372,27 @@ public:
             emit("indexed", p, 0, Table);
         } else
           emit("dynamic", 0, 0, Property);
+      }
+      if (auto add = dyn_cast<arith::AddIOp>(op);
+          add && (get(add.getResult()) & TableBase)) {
+        for (auto operand : add.getOperands())
+          if (auto c = operand.getDefiningOp<arith::ConstantIntOp>();
+              c && c.getLoc() == add.getLoc() && c->hasAttr("z.operand"))
+            emit("computed-base", uint16_t(c.value()), 0, Table);
+      }
+      // Identify dispatch by the value saved to a global and used as an index.
+      if (auto load = dyn_cast<z::Loadw>(op)) {
+        auto found = saved.find(load.getIndex());
+        if (found != saved.end()) {
+          auto global = load.getBase().getDefiningOp<z::Get>();
+          int base = literal(load.getBase());
+          for (auto id : found->second) {
+            if (global)
+              emit("dispatch-global", global.getVariable(), id, Table);
+            else if (base >= 0)
+              emit("dispatch-table", base, id, Table);
+          }
+        }
       }
       if (isa<z::Loadw, z::Storew>(op)) {
         unsigned i = isa<z::Storew>(op);

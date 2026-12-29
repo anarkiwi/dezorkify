@@ -12,6 +12,7 @@
 
 namespace z {
 
+class Equals;
 struct Roles;
 struct Solution;
 
@@ -22,6 +23,7 @@ struct Told {
   bool globals, basis;
   const Roles *roles = nullptr;
   mlir::DominanceInfo *dominance = nullptr;
+  const Equals *equals = nullptr;
 };
 
 /// Write the facts of a module to a file.

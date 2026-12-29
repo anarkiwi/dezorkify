@@ -1,5 +1,5 @@
 //! Declarations for the object tree, dictionary and global data.
-use super::{Kind, quote, symbol};
+use super::{Kind, quote, symbol, types::TableUse};
 use crate::{Error, Object, Op, Operand, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -265,13 +265,10 @@ pub(super) fn tables(
         dynamic.contains(at) || (*at >= layout.high && pure_end(layout, found, *at).is_some())
     };
     let mut bounds: BTreeSet<_> = words_in(values).map(u32::from).filter(in_data).collect();
+    bounds.extend(found.types.induction_bases.iter().copied().filter(in_data));
     let checked = found.inform.as_ref().map(|parser| &parser.checked);
     if layout.version == 6 || checked.is_some() {
-        bounds.extend(
-            super::v6::computed_bases(found.code, checked.unwrap_or(&BTreeMap::new()))
-                .into_iter()
-                .filter(in_data),
-        );
+        bounds.extend(found.types.computed_bases.iter().copied().filter(in_data));
     }
     bounds.extend(
         found
@@ -283,27 +280,28 @@ pub(super) fn tables(
     );
     let mut words = BTreeSet::new();
     let mut byte_indexed = BTreeSet::new();
-    // A table used at routine entry also types the corresponding call argument.
-    let mut parameters = BTreeMap::new();
-    if let Some(loads) = checked {
-        parameters.extend(loads.iter().map(|(&at, &op)| ((at, 1), op)));
-    }
-    for routine in found.code {
-        let (Some(at), Some(first)) = (routine.address, routine.code.first()) else {
-            continue;
-        };
-        for (i, arg) in first.insn.operands().iter().enumerate() {
-            if let Operand::Variable(v @ 1..=15) = arg
-                && address_operand(first.insn.op, i)
-            {
-                parameters.insert((at, usize::from(*v)), first.insn.op);
-            }
-        }
-    }
+    let mut text_tables = BTreeSet::new();
     for line in found.code.iter().flat_map(|r| &r.code) {
         let ins = line.insn;
         for (i, &op) in ins.operands().iter().enumerate() {
-            let access = line.call.and_then(|at| parameters.get(&(at, i)));
+            let access = line.call.and_then(|at| {
+                if i == 1
+                    && let Some(load) = checked.and_then(|loads| loads.get(&at))
+                {
+                    return Some(if *load == Op::Loadw {
+                        TableUse::Word
+                    } else {
+                        TableUse::Byte
+                    });
+                }
+                let access = *found.types.table_parameters.get(&(at, i))?;
+                let actual = match op {
+                    Operand::Variable(v @ 16..) => &found.types.globals[usize::from(v)],
+                    Operand::Large(_) => found.types.literals.get(&(ins.pc, i))?,
+                    _ => return None,
+                };
+                (*actual == Kind::Table).then_some(access)
+            });
             if !address_operand(ins.op, i) && access.is_none() {
                 continue;
             }
@@ -317,10 +315,16 @@ pub(super) fn tables(
             let at = u32::from(at);
             if in_data(&at) {
                 bounds.insert(at);
-                if access == Some(&Op::Loadb) {
+                if line
+                    .call
+                    .is_some_and(|target| found.types.text_parameters.contains(&(target, i)))
+                {
+                    text_tables.insert(at);
+                }
+                if access == Some(TableUse::Byte) {
                     byte_indexed.insert(at);
                 }
-                if ins.op == Op::Loadw || access == Some(&Op::Loadw) {
+                if ins.op == Op::Loadw || access == Some(TableUse::Word) {
                     words.insert(at);
                 }
             }
@@ -354,7 +358,6 @@ pub(super) fn tables(
             }
         }
     }
-    let mut text_tables = BTreeSet::new();
     for &v in &uses.text_tables {
         if u32::from(v) - 16 < used {
             let base = memory.word(layout.globals + 2 * (u32::from(v) - 16))?;

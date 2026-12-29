@@ -64,7 +64,7 @@ struct Graph {
 }
 
 impl Graph {
-    fn new(r: &Routine, graph: &[Vec<u32>]) -> Result<Self, String> {
+    fn new(r: &Routine, graph: &[Vec<u32>], irreducible: bool) -> Result<Self, String> {
         let index = |pc| {
             r.code
                 .binary_search_by_key(&pc, |l| l.insn.pc)
@@ -106,15 +106,6 @@ impl Graph {
             parent.push(owner);
         }
         let mut dispatch = Vec::new();
-        let irreducible = edges.iter().enumerate().any(|(i, targets)| {
-            targets.iter().any(|&j| {
-                let mut d = i;
-                while d > j {
-                    d = parent[d];
-                }
-                j <= i && d != j
-            })
-        });
         if irreducible {
             // Route back edges through a single loop at entry. Each additional
             // entry edge must participate in dominance and join placement.
@@ -533,9 +524,10 @@ pub(super) fn measure(
     r: &Routine,
     forms: &[String],
     graph: &[Vec<u32>],
+    irreducible: bool,
     plan: &mut Plan,
 ) -> Result<(String, Metrics), String> {
-    let mut g = Graph::new(r, graph)?;
+    let mut g = Graph::new(r, graph, irreducible)?;
     let mut m = Metrics {
         entry: r.entry,
         instructions: g.order.len(),
@@ -625,6 +617,13 @@ pub(super) fn measure(
         }
         let targets = &g.edges[i];
         if let Some(b) = insn.branch {
+            if let Some(&join) = plan.selections.get(&(r.entry, insn.pc)) {
+                if next >= g.order.len() || r.code[g.order[next]].insn.pc != join {
+                    return Err(format!("invalid value join at {:x}", insn.pc));
+                }
+                m.decisions += 1;
+                continue;
+            }
             let mut taken = match b.to {
                 Target::Return(true) => Step::Form("<RTRUE>".into()),
                 Target::Return(false) => Step::Form("<RFALSE>".into()),
@@ -648,7 +647,10 @@ pub(super) fn measure(
                 let Some(branch) = r.code[at].insn.branch else {
                     break;
                 };
-                if branch.to != b.to || b.to == Target::Address(r.code[at].insn.next) {
+                if forms[at].is_empty()
+                    || branch.to != b.to
+                    || b.to == Target::Address(r.code[at].insn.next)
+                {
                     break;
                 }
                 tests.push((branch.when, forms[at].clone()));
@@ -809,6 +811,7 @@ mod tests {
             &found.routines[0],
             &forms.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &facts.flow[&None],
+            facts.frames[&None].irreducible,
             &mut Plan::default(),
         )
     }
@@ -872,7 +875,7 @@ mod tests {
         let mut chosen = tree(0);
         let mut plan = Plan::default();
         chosen.plan(&graph, &mut plan);
-        let report = plan.report();
+        let report = plan.report().unwrap();
         let best = (0..16).map(|bits| score(tree(bits))).min().unwrap();
         assert_eq!(score(chosen), best);
         assert!(score(tree(0)) > best);

@@ -90,7 +90,7 @@ pub(crate) fn analyze(story: &Story, dir: &Path, profile: bool) -> Result<Facts,
     let bytes = fs::read(dir.join("facts.json"))
         .map_err(|e| format!("cannot read z-recover output: {e}"))?;
     let facts = Facts::read(&bytes, story).map_err(|e| format!("invalid z-recover output: {e}"))?;
-    if facts.about.version < [1, 3] || !facts.about.options.basis || facts.about.options.globals {
+    if facts.about.version < [1, 4] || !facts.about.options.basis || facts.about.options.globals {
         return Err("z-recover did not return role facts with a basis".into());
     }
     Ok(facts)

@@ -30,8 +30,20 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TableUse {
+    Base,
+    Byte,
+    Word,
+}
+
 #[derive(Default)]
 pub(super) struct Types {
+    pub induction_bases: BTreeSet<u32>,
+    pub computed_bases: BTreeSet<u32>,
+    pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
+    pub text_parameters: BTreeSet<(u32, usize)>,
+    pub table_parameters: BTreeMap<(u32, usize), TableUse>,
     pub parameters: BTreeMap<(u32, usize), Kind>,
     pub literals: BTreeMap<(u32, usize), Kind>,
     pub globals: Vec<Kind>,
@@ -84,6 +96,20 @@ impl Types {
                         kind,
                     );
                 }
+                "induction-base" => {
+                    result.induction_bases.insert(*id);
+                }
+                "computed-base" => {
+                    result.computed_bases.insert(*id);
+                }
+                "dispatch-global" | "dispatch-table" => {
+                    let dst = u8::try_from(*index).map_err(|_| "invalid action global")?;
+                    result
+                        .dispatch
+                        .entry((space == "dispatch-global", *id))
+                        .or_default()
+                        .insert(dst);
+                }
                 "parameter" => {
                     result.parameters.insert(
                         (
@@ -92,6 +118,21 @@ impl Types {
                         ),
                         kind,
                     );
+                }
+                "text-elements" if kind == Kind::Text => {
+                    result.text_parameters.insert((
+                        *id,
+                        usize::try_from(*index).map_err(|_| "invalid text parameter")?,
+                    ));
+                }
+                "byte-base" | "word-base" | "table-base" if kind == Kind::Table => {
+                    let access = match space.as_str() {
+                        "byte-base" => TableUse::Byte,
+                        "word-base" => TableUse::Word,
+                        _ => TableUse::Base,
+                    };
+                    let arg = usize::try_from(*index).map_err(|_| "invalid table parameter")?;
+                    result.table_parameters.insert((*id, arg), access);
                 }
                 "indexed" => {
                     result
@@ -245,6 +286,68 @@ mod tests {
         let t = infer(&[caller, callee]);
         assert_eq!(t.literals[&(65, 1)], Kind::Object);
         assert_eq!(t.literals[&(131, 0)], Kind::Object);
+    }
+
+    #[test]
+    fn dispatch_index_must_reach_both_the_store_and_load() {
+        let t = infer(&[routine(
+            64,
+            &[
+                0x2d, 17, 1, // store G1 L1
+                0x6f, 18, 1, 3, // loadw G2 L1 -> L3
+                0x0d, 1, 7, // store L1 7
+                0x6f, 19, 1, 3, // loadw G3 L1 -> L3
+                0xb0,
+            ],
+        )]);
+        assert_eq!(t.dispatch, [((true, 18), [17].into())].into());
+    }
+
+    #[test]
+    fn table_parameters_follow_definitions_through_calls() {
+        let forward = routine(64, &[0xe0, 0x6f, 64, 2, 0, 0xb0]);
+        let callee = routine(
+            128,
+            &[
+                0x0d, 3, 9, // store L3 9
+                0x4f, 1, 0, 0, // loadw L1 0 -> sp
+                0x50, 2, 0, 0, // loadb L2 0 -> sp
+                0x50, 3, 0, 0, 0xb0, // loadb L3 0 -> sp
+            ],
+        );
+        let caller = routine(192, &[0xe0, 0x53, 32, 0, 1, 0, 0, 0xb0]);
+        let t = infer(&[forward, callee, caller]);
+        assert_eq!(t.literals[&(193, 2)], Kind::Table);
+        assert_eq!(
+            t.table_parameters,
+            [
+                ((64, 2), TableUse::Word),
+                ((128, 1), TableUse::Word),
+                ((128, 2), TableUse::Byte),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn text_elements_flow_from_indexed_words_to_table_parameters() {
+        let reader = routine(64, &[0x6f, 1, 2, 0, 0xad, 0, 0xb0]);
+        let t = infer(&[reader]);
+        assert_eq!(t.text_parameters, [(64, 1)].into());
+    }
+
+    #[test]
+    fn mixed_widths_and_conflicting_roles_do_not_select_a_layout() {
+        let callee = routine(
+            64,
+            &[
+                0x4f, 1, 0, 0, 0x50, 1, 0, 0, // word and byte from L1
+                0x4f, 2, 0, 0, 0xaa, 2, 0xb0, // word from L2 and print_obj L2
+            ],
+        );
+        let t = infer(&[callee]);
+        assert_eq!(t.parameters[&(64, 2)], Kind::Conflict);
+        assert_eq!(t.table_parameters, [((64, 1), TableUse::Base)].into());
     }
 
     #[test]

@@ -25,7 +25,12 @@ pub(super) struct Parser {
 }
 
 impl Parser {
-    pub fn find(story: &Story, found: &Symbols<'_>, words: &[Word]) -> Option<Self> {
+    pub fn find(
+        story: &Story,
+        found: &Symbols<'_>,
+        words: &[Word],
+        facts: &crate::Facts,
+    ) -> Option<Self> {
         let l = story.layout();
         if !recognizes(story) || l.version < 5 || words.is_empty() {
             return None;
@@ -35,25 +40,17 @@ impl Parser {
         // #readable_memory_offset before loading through the original arguments.
         for r in found.code {
             let Some(at) = r.address else { continue };
-            for seq in r.code.windows(2) {
-                let [cmp, branch] = seq else { unreachable!() };
-                if cmp.call.is_some()
-                    && cmp.insn.store == Some(0)
-                    && matches!(cmp.insn.operands(), [_,Operand::Variable(_),Operand::Large(n)] if u32::from(*n)==l.high)
-                    && branch.insn.op == Op::Jl
-                    && branch.insn.operands() == [Operand::Variable(0), Operand::Small(0)]
-                    && let Some(test) = branch.insn.branch
-                    && let crate::Target::Address(pc) = (if test.when {
-                        test.to
-                    } else {
-                        crate::Target::Address(branch.insn.next)
-                    })
-                    && let Ok(index) = r.code.binary_search_by_key(&pc, |l| l.insn.pc)
-                    && matches!(r.code[index].insn.op, Op::Loadb | Op::Loadw)
-                    && r.code[index].insn.operands() == [Operand::Variable(1), Operand::Variable(2)]
-                {
-                    parser.checked.insert(at, r.code[index].insn.op);
-                    parser.readable.insert(cmp.insn.pc);
+            for &[pc, limit, width] in &facts.frames.get(&r.address)?.checked_loads {
+                if limit == l.high {
+                    parser.checked.insert(
+                        at,
+                        match width {
+                            1 => Op::Loadb,
+                            2 => Op::Loadw,
+                            _ => return None,
+                        },
+                    );
+                    parser.readable.insert(pc);
                 }
             }
         }

@@ -1,5 +1,5 @@
 //! Version 6 has separate bases for packed routines and strings.
-use crate::{Layout, Op, Operand, Routine, Story, Word};
+use crate::{Layout, Routine, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -14,46 +14,6 @@ pub(super) fn string_pool(layout: &Layout, code: &[Routine]) -> Option<(usize, u
     let end = code.partition_point(|r| r.start() < start);
     let limit = code.get(end.checked_sub(1)?)?.code.last()?.insn.next;
     (limit.next_multiple_of(8) == start).then_some((end, start))
-}
-
-/// A constant added to an index is a table base if the result is dereferenced.
-pub(super) fn computed_bases(code: &[Routine], checked: &BTreeMap<u32, Op>) -> BTreeSet<u32> {
-    let mut bases = BTreeSet::new();
-    for r in code {
-        let mut values = [None; 16];
-        for line in &r.code {
-            let ins = line.insn;
-            for (i, &op) in ins.operands().iter().enumerate() {
-                if let Operand::Variable(v @ 0..=15) = op
-                    && (super::data::address_operand(ins.op, i)
-                        || i == 1 && line.call.is_some_and(|at| checked.contains_key(&at)))
-                    && let Some(base) = values[usize::from(v)]
-                {
-                    bases.insert(base);
-                }
-            }
-            if !line.successors.contains(&ins.next) {
-                values.fill(None);
-            }
-            if ins.op == Op::Store
-                && let [Operand::Small(v @ 0..=15), _] = ins.operands()
-            {
-                values[usize::from(*v)] = None;
-            }
-            values[0] = None;
-            if let Some(v @ 0..=15) = ins.store {
-                values[usize::from(v)] = match (ins.op, ins.operands()) {
-                    (
-                        Op::Add,
-                        [Operand::Large(n), Operand::Variable(_)]
-                        | [Operand::Variable(_), Operand::Large(n)],
-                    ) => Some(u32::from(*n)),
-                    _ => None,
-                };
-            }
-        }
-    }
-    bases
 }
 
 /// A length-prefixed vector of earlier pure tables can be indexed indirectly.
@@ -400,20 +360,11 @@ mod tests {
             string_pool(story.layout(), &found.routines),
             Some((2, 0x418))
         );
-        assert_eq!(
-            computed_bases(&found.routines, &BTreeMap::new()),
-            [0x300].into()
-        );
+        let facts = crate::mlir::recover(&story, &found).unwrap();
+        let types = crate::zil::types::Types::read(&found.routines, &facts).unwrap();
+        assert_eq!(types.computed_bases, [0x300].into());
         let p = parser(&story, &found.routines, &story.dictionary().unwrap()).unwrap();
-        assert_eq!(
-            crate::zil::types::Types::read(
-                &found.routines,
-                &crate::mlir::recover(&story, &found).unwrap()
-            )
-            .unwrap()
-            .parameters[&(0x410, 1)],
-            crate::zil::Kind::Object
-        );
+        assert_eq!(types.parameters[&(0x410, 1)], crate::zil::Kind::Object);
         assert!(p.source.contains("<LEXEME \"A\" 1 VERB-200>"));
         assert!(p.source.contains("<LEXEME \"C\" 64 63>"));
         assert!(

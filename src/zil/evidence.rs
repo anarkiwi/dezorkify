@@ -188,6 +188,18 @@ impl<'a> Evidence<'a> {
             if selected != site.original.as_ref() {
                 *counts.entry("changed").or_default() += 1;
             }
+            let authority = selected.map(|_| {
+                if self.overrides.contains_key(&address) {
+                    "override"
+                } else if site.proven && site.candidate.is_some() {
+                    "mlir"
+                } else {
+                    "fallback"
+                }
+            });
+            if let Some(key) = authority {
+                *counts.entry(key).or_default() += 1;
+            }
             let selected = selected.map(|text| {
                 forms
                     .iter()
@@ -197,7 +209,7 @@ impl<'a> Evidence<'a> {
             sites.push(json!({
                 "address": address, "word": site.init.word, "role": site.init.role,
                 "sources": site.init.sources, "reasons": site.init.reasons,
-                "needs": site.needs, "status": status,
+                "needs": site.needs, "status": status, "authority":authority,
                 "original": site.original, "candidate": site.candidate,
                 "forms": forms, "selected": selected
             }));

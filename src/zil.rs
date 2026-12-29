@@ -122,7 +122,7 @@ impl<'a> Symbols<'a> {
         Ok(Self {
             found,
             code,
-            string_bounds: recovery::string_bounds(story, code, &strings),
+            string_bounds: BTreeSet::new(),
             strings,
             parser: None,
             inform: None,
@@ -323,6 +323,7 @@ impl Writer<'_> {
         plan: &mut planner::Plan,
         line: &Line,
         mut stack: Vec<String>,
+        alternatives: u8,
     ) -> Result<Form, String> {
         use Op::*;
         let ins = line.insn;
@@ -351,6 +352,33 @@ impl Writer<'_> {
                 }
             })
             .collect();
+        if alternatives != 0 && matches!(op, Add | Sub | And | Or | Mul) && args.len() == 2 {
+            // Dropping a physical POP would change subsequent stack accesses.
+            let keep = (0..2)
+                .filter(|&i| {
+                    alternatives & (1 << i) != 0
+                        && match ins.operands()[1 - i] {
+                            Operand::Variable(v) => v != 0,
+                            literal => {
+                                args[1 - i] == (literal.constant().unwrap() as i16).to_string()
+                            }
+                        }
+                })
+                .min_by_key(|&i| args[i].len());
+            if let Some(i) = keep
+                && plan.choose(
+                    ins.pc,
+                    "expression",
+                    serde_json::json!({"mask":alternatives, "operand":i}),
+                    [
+                        ("operation", [1, args[0].len() + args[1].len()]),
+                        ("operand", [0, args[i].len()]),
+                    ],
+                )
+            {
+                return Ok(Form::Expr(args.swap_remove(i)));
+            }
+        }
         if let Some(g) = &self.grammar
             && g.action_table(ins)
             && let Some(index) = args.get_mut(1)
@@ -504,7 +532,12 @@ impl Writer<'_> {
         Ok(Form::Expr(expr))
     }
 
-    fn forms(&self, plan: &mut planner::Plan, r: &Routine) -> Result<Vec<String>, String> {
+    fn forms(
+        &self,
+        plan: &mut planner::Plan,
+        r: &Routine,
+        frame: &crate::facts::Frame,
+    ) -> Result<Vec<String>, String> {
         let mut targets = BTreeSet::new();
         for l in &r.code {
             if l.insn.op == Op::Jump {
@@ -514,76 +547,105 @@ impl Writer<'_> {
                 targets.insert(to);
             }
         }
+        let mut selects = BTreeMap::new();
+        let mut arms = BTreeSet::new();
+        if !frame.irreducible {
+            for &[join, test, yes, no] in &frame.selects {
+                let [consumer, condition, a, b] = [join, test, yes, no]
+                    .map(|pc| r.code.binary_search_by_key(&pc, |l| l.insn.pc).unwrap());
+                let guard = r.code[condition].insn;
+                if !matches!(
+                    guard.op,
+                    Op::Jz | Op::Je | Op::Jl | Op::Jg | Op::Test | Op::TestAttr
+                ) || !matches!(
+                    guard.branch.map(|branch| branch.to),
+                    Some(Target::Address(_))
+                ) || ![a, b]
+                    .iter()
+                    .all(|&i| matches!(r.code[i].insn.op, Op::Push | Op::Loadb | Op::Loadw))
+                    || !r.code[consumer]
+                        .insn
+                        .operands()
+                        .contains(&Operand::Variable(0))
+                {
+                    continue;
+                }
+                if !plan.choose(test,"select",serde_json::json!({"opcode":guard.op.name(),"yes":r.code[a].insn.op.name(),"no":r.code[b].insn.op.name()}),[("retain",[3]),("conditional",[0])]) {continue;}
+                selects.insert(join, [condition, a, b]);
+                arms.extend([yes, no]);
+                plan.selections.insert((r.entry, test), join);
+            }
+        }
         let mut forms: Vec<String> = Vec::new();
         let mut tell: Option<usize> = None;
-        let mut pending: Vec<(usize, String, bool)> = Vec::new();
-        let mut live = None;
+        let mut expressions = BTreeMap::<u32, (usize, String, bool)>::new();
+
         let mut next = r.entry;
         for l in &r.code {
             let ins = l.insn;
-            let reads = ins
-                .operands()
-                .iter()
-                .filter(|&&v| v == Operand::Variable(0))
-                .count()
-                + usize::from(
-                    matches!(ins.op, Op::RetPopped | Op::Pop)
-                        || (ins.op == Op::Pull
-                            && (ins.store.is_none() || ins.operands().is_empty()))
-                        || (matches!(ins.op, Op::Inc | Op::Dec)
-                            && ins.operands()[0].constant() == Some(0)),
-                );
             if targets.contains(&ins.pc) || next != ins.pc {
                 tell = None;
-                pending.clear();
+                expressions.clear();
             }
             next = ins.next;
             let mut stack = Vec::new();
             let mut prefix = String::new();
-            let mut pure = matches!(
-                ins.op,
-                Op::Loadw
-                    | Op::Loadb
-                    | Op::GetProp
-                    | Op::GetPropAddr
-                    | Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Push
-            );
-            if reads > 0 {
-                if reads <= pending.len()
-                    && plan.inline(
+            let site = &frame.sites[&ins.pc];
+            let mut pure = !site.ordered;
+            let reads = site.pops;
+            if let Some(&[condition, a, b]) = selects.get(&ins.pc) {
+                let [test, yes, no] = [condition, a, b].map(|i| std::mem::take(&mut forms[i]));
+                stack.push(format!("<COND ({test} {yes}) (T {no})>"));
+                plan.stack_inputs(1, 1);
+            } else if reads > 0 {
+                let sources = &site.inputs;
+                let connected =
+                    reads == sources.len() && sources.iter().all(|pc| expressions.contains_key(pc));
+                let strategy = if connected {
+                    plan.stack(
                         ins,
                         reads,
-                        pending[pending.len() - reads..].iter().all(|x| x.2),
+                        sources.iter().all(|pc| expressions[pc].2),
                         r.locals.len(),
                     )
-                {
-                    for (i, value, safe) in pending.drain(pending.len() - reads..) {
-                        forms[i] = String::new();
+                } else {
+                    planner::Stack::Constrained
+                };
+                if strategy == planner::Stack::Inline {
+                    plan.stack_inputs(reads, reads);
+                    for pc in sources {
+                        let (i, value, safe) = expressions.remove(pc).unwrap();
+                        forms[i].clear();
                         stack.push(value);
                         pure &= safe;
                     }
                 } else {
-                    // An adjacent push of a variable or literal can be consumed
-                    // even when earlier stack values cross a control-flow join.
+                    let mut linked = 0;
                     if reads > 1 {
                         let mut first = forms.len();
-                        while stack.len() < reads
-                            && let Some(&(i, _, _)) = pending.last()
-                            && r.code[i].insn.op == Op::Push
-                            && r.code[i].insn.operands()[0] != Operand::Variable(0)
+                        for pc in sources
+                            .iter()
+                            .rev()
+                            .take_while(|_| strategy != planner::Stack::Materialize)
                         {
+                            let Some(&(i, _, _)) = expressions.get(pc) else {
+                                break;
+                            };
+                            let source = r.code[i].insn;
+                            if source.op != Op::Push || source.operands()[0] == Operand::Variable(0)
+                            {
+                                break;
+                            }
                             first = i;
                             forms[i].clear();
-                            stack.push(pending.pop().unwrap().1);
+                            stack.push(expressions.remove(pc).unwrap().1);
                         }
                         // ZILF preserves each POP preceding another POP in a
                         // temporary. Reuse slots dead on every outgoing path.
-                        let pops = reads - stack.len();
+                        linked = stack.len();
+                        let pops = reads - linked;
                         if pops > 1 && r.locals.len() + (pops - 1) > 15 {
-                            let mask = live.get_or_insert_with(|| live_locals(r))[first];
+                            let mask = frame.sites[&r.code[first].insn.pc].live;
                             for slot in (1..=r.locals.len())
                                 .filter(|s| mask & (1 << s) == 0)
                                 .take(pops - 1)
@@ -594,7 +656,27 @@ impl Writer<'_> {
                         }
                         stack.reverse();
                     }
-                    pending.clear();
+                    let reason = if strategy == planner::Stack::Materialize {
+                        "selected"
+                    } else if connected {
+                        "effect_order"
+                    } else if site.explicit_stack {
+                        "explicit_frame"
+                    } else if targets.contains(&ins.pc) {
+                        "join"
+                    } else {
+                        "unlinked"
+                    };
+                    if linked < reads {
+                        plan.block(ins, site, "pop", reason, reads - linked);
+                    }
+                    let spills = stack.len() - linked;
+                    if spills > 0 {
+                        plan.block(ins, site, "temporary", "operand_order", spills);
+                        plan.spills += spills;
+                    }
+                    plan.stack_inputs(reads, linked);
+                    expressions.clear();
                     pure = false;
                 }
             }
@@ -605,11 +687,11 @@ impl Writer<'_> {
             {
                 Form::Expr(format!("<BTST 0 .L{v}>"))
             } else {
-                self.form(plan, l, stack)?
+                self.form(plan, l, stack, site.alternatives)?
             };
             let value = match value {
                 Form::Tell(part) => {
-                    pending.clear();
+                    expressions.clear();
                     let index = *tell.get_or_insert(forms.len());
                     if index == forms.len() {
                         forms.push("<TELL".into());
@@ -633,12 +715,49 @@ impl Writer<'_> {
             };
             tell = None;
             let dst = ins.store.or((ins.op == Op::Push).then_some(0));
-            let form = if dst == Some(0) && ins.branch.is_none() {
+            let form = if arms.contains(&ins.pc) {
+                expressions.clear();
+                value
+            } else if dst == Some(0)
+                && ins.branch.is_some()
+                && site.unused_result
+                && matches!(ins.op, Op::GetChild | Op::GetSibling)
+                && plan.choose(
+                    ins.pc,
+                    "test",
+                    serde_json::json!({"opcode":ins.op.name()}),
+                    [("retain", [1]), ("predicate", [0])],
+                )
+            {
+                expressions.clear();
+                plan.tests.push((r.entry, ins.pc));
+                value
+            } else if dst == Some(0)
+                && ins.branch.is_none()
+                && site.unused_result
+                && (ins.routine().is_some() || ins.op == Op::Random)
+                && plan.choose(
+                    ins.pc,
+                    if ins.op == Op::Random {
+                        "effect"
+                    } else {
+                        "call"
+                    },
+                    serde_json::json!({"opcode":ins.op.name()}),
+                    [("retain", [1]), ("discard", [0])],
+                )
+            {
+                expressions.clear();
+                if ins.routine().is_some() {
+                    plan.discard(ins.pc);
+                }
+                value
+            } else if dst == Some(0) && ins.branch.is_none() {
                 let result = assign(0, &value);
-                pending.push((forms.len(), value, pure));
+                expressions.insert(ins.pc, (forms.len(), value, pure));
                 result
             } else {
-                pending.clear();
+                expressions.clear();
                 if dst == Some(0) {
                     // PUSH itself is true. VALUE 0 peeks at the stored result.
                     format!("<PROG () <PUSH {value}> <VALUE 0>>")
@@ -656,56 +775,37 @@ impl Writer<'_> {
             };
             forms.push(form)
         }
+        for (line, form) in r.code.iter().zip(&forms) {
+            let ins = line.insn;
+            if (ins.store == Some(0) || ins.op == Op::Push)
+                && (form.starts_with("<PUSH ") || form.starts_with("<PROG () <PUSH "))
+            {
+                let site = &frame.sites[&ins.pc];
+                let kind = if ins.routine().is_some() {
+                    "call"
+                } else if ins.op == Op::Random {
+                    "effect"
+                } else if ins.branch.is_some() {
+                    "test"
+                } else {
+                    "push"
+                };
+                let reason = if site.unused_result {
+                    "selected"
+                } else if site.required {
+                    "stack_demand"
+                } else if site.explicit_stack {
+                    "explicit_frame"
+                } else if !site.users.is_empty() {
+                    "ssa_use"
+                } else {
+                    "no_rule"
+                };
+                plan.block(ins, site, kind, reason, 1);
+            }
+        }
         Ok(forms)
     }
-}
-
-// Bit i is set when local i may be read before its next definition.
-fn live_locals(r: &Routine) -> Vec<u16> {
-    let mut live = vec![0u16; r.code.len()];
-    let mut defs = vec![0u16; r.code.len()];
-    let mut predecessors = vec![Vec::new(); r.code.len()];
-    for (i, line) in r.code.iter().enumerate() {
-        let ins = line.insn;
-        for &op in ins.operands() {
-            if let Operand::Variable(v @ 1..=15) = op {
-                live[i] |= 1 << v;
-            }
-        }
-        if let Some(v @ 1..=15) = ins.store {
-            defs[i] |= 1 << v;
-        }
-        if ins.has(flag::G | flag::P) {
-            match ins.operands().first().and_then(|arg| arg.constant()) {
-                Some(v @ 1..=15) => {
-                    if ins.has(flag::G) {
-                        live[i] |= 1 << v;
-                    }
-                    if ins.has(flag::P) {
-                        defs[i] |= 1 << v;
-                    }
-                }
-                None if ins.has(flag::G) => live[i] = u16::MAX,
-                _ => {}
-            }
-        }
-        for &pc in &line.successors {
-            if let Ok(j) = r.code.binary_search_by_key(&pc, |line| line.insn.pc) {
-                predecessors[j].push(i);
-            }
-        }
-    }
-    let mut work: Vec<_> = (0..r.code.len()).collect();
-    while let Some(i) = work.pop() {
-        for &j in &predecessors[i] {
-            let more = live[i] & !defs[j] & !live[j];
-            if more != 0 {
-                live[j] |= more;
-                work.push(j);
-            }
-        }
-    }
-    live
 }
 
 fn arguments(args: &[String]) -> String {
@@ -733,7 +833,15 @@ pub(crate) fn write(
         return Err("disassembly belongs to another story".into());
     }
     let facts = crate::mlir::recover(story, found)?;
-    emit(story, found, experimental_inform, &facts, &BTreeMap::new())
+    emit(
+        story,
+        found,
+        experimental_inform,
+        &facts,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+    )
 }
 
 pub(crate) fn emit(
@@ -742,11 +850,14 @@ pub(crate) fn emit(
     experimental_inform: bool,
     facts: &crate::Facts,
     overrides: &BTreeMap<u32, String>,
+    expressions: &BTreeMap<String, String>,
+    retain: bool,
 ) -> Result<(String, serde_json::Value), String> {
     let mut rows = Vec::new();
     let mut evidence = evidence::Evidence::new(facts, found, overrides)?;
     let mut dictionary = story.dictionary().map_err(|e| e.to_string())?;
     let mut symbols = Symbols::new(story, found)?;
+    symbols.string_bounds = recovery::string_bounds(story, facts, &symbols.strings);
     symbols.types = types::Types::read(symbols.code, facts)?;
     if let Some(mut parser) = v6::parser(story, symbols.code, &dictionary) {
         if let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary) {
@@ -756,9 +867,9 @@ pub(crate) fn emit(
         symbols.parser = Some(parser);
     }
     symbols.experimental_inform = experimental_inform;
-    symbols.inform = inform::Parser::find(story, &symbols, &dictionary);
+    symbols.inform = inform::Parser::find(story, &symbols, &dictionary, facts);
     let grammar = if symbols.parser.is_none() && symbols.inform.is_none() {
-        grammar::find(story, &symbols, &mut dictionary)
+        grammar::find(story, &symbols, &mut dictionary, facts)
     } else {
         None
     };
@@ -823,7 +934,7 @@ pub(crate) fn emit(
     if let Some(g) = &writer.grammar {
         out.push_str(&g.syntax);
     }
-    let mut plan = planner::Plan::default();
+    let mut plan = planner::Plan::new(expressions, retain);
     let mut shared = 0;
     let lines: BTreeMap<_, _> = symbols
         .code
@@ -834,7 +945,11 @@ pub(crate) fn emit(
         let graph = &facts.flow[&original.address];
         let r = &flow::routine(original, graph, &lines, &mut shared)?;
         let entry = r.entry == found.initial_pc;
-        let (slots, called) = plan.signature(r, &facts.arities, &evidence.arity);
+        let frame = facts
+            .frames
+            .get(&r.address)
+            .ok_or("missing MLIR source frame")?;
+        let (slots, called) = plan.signature(r, &facts.arities, &evidence.arity, frame.checked);
         let callable = entry && called;
         if callable {
             writeln!(
@@ -864,8 +979,24 @@ pub(crate) fn emit(
                 }
             }
         }
-        let (body, mut row) = flow::measure(r, &writer.forms(&mut plan, r)?, graph, &mut plan)
-            .map_err(|e| format!("{name}: {e}"))?;
+        let (body, mut row) = flow::measure(
+            r,
+            &writer.forms(&mut plan, r, frame)?,
+            graph,
+            frame.irreducible,
+            &mut plan,
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+        if row.added_variables > 0 {
+            plan.block(
+                r.code[0].insn,
+                &frame.sites[&r.entry],
+                "temporary",
+                "dispatch",
+                row.added_variables,
+            );
+            plan.spills += row.added_variables;
+        }
         row.variables = r.locals.len();
         row.added_variables += slots - r.locals.len();
         for l in &r.code {
@@ -912,13 +1043,17 @@ pub(crate) fn emit(
     report["types"] = serde_json::json!({
         "literals":counts.into_iter().map(|(k,v)|(format!("{k:?}"),v)).collect::<BTreeMap<_,_>>(),
         "parameters":symbols.types.parameters.len(),
+        "table_parameters":symbols.types.table_parameters.len(),
+        "computed_bases":symbols.types.computed_bases.len(),
+        "string_bounds":symbols.string_bounds.len(),
         "object_vectors":symbols.types.vectors.values().filter(|&&kind|kind==Kind::Object).count(),
     });
     let instructions: usize = rows.iter().map(|r| r.instructions).sum();
     report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions - shared);
     report["coverage"]["shared_instructions"] = serde_json::json!(shared);
     report["roles"] = evidence.report(story, &symbols)?;
-    report["planner"] = plan.report();
+    report["quality_cost"] = serde_json::json!({"stack":rows.iter().map(|r| r.stack_ops).sum::<usize>(), "temporaries":plan.spills,"forms":rows.iter().map(|r|r.forms).sum::<usize>(),"subtrees":null});
+    report["planner"] = plan.report()?;
     Ok((out, report))
 }
 
