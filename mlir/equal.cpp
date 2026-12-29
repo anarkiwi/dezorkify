@@ -105,7 +105,7 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
       versions.push_back({nullptr, block, 0});
     }
     for (Operation &op : *block) {
-      if (isa<Loadb, Loadw, func::CallOp>(op))
+      if (isa<Loadb, Loadw, func::CallOp, Dispatch>(op))
         reads.emplace_back(&op, version);
       if (writes(op)) {
         versions.push_back({&op, nullptr, unsigned(version)});

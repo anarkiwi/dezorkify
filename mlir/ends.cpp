@@ -4,6 +4,8 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "llvm/ADT/BitVector.h"
+#include <set>
 
 using namespace mlir;
 using namespace z;
@@ -202,7 +204,7 @@ public:
   Finder(const Ends::Story &story,
          const llvm::MapVector<Operation *, Access> &accesses);
 
-  void findStarts(ArrayRef<int> records);
+  void findStarts(SmallVectorImpl<int> &records);
   void findLengths();
   void findVectors(SmallVectorImpl<int> &records);
   void findFamilies();
@@ -217,6 +219,7 @@ private:
     return starts.count(start) ? &std::prev(after)->second : nullptr;
   }
   int endBy(const User &user, Limit &limit, int start, Sum table, int width);
+  void findReductions(SmallVectorImpl<int> &records);
 
   const Ends::Story &story;
   /// How far code certainly goes from each start.
@@ -296,9 +299,68 @@ static int entryOf(const User &user) {
   return low + stride;
 }
 
-void Finder::findStarts(ArrayRef<int> records) {
-  for (int start : records)
-    starts[start];
+/// V6 LALR reductions follow the dictionary. A vector can repeat records,
+/// and the following state tables can start at odd byte addresses.
+void Finder::findReductions(SmallVectorImpl<int> &records) {
+  int base = story.dictionaryEnd;
+  if (story.version != 6 || !base || !story.constant(base, 2))
+    return;
+  auto word = [&](int at) {
+    auto value = story.constant(at, 2);
+    return value ? int(uint16_t(*value)) : -1;
+  };
+  std::set<int> indexed;
+  for (const User &user : users)
+    if (isa<Loadw>(user.op) && !user.access.open && user.own.size() == 1 &&
+        user.access.base->low == user.access.base->high &&
+        user.access.index->low != user.access.index->high &&
+        user.own.front() > base)
+      indexed.insert(user.own.front());
+  auto vector =
+      llvm::find_if(indexed, [&](int at) { return word(at) == base; });
+  if (vector == indexed.end())
+    return;
+  int start = *vector, stride = word(start + 2) - base;
+  if ((stride != 10 && stride != 12) || (start - base) % stride)
+    return;
+  for (int at = base; at < start; at += stride) {
+    auto routine = story.constant(at + 2, 2);
+    if (!routine || !story.routine(*routine))
+      return;
+  }
+  llvm::BitVector seen((start - base) / stride);
+  int end = start;
+  for (int at = word(end); at >= base && at < start; at = word(end)) {
+    if ((at - base) % stride)
+      return;
+    seen.set((at - base) / stride);
+    end += 2;
+  }
+  if (!seen.all() || starts.at(start) > end)
+    return;
+  auto states = std::next(vector);
+  if (states == indexed.end())
+    return;
+  int count = word(*states);
+  if (count <= 0 || word(*states + 2 * count) != *states - 4)
+    return;
+  for (int i = 1; i <= count; ++i) {
+    int state = word(*states + 2 * i);
+    if (state < end || state >= *states)
+      return;
+  }
+  for (const User &user : users)
+    if (user.access.open)
+      for (ArrayRef<int> all : {user.own, user.others})
+        for (int at : all)
+          if (base <= at && at < *states + 2 * (count + 1))
+            return;
+  starts[end];
+  for (int at = base; at < start; at += stride)
+    records.push_back(at);
+}
+
+void Finder::findStarts(SmallVectorImpl<int> &records) {
   auto reach = [&](int start, int from, const User &user) {
     int &cover = starts[start];
     cover = std::max(cover, from + widthOf(user.op) * (entryOf(user) + 1));
@@ -317,6 +379,9 @@ void Finder::findStarts(ArrayRef<int> records) {
   }
   for (auto [start, end] : lengths)
     starts[start] = std::max(starts[start], end);
+  findReductions(records);
+  for (int start : records)
+    starts[start];
   // What starts in what is read through another start is a view of its table.
   Table *last = nullptr;
   for (auto [start, cover] : starts) {

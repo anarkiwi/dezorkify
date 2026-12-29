@@ -3915,3 +3915,148 @@ func.func @handler() -> i16 attributes {z.address = 2000 : i32} {
   return %done : i16
 }
 }
+
+// -----
+
+// Two pushes and a pull through a symbolic free count. A second pull reads
+// the older slot. A byte write may overlap the older slot.
+module attributes {z.version = 6 : i32, z.entry = @user_stack} {
+// CHECK-LABEL: func.func @user_stack
+func.func @user_stack() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %stack = arith.constant 512 : i16
+  %a = arith.constant 1000 : i16
+  %b = arith.constant 2000 : i16
+  %n = z.loadb %zero[%zero]
+  %free = arith.addi %n, %two : i16
+  z.storew %a, %stack[%free]
+  %f1 = arith.subi %free, %one : i16
+  z.storew %f1, %stack[%zero]
+  %next = z.loadw %stack[%zero]
+  z.storew %b, %stack[%next]
+  %f2 = arith.subi %next, %one : i16
+  z.storew %f2, %stack[%zero]
+  %before = z.loadw %stack[%zero]
+  %top = arith.addi %before, %one : i16
+  z.storew %top, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2000>]
+  %second = z.loadw %stack[%top]
+  %after = z.loadw %stack[%zero]
+  %older = arith.addi %after, %one : i16
+  z.storew %older, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1000>]
+  %first = z.loadw %stack[%older]
+  // CHECK: z.loadb{{.*}}z.in = [#z.numbers<1000>, #z.numbers<2000>]
+  %byte = z.loadb %first[%second]
+  %four = arith.constant 4 : i16
+  z.storeb %byte, %stack[%four]
+  z.storew %older, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.in = [#z.numbers<512>, #z.range<2 to 257 by 1>]}
+  %unknown = z.loadw %stack[%older]
+  return %unknown : i16
+}
+}
+
+// -----
+
+// Both zero and -32768 address the header in the 16-bit ring.
+module attributes {z.version = 6 : i32, z.entry = @wrapped_pull} {
+// CHECK-LABEL: func.func @wrapped_pull
+func.func @wrapped_pull() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %stack = arith.constant 512 : i16
+  %p = arith.constant 1000 : i16
+  %free = z.loadw %stack[%zero]
+  z.storew %p, %stack[%free]
+  %less = arith.subi %free, %one : i16
+  z.storew %less, %stack[%zero]
+  %n = z.loadw %stack[%zero]
+  %index = arith.addi %n, %one : i16
+  z.storew %index, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<-32768, 0, 1000>]
+  %value = z.loadw %stack[%index]
+  return %value : i16
+}
+}
+
+// -----
+
+// A reduction consumes two values passed on its caller's user stack.
+module attributes {z.version = 6 : i32, z.entry = @push_two} {
+// CHECK-LABEL: func.func @push_two
+func.func @push_two() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %stack = arith.constant 512 : i16
+  %a = arith.constant 1000 : i16
+  %b = arith.constant 2000 : i16
+  %fn = arith.constant 100 : i16
+  %n = z.loadb %zero[%one]
+  %free = arith.addi %n, %two : i16
+  z.storew %a, %stack[%free]
+  %second = arith.subi %free, %one : i16
+  z.storew %second, %stack[%zero]
+  z.storew %b, %stack[%second]
+  %last = arith.subi %second, %one : i16
+  z.storew %last, %stack[%zero]
+  // CHECK: z.dispatch{{.*}} [@pop_two] complete {{.*}}z.out = [#z.numbers<1000>]
+  %result = z.dispatch %fn() []
+  return %result : i16
+}
+// CHECK-LABEL: func.func @pop_two
+func.func @pop_two() -> i16 attributes {z.address = 400 : i32} {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %stack = arith.constant 512 : i16
+  %free = z.loadw %stack[%zero]
+  %top = arith.addi %free, %one : i16
+  z.storew %top, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2000>]
+  %b = z.loadw %stack[%top]
+  %after = z.loadw %stack[%zero]
+  %next = arith.addi %after, %one : i16
+  z.storew %next, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<1000>]
+  %a = z.loadw %stack[%next]
+  return %a : i16
+}
+}
+
+// -----
+
+// A second call with a byte overwrite invalidates the incoming word.
+module attributes {z.version = 6 : i32, z.entry = @mixed} {
+func.func @mixed() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %stack = arith.constant 512 : i16
+  %p = arith.constant 1000 : i16
+  %n = z.loadb %zero[%zero]
+  %slot = arith.addi %n, %one : i16
+  z.storew %p, %stack[%slot]
+  z.storew %n, %stack[%zero]
+  %first = func.call @pull() : () -> i16
+  z.storew %p, %stack[%slot]
+  z.storeb %zero, %stack[%two]
+  z.storew %n, %stack[%zero]
+  %second = func.call @pull() : () -> i16
+  return %second : i16
+}
+// CHECK-LABEL: func.func @pull
+func.func @pull() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %stack = arith.constant 512 : i16
+  %free = z.loadw %stack[%zero]
+  %top = arith.addi %free, %one : i16
+  z.storew %top, %stack[%zero]
+  // CHECK: z.loadw{{.*}}z.in = [#z.numbers<512>, unit]}
+  %v = z.loadw %stack[%top]
+  return %v : i16
+}
+}
