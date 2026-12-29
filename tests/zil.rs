@@ -598,3 +598,20 @@ fn stack_temporaries_respect_live_locals_across_branches() {
     assert_eq!(zap::play(&bytes, ""), "-25");
     assert_eq!(zap::play(&rebuild(&bytes, 3), ""), "-25");
 }
+
+#[test]
+fn loop_carried_table_address() {
+    let original = compile(
+        r#"<VERSION 5>
+<CONSTANT DATA <TABLE 19 27 0>>
+<ROUTINE GO () <SHOW> <QUIT>>
+<ROUTINE SHOW ("AUX" TAB)
+  <SET TAB ,DATA>
+  <REPEAT ()
+    <COND (<ZERO? <GET .TAB 0>> <RETURN>)>
+    <TELL N <GET .TAB 0>>
+    <SET TAB <+ .TAB 2>>>>"#,
+        5,
+    );
+    assert_eq!(zap::play(&rebuild(&original, 5), ""), "1927");
+}

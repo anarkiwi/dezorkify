@@ -279,6 +279,7 @@ pub(super) fn tables(
     );
     let mut words = BTreeSet::new();
     let mut byte_indexed = BTreeSet::new();
+    let mut text_tables = BTreeSet::new();
     for line in found.code.iter().flat_map(|r| &r.code) {
         let ins = line.insn;
         for (i, &op) in ins.operands().iter().enumerate() {
@@ -300,7 +301,12 @@ pub(super) fn tables(
                 };
                 (*actual == Kind::Table).then_some(access)
             });
-            if !address_operand(ins.op, i) && access.is_none() {
+            // SSA can establish a table base through a loop-carried local.
+            let stored_base = ins.op == Op::Store
+                && i == 1
+                && matches!(op, Operand::Large(_))
+                && found.types.literals.get(&(ins.pc, i)) == Some(&Kind::Table);
+            if !address_operand(ins.op, i) && access.is_none() && !stored_base {
                 continue;
             }
             let at = match op {
@@ -313,6 +319,12 @@ pub(super) fn tables(
             let at = u32::from(at);
             if in_data(&at) {
                 bounds.insert(at);
+                if line
+                    .call
+                    .is_some_and(|target| found.types.text_parameters.contains(&(target, i)))
+                {
+                    text_tables.insert(at);
+                }
                 if access == Some(TableUse::Byte) {
                     byte_indexed.insert(at);
                 }
@@ -350,7 +362,6 @@ pub(super) fn tables(
             }
         }
     }
-    let mut text_tables = BTreeSet::new();
     for &v in &uses.text_tables {
         if u32::from(v) - 16 < used {
             let base = memory.word(layout.globals + 2 * (u32::from(v) - 16))?;

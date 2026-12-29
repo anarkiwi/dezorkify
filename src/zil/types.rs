@@ -41,6 +41,7 @@ pub(super) enum TableUse {
 pub(super) struct Types {
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
+    pub text_parameters: BTreeSet<(u32, usize)>,
     pub table_parameters: BTreeMap<(u32, usize), TableUse>,
     pub parameters: BTreeMap<(u32, usize), Kind>,
     pub literals: BTreeMap<(u32, usize), Kind>,
@@ -113,6 +114,12 @@ impl Types {
                         ),
                         kind,
                     );
+                }
+                "text-elements" if kind == Kind::Text => {
+                    result.text_parameters.insert((
+                        *id,
+                        usize::try_from(*index).map_err(|_| "invalid text parameter")?,
+                    ));
                 }
                 "byte-base" | "word-base" | "table-base" if kind == Kind::Table => {
                     let access = match space.as_str() {
@@ -316,6 +323,13 @@ mod tests {
             ]
             .into()
         );
+    }
+
+    #[test]
+    fn text_elements_flow_from_indexed_words_to_table_parameters() {
+        let reader = routine(64, &[0x6f, 1, 2, 0, 0xad, 0, 0xb0]);
+        let t = infer(&[reader]);
+        assert_eq!(t.text_parameters, [(64, 1)].into());
     }
 
     #[test]

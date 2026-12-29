@@ -287,6 +287,9 @@ public:
                              : reads == ReadWord ? "word-base"
                                                  : "table-base";
           emit(access, at.getInt(), index + 1, Table);
+          unsigned elements = (mask >> WordShift) & Scalar;
+          if (reads == ReadWord && (elements & Address) == Text)
+            emit("text-elements", at.getInt(), index + 1, Text);
         }
     DenseMap<Value, SmallVector<unsigned, 1>> saved;
     module.walk([&](z::Set set) {
