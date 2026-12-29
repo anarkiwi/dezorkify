@@ -1,4 +1,4 @@
-"""Inspect writer decisions or test initializer substitutions against native replay."""
+"""Inspect writer decisions and test initializer or expression choices against replay."""
 
 import argparse
 from collections import Counter, defaultdict, deque
@@ -11,6 +11,7 @@ from stoneburner import digest, encode
 from stoneburner_mlir import Alternative, Rejected, discover_facts, refine
 from tqdm import tqdm
 
+from tools.expressions import ExpressionSearch
 from tools.study import Campaign, read
 
 
@@ -46,7 +47,7 @@ def decisions(metrics):
     for index, choice in enumerate(metrics["planner"]["choices"]):
         chosen = choice["selected"]
         costs = choice["alternatives"]
-        if costs[chosen] != min(costs.values()):
+        if "key" not in choice and costs[chosen] != min(costs.values()):
             raise ValueError("nonminimal writer choice")
         yield choice["kind"], f'{choice["pc"]}/{index}', choice["predicates"], chosen
     for site in metrics["roles"]["sites"]:
@@ -220,13 +221,7 @@ class Experiment(Campaign):
 
     def run(self):
         root = self.args.output
-        root.mkdir(exist_ok=self.args.resume)
-        manifest = root / "protocol.json"
-        self.context["budget"] = self.args.budget
-        self.context["planner"] = digest(Path(__file__).read_bytes())
-        if manifest.exists() and read(manifest) != self.context:
-            raise ValueError("changed experiment inputs")
-        manifest.write_bytes(encode(self.context))
+        self.register(__file__)
         training = self.sample(False)
         if not training:
             raise ValueError("no competing initializer forms")
@@ -256,7 +251,7 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     inspect = modes.add_parser("profile")
     inspect.add_argument("report", type=Path)
-    experiment = modes.add_parser("probe")
+    experiment = argparse.ArgumentParser(add_help=False)
     experiment.add_argument("corpus", type=Path)
     experiment.add_argument("output", type=Path)
     experiment.add_argument("--budget", type=int, required=True)
@@ -267,10 +262,22 @@ def main():
     experiment.add_argument("--resume", action="store_true")
     for mode in (inspect, experiment):
         mode.add_argument("--holdout", nargs="+", required=True)
+    modes.add_parser("probe", parents=[experiment])
+    expressions = modes.add_parser("expressions", parents=[experiment])
+    expressions.add_argument(
+        "--retain-expressions", action="store_true", help="start with physical expressions"
+    )
+    expressions.add_argument(
+        "--with-source", action="store_true", help="measure source subtree differences"
+    )
     args = parser.parse_args()
-    if args.mode == "probe" and min(args.budget, args.jobs, args.ttl) < 1:
+    if args.mode != "profile" and min(args.budget, args.jobs, args.ttl) < 1:
         parser.error("expected positive limits")
-    result = profile(args) if args.mode == "profile" else Experiment(args).run()
+    if args.mode == "profile":
+        result = profile(args)
+    else:
+        campaign = ExpressionSearch if args.mode == "expressions" else Experiment
+        result = campaign(args).run()
     print(json.dumps(result, sort_keys=True))
 
 

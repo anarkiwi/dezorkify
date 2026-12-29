@@ -31,7 +31,10 @@ type Traces = BTreeMap<String, Vec<Value>>;
 #[serde(deny_unknown_fields)]
 struct Emission {
     sha256: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     choices: BTreeMap<u32, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    expressions: BTreeMap<String, String>,
 }
 
 #[derive(Args)]
@@ -42,7 +45,10 @@ pub struct Options {
     /// Keep the source MLIR, solver facts and pass timings alongside replay results.
     #[arg(long)]
     record_mlir: bool,
-    /// Test specific initializer renderings from a story-bound JSON plan.
+    /// Retain optional expression operations for controlled discovery.
+    #[arg(long, requires = "record_mlir")]
+    retain_expressions: bool,
+    /// Test specific initializer and expression renderings from a story-bound JSON plan.
     #[arg(long, requires = "record_mlir")]
     emission_plan: Option<PathBuf>,
     /// Directory of trusted game sources, stories and input scripts.
@@ -228,6 +234,7 @@ fn objects(expected: &[Object], actual: &[Object]) -> Value {
 
 struct Game<'a> {
     choices: BTreeMap<u32, String>,
+    expressions: BTreeMap<String, String>,
     path: &'a Path,
     out: PathBuf,
     story: Story,
@@ -294,9 +301,13 @@ impl Game<'_> {
                 self.options.experimental_inform,
                 &facts,
                 &self.choices,
+                &self.expressions,
+                self.options.retain_expressions,
             ) {
                 Ok(pair) => pair,
-                Err(e) if !self.choices.is_empty() => return Err(e.into()),
+                Err(e) if !self.choices.is_empty() || !self.expressions.is_empty() => {
+                    return Err(e.into());
+                }
                 Err(e) => {
                     report["error"] = json!(e);
                     return Ok(report);
@@ -306,6 +317,7 @@ impl Game<'_> {
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
             )?;
+            report["quality_cost"] = metrics["quality_cost"].clone();
             report["roles"] = metrics["roles"]["counts"].clone();
             if !self.options.stories_only {
                 let originals = files(&self.path.join("source"))?
@@ -336,6 +348,15 @@ impl Game<'_> {
                             report["quality"] = delta;
                         }
                     }
+                }
+                let pairs = comparison["pairs"].as_array().unwrap();
+                if !pairs.is_empty() {
+                    report["quality_cost"]["subtrees"] = json!(
+                        pairs
+                            .iter()
+                            .map(|p| p["different_subtrees"].as_u64().unwrap())
+                            .sum::<u64>()
+                    );
                 }
                 comparison["pairs"] = json!(comparison["pairs"].as_array().unwrap().len());
                 report["source"] = comparison;
@@ -637,12 +658,16 @@ fn measure(
     let input = input(path, name)?;
     let replays = scripts.len() * options.seeds.len();
     let bytes = fs::read(input)?;
+    let mut expressions = BTreeMap::new();
     let mut choices = BTreeMap::new();
     if let Some(plan) = emission {
-        if plan.sha256 != hex(&Sha256::digest(&bytes)) || plan.choices.is_empty() {
+        if plan.sha256 != hex(&Sha256::digest(&bytes))
+            || (plan.choices.is_empty() && plan.expressions.is_empty())
+        {
             return Err("invalid emission plan or story digest".into());
         }
         choices.clone_from(&plan.choices);
+        expressions.clone_from(&plan.expressions);
     }
     let story = match Story::new(bytes) {
         Err(e) if options.stories_only && emission.is_none() => {
@@ -665,6 +690,7 @@ fn measure(
     original.traces.retain(|key, _| !failures.contains_key(key));
     let game = Game {
         choices,
+        expressions,
         path,
         out,
         story,
@@ -810,6 +836,9 @@ pub fn run(options: &Options) -> Result<bool> {
     }
     let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"benchmark":benchmark});
     report["pipeline"] = json!({"prefix":options.prefix(),"recovery":crate::mlir::RECOVERY});
+    if options.retain_expressions {
+        report["retain_expressions"] = json!(true);
+    }
     if !plans.is_empty() {
         report["emission_plan"] = json!(plans);
     }

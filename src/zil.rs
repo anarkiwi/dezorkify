@@ -570,6 +570,7 @@ impl Writer<'_> {
                 {
                     continue;
                 }
+                if !plan.choose(test,"select",serde_json::json!({"opcode":guard.op.name(),"yes":r.code[a].insn.op.name(),"no":r.code[b].insn.op.name()}),[("retain",[3]),("conditional",[0])]) {continue;}
                 selects.insert(join, [condition, a, b]);
                 arms.extend([yes, no]);
                 plan.selections.insert((r.entry, test), join);
@@ -598,15 +599,19 @@ impl Writer<'_> {
                 plan.stack_inputs(1, 1);
             } else if reads > 0 {
                 let sources = &site.inputs;
-                if reads == sources.len()
-                    && sources.iter().all(|pc| expressions.contains_key(pc))
-                    && plan.inline(
+                let connected =
+                    reads == sources.len() && sources.iter().all(|pc| expressions.contains_key(pc));
+                let strategy = if connected {
+                    plan.stack(
                         ins,
                         reads,
                         sources.iter().all(|pc| expressions[pc].2),
                         r.locals.len(),
                     )
-                {
+                } else {
+                    planner::Stack::Constrained
+                };
+                if strategy == planner::Stack::Inline {
                     plan.stack_inputs(reads, reads);
                     for pc in sources {
                         let (i, value, safe) = expressions.remove(pc).unwrap();
@@ -618,7 +623,11 @@ impl Writer<'_> {
                     let mut linked = 0;
                     if reads > 1 {
                         let mut first = forms.len();
-                        for pc in sources.iter().rev() {
+                        for pc in sources
+                            .iter()
+                            .rev()
+                            .take_while(|_| strategy != planner::Stack::Materialize)
+                        {
                             let Some(&(i, _, _)) = expressions.get(pc) else {
                                 break;
                             };
@@ -646,6 +655,25 @@ impl Writer<'_> {
                             }
                         }
                         stack.reverse();
+                    }
+                    let reason = if strategy == planner::Stack::Materialize {
+                        "selected"
+                    } else if connected {
+                        "effect_order"
+                    } else if site.explicit_stack {
+                        "explicit_frame"
+                    } else if targets.contains(&ins.pc) {
+                        "join"
+                    } else {
+                        "unlinked"
+                    };
+                    if linked < reads {
+                        plan.block(ins, site, "pop", reason, reads - linked);
+                    }
+                    let spills = stack.len() - linked;
+                    if spills > 0 {
+                        plan.block(ins, site, "temporary", "operand_order", spills);
+                        plan.spills += spills;
                     }
                     plan.stack_inputs(reads, linked);
                     expressions.clear();
@@ -694,6 +722,12 @@ impl Writer<'_> {
                 && ins.branch.is_some()
                 && site.unused_result
                 && matches!(ins.op, Op::GetChild | Op::GetSibling)
+                && plan.choose(
+                    ins.pc,
+                    "test",
+                    serde_json::json!({"opcode":ins.op.name()}),
+                    [("retain", [1]), ("predicate", [0])],
+                )
             {
                 expressions.clear();
                 plan.tests.push((r.entry, ins.pc));
@@ -701,10 +735,22 @@ impl Writer<'_> {
             } else if dst == Some(0)
                 && ins.branch.is_none()
                 && site.unused_result
-                && ins.routine().is_some()
+                && (ins.routine().is_some() || ins.op == Op::Random)
+                && plan.choose(
+                    ins.pc,
+                    if ins.op == Op::Random {
+                        "effect"
+                    } else {
+                        "call"
+                    },
+                    serde_json::json!({"opcode":ins.op.name()}),
+                    [("retain", [1]), ("discard", [0])],
+                )
             {
                 expressions.clear();
-                plan.discard(ins.pc);
+                if ins.routine().is_some() {
+                    plan.discard(ins.pc);
+                }
                 value
             } else if dst == Some(0) && ins.branch.is_none() {
                 let result = assign(0, &value);
@@ -728,6 +774,35 @@ impl Writer<'_> {
                 }
             };
             forms.push(form)
+        }
+        for (line, form) in r.code.iter().zip(&forms) {
+            let ins = line.insn;
+            if (ins.store == Some(0) || ins.op == Op::Push)
+                && (form.starts_with("<PUSH ") || form.starts_with("<PROG () <PUSH "))
+            {
+                let site = &frame.sites[&ins.pc];
+                let kind = if ins.routine().is_some() {
+                    "call"
+                } else if ins.op == Op::Random {
+                    "effect"
+                } else if ins.branch.is_some() {
+                    "test"
+                } else {
+                    "push"
+                };
+                let reason = if site.unused_result {
+                    "selected"
+                } else if site.required {
+                    "stack_demand"
+                } else if site.explicit_stack {
+                    "explicit_frame"
+                } else if !site.users.is_empty() {
+                    "ssa_use"
+                } else {
+                    "no_rule"
+                };
+                plan.block(ins, site, kind, reason, 1);
+            }
         }
         Ok(forms)
     }
@@ -758,7 +833,15 @@ pub(crate) fn write(
         return Err("disassembly belongs to another story".into());
     }
     let facts = crate::mlir::recover(story, found)?;
-    emit(story, found, experimental_inform, &facts, &BTreeMap::new())
+    emit(
+        story,
+        found,
+        experimental_inform,
+        &facts,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+    )
 }
 
 pub(crate) fn emit(
@@ -767,6 +850,8 @@ pub(crate) fn emit(
     experimental_inform: bool,
     facts: &crate::Facts,
     overrides: &BTreeMap<u32, String>,
+    expressions: &BTreeMap<String, String>,
+    retain: bool,
 ) -> Result<(String, serde_json::Value), String> {
     let mut rows = Vec::new();
     let mut evidence = evidence::Evidence::new(facts, found, overrides)?;
@@ -849,7 +934,7 @@ pub(crate) fn emit(
     if let Some(g) = &writer.grammar {
         out.push_str(&g.syntax);
     }
-    let mut plan = planner::Plan::default();
+    let mut plan = planner::Plan::new(expressions, retain);
     let mut shared = 0;
     let lines: BTreeMap<_, _> = symbols
         .code
@@ -902,6 +987,16 @@ pub(crate) fn emit(
             &mut plan,
         )
         .map_err(|e| format!("{name}: {e}"))?;
+        if row.added_variables > 0 {
+            plan.block(
+                r.code[0].insn,
+                &frame.sites[&r.entry],
+                "temporary",
+                "dispatch",
+                row.added_variables,
+            );
+            plan.spills += row.added_variables;
+        }
         row.variables = r.locals.len();
         row.added_variables += slots - r.locals.len();
         for l in &r.code {
@@ -957,7 +1052,8 @@ pub(crate) fn emit(
     report["coverage"] = metrics::coverage(story, &symbols, &tree, instructions - shared);
     report["coverage"]["shared_instructions"] = serde_json::json!(shared);
     report["roles"] = evidence.report(story, &symbols)?;
-    report["planner"] = plan.report();
+    report["quality_cost"] = serde_json::json!({"stack":rows.iter().map(|r| r.stack_ops).sum::<usize>(), "temporaries":plan.spills,"forms":rows.iter().map(|r|r.forms).sum::<usize>(),"subtrees":null});
+    report["planner"] = plan.report()?;
     Ok((out, report))
 }
 

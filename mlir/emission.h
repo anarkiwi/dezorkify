@@ -14,7 +14,8 @@ struct SourceFrame {
   struct Site {
     unsigned live = 0, writes = 0, pops = 0, alternatives = 0;
     bool pushes = false;
-    llvm::SmallVector<unsigned, 2> inputs;
+    llvm::SmallVector<unsigned, 2> inputs, users;
+    bool required = false, explicitStack = false;
     bool demanded = true, ordered = false, unusedResult = false;
   };
   llvm::MapVector<unsigned, Site> sites;
@@ -81,6 +82,7 @@ struct SourceFrame {
       auto &site = it->second;
       if (inserted) {
         unsigned i = 5 * (sites.size() - 1);
+        site.explicitStack = explicitFrame;
         site.live = explicitFrame ? 0xffff : slots[i];
         site.writes = slots[i + 1];
         site.demanded = slots[i + 2];
@@ -88,9 +90,15 @@ struct SourceFrame {
         site.pushes = slots[i + 4];
       }
       for (auto &op : block.without_terminator()) {
+        if (site.pushes)
+          for (auto *user : op.getUsers())
+            if (auto loc = dyn_cast<FileLineColLoc>(user->getLoc()))
+              if (!llvm::is_contained(site.users, loc.getLine()))
+                site.users.push_back(loc.getLine());
         site.alternatives |= equals.alternatives(&op);
         site.ordered |= writes(op) || isa<Div, Rem>(op);
-        if (isa<func::CallOp, Dispatch>(op) && op.use_empty() && !explicitFrame)
+        if (isa<func::CallOp, Dispatch, RandomOp>(op) && op.use_empty() &&
+            !explicitFrame)
           site.unusedResult = true;
         if (!explicitFrame && isa<Child, Sibling>(op) && op.hasOneUse()) {
           auto cmp = dyn_cast<arith::CmpIOp>(*op.getUsers().begin());
@@ -127,9 +135,10 @@ struct SourceFrame {
       auto &site = sites[row[0]];
       for (auto next : ArrayRef<unsigned>(row).drop_front(2)) {
         predecessors[next].push_back(row[0]);
-        if (sites[next].demanded)
-          site.unusedResult = false;
+        site.required |= sites[next].demanded;
       }
+      site.unusedResult &= !site.required;
+      llvm::sort(site.users);
       if (site.live)
         work.insert(row[0]);
     }

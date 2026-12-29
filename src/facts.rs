@@ -397,6 +397,9 @@ pub(crate) struct FrameSite {
     pub pops: usize,
     pub alternatives: u8,
     pub inputs: Vec<u32>,
+    pub required: bool,
+    pub explicit_stack: bool,
+    pub users: Vec<u32>,
 }
 
 pub(crate) struct Frame {

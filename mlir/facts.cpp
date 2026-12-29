@@ -514,6 +514,12 @@ void Writer::write(json::OStream &to) {
                     for (auto input : site.inputs)
                       to.value(input);
                   });
+                  to.value(site.required);
+                  to.value(site.explicitStack);
+                  to.array([&] {
+                    for (auto user : site.users)
+                      to.value(user);
+                  });
                 });
             });
             to.attributeArray("load_bases", [&] {

@@ -87,3 +87,85 @@ def test_profile_and_search(experiment, tmp_path):
             "profiles"
         ]
     ) == {"addresses"}
+
+
+@pytest.fixture(name="calls")
+def fixture_calls(tmp_path):
+    corpus = tmp_path / "calls"
+    for name, number in (("train", 8), ("held", 6), ("plain", 4)):
+        folder = corpus / name
+        folder.mkdir(parents=True)
+        source = tmp_path / f"{name}.inf"
+        code = """
+            Global flag;
+            [ Effect; print "done "; return 9; ];
+            [ Main;
+                @call_1s Effect -> sp;
+                @jz flag ?show;
+                @print_num 7;
+                .show;
+                @print_num sp;
+                @call_1s Effect -> sp;
+        """
+        if name == "plain":
+            code = "[ Main;"
+        source.write_text(
+            "Object Token \"token\" with name 'token';\n"
+            + code
+            + f" @print_num {number}; @quit; ];"
+        )
+        subprocess.run(
+            ["inform6", "-w", "-~S", "-v5", source, folder / "input.z5"],
+            check=True,
+            capture_output=True,
+        )
+    (corpus / "start.txt").write_text("")
+    return corpus
+
+
+def test_expression_search(calls, tmp_path):
+    out = tmp_path / "search"
+    args = ("expressions", calls, out, "--budget=2", "--seeds=1", "--holdout", "held")
+    result = invoke("plan", *args, "--retain-expressions")
+    development = result["development"]
+    assert development["titles"]["plain"]["result"] == "no_alternative"
+    assert {row["title"] for row in development["probes"]} == {"train"}
+    assert any(row["reason"] == "stack_demand" for row in development["blocked"])
+    for split, title in (("development", "train"), ("confirmation", "held")):
+        record = result[split]["titles"][title]
+        assert record["result"] == "improved"
+        assert record["before"]["stack"] - record["after"]["stack"] == 1
+        assert set(record["edits"].values()) == {"discard"}
+    assert result["rules"] == json.loads((out / "rules.json").read_bytes())
+    assert result == json.loads((out / "result.json").read_bytes())
+    reports = set(out.rglob("report.json"))
+    assert invoke("plan", *args, "--retain-expressions", "--resume") == result
+    assert set(out.rglob("report.json")) == reports
+    with pytest.raises(subprocess.CalledProcessError):
+        invoke("plan", *args, "--resume")
+
+
+def test_demanded_call_override(calls, tmp_path):
+    control = tmp_path / "control"
+    command = ["dezorkify", "roundtrip", calls, "--record-mlir", "--stories-only", "--seeds=1"]
+    subprocess.run([*command, control], check=True)
+    game = json.loads((control / "report.json").read_bytes())["games"]["train"]
+    assert game["exact"]
+    planner = json.loads((control / "train/recovered/metrics.json").read_bytes())["planner"]
+    live = next(
+        row
+        for row in planner["blocked"]
+        if row["kind"] == "call" and row["reason"] == "stack_demand"
+    )
+    assert live["stack_demand"]
+    key = f'{live["entry"]}/{live["pc"]}/call'
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        json.dumps({"train": {"sha256": game["sha256"], "expressions": {key: "discard"}}})
+    )
+    trial = tmp_path / "trial"
+    rejected = subprocess.run(
+        [*command, trial, "--emission-plan", plan], check=False, capture_output=True
+    )
+    assert rejected.returncode and b"unavailable expression" in rejected.stderr
+    assert not (trial / "train/recovered/recovered.zil").exists()

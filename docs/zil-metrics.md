@@ -77,3 +77,21 @@ For paired routines, `different_subtrees` counts the unmatched subtrees on both 
 Keep the previous build directories alongside the baseline report. With `--baseline`, the runner reads each corresponding `source.json` when present. The build's `quality` summary reports stable, lost and gained pair counts, signed totals in `delta` and a count of changed pairs. The new build's `quality.json` lists the changes by routine.
 
 A stable pair has the same original and recovered names, unique as a pair in both reports, with unchanged original measurements. Only stable pairs contribute to deltas. Positive values mean an increase in the measured count. Lost and gained counts include ambiguous pairs. These diagnostics do not affect the replay gate.
+
+### Expression evidence
+
+`quality_cost.stack` sums routine `stack_ops` counts for PUSH and POP forms,
+ignoring quoted strings. `temporaries` counts spill assignments and generated
+dispatch variables. `forms` sums routine form counts. The replay report adds
+`subtrees` when original routines can be paired. A null value means there
+is no source comparison.
+
+`planner.blocked` records retained operations by routine entry, PC, opcode,
+kind, reason and count. Evidence includes successor stack demand, explicit
+frame status, linked producer PCs, ordering constraints, live local mask
+and direct SSA user locations of operations at stack-producing sites.
+Locations include same-instruction users and branch operands. They do not
+trace through block arguments. A selected retention can be reversed using
+the corresponding choice. A demand or ordering constraint needs a proof
+before it can be relaxed. Inspect recurring unlinked operands and missing
+rules when extending the writer.

@@ -297,3 +297,19 @@ fn object_tests_retain_only_results_with_later_consumers() {
         assert_eq!(zap::play(&rebuild(&source), ""), expected);
     }
 }
+
+#[test]
+fn discarded_random_still_advances_the_generator() {
+    let original = game(
+        "go(0)
+        random 65529 -> sp
+        random 100 -> sp
+        print_num sp
+        quit",
+    )
+    .story();
+    let source = recover(original.clone());
+    assert_eq!(source.matches("<RANDOM ").count(), 2, "{source}");
+    assert!(!source.contains("<PUSH <RANDOM"), "{source}");
+    assert_eq!(zap::play(&rebuild(&source), ""), zap::play(&original, ""));
+}

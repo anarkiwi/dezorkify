@@ -24,6 +24,7 @@ pub(super) struct Metrics {
     pub cyclomatic: usize,
     pub cognitive: usize,
     pub depth: usize,
+    pub stack_ops: usize,
     pub forms: usize,
     pub forms_per_instruction: f64,
     pub decisions_per_branch: Option<f64>,
@@ -45,14 +46,19 @@ impl Metrics {
     // A leaf may contain nested expressions and escaped string literals.
     pub fn leaf(&mut self, text: &str) {
         let mut quoted = false;
-        let mut bytes = text.bytes().peekable();
-        while let Some(b) = bytes.next() {
+        let mut chars = text.chars();
+        while let Some(b) = chars.next() {
             match b {
-                b'\\' => {
-                    bytes.next();
+                '\\' => {
+                    chars.next();
                 }
-                b'"' => quoted = !quoted,
-                b'<' if !quoted && bytes.peek() != Some(&b'>') => self.forms += 1,
+                '"' => quoted = !quoted,
+                '<' if !quoted && !chars.as_str().starts_with('>') => {
+                    self.forms += 1;
+                    if chars.as_str().starts_with("PUSH ") || chars.as_str().starts_with("POP>") {
+                        self.stack_ops += 1;
+                    }
+                }
                 _ => (),
             }
         }
@@ -362,6 +368,8 @@ mod tests {
         m.leaf(r#"<TELL "a \"<word>\"" N <+ 4 <F>>> <SET X <>>"#);
         m.finish();
         assert_eq!(m.forms, 4);
+        m.leaf(r#"<TELL "<POP> <PUSH 0>"> <PUSH <POP>>"#);
+        assert_eq!(m.stack_ops, 2);
         assert_eq!(m.forms_per_instruction, 2.);
         assert_eq!(m.decisions_per_branch, Some(0.5));
         assert_eq!(m.cyclomatic, 2);

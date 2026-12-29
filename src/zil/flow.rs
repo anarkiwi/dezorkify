@@ -875,7 +875,7 @@ mod tests {
         let mut chosen = tree(0);
         let mut plan = Plan::default();
         chosen.plan(&graph, &mut plan);
-        let report = plan.report();
+        let report = plan.report().unwrap();
         let best = (0..16).map(|bits| score(tree(bits))).min().unwrap();
         assert_eq!(score(chosen), best);
         assert!(score(tree(0)) > best);

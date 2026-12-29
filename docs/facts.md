@@ -184,7 +184,7 @@ The low bits 1, 2, 4, 8, 16, 32 and 64 denote routine, text, table, number, obje
 
 ## Emission facts
 
-Private format 1.4 adds routine-scoped `frame` rows. Each contains the instruction PC, live local mask, ordering constraint, unneeded stack result flag, stack operand count, equivalent operand mask and stack producer PCs. Producer order runs from the deepest linked value to the top. Bit zero of the equivalent operand mask selects the first operand. An empty list of producers leaves the physical stack intact.
+Private format 1.4 adds routine-scoped `frame` rows. Each contains the instruction PC, live local mask, ordering constraint, unneeded stack result flag, stack operand count, equivalent operand mask, stack producer PCs, successor stack demand, explicit frame flag and distinct direct SSA user PCs for stack-producing sites. Producer order runs from the deepest linked value to the top. Bit zero of the equivalent operand mask selects the first operand. An empty list of producers leaves the physical stack intact.
 
 `checked` bounds the optional slots needed by argument tests. `irreducible` selects loop routing. `load_bases` lists constant word-load bases. `string_bounds` records comparison PC and packed string and routine bases. `checked_loads` records comparison PC, readable limit and load width. The writer validates the addresses against the story layout.
 

@@ -481,8 +481,8 @@ fn source_frames_bind_inputs_to_earlier_producers() {
     let r = &mut file["routines"][0];
     r["flow"] = json!([[100, 100, 101], [101, 100]]);
     r["frame"] = json!([
-        [100, 0, false, false, 0, 0, []],
-        [101, 0, true, false, 1, 0, [100]]
+        [100, 0, false, false, 0, 0, [], false, false, []],
+        [101, 0, true, false, 1, 0, [100], false, false, []]
     ]);
     read(&file).unwrap();
     for (field, value) in [
@@ -491,15 +491,15 @@ fn source_frames_bind_inputs_to_earlier_producers() {
         (
             "frame",
             json!([
-                [100, 0, false, false, 0, 0, []],
-                [101, 0, true, false, 1, 0, [101]]
+                [100, 0, false, false, 0, 0, [], false, false, []],
+                [101, 0, true, false, 1, 0, [101], false, false, []]
             ]),
         ),
         (
             "frame",
             json!([
-                [100, 0, false, false, 0, 0, []],
-                [100, 0, true, false, 0, 0, []]
+                [100, 0, false, false, 0, 0, [], false, false, []],
+                [100, 0, true, false, 0, 0, [], false, false, []]
             ]),
         ),
     ] {

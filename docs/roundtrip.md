@@ -154,3 +154,35 @@ For a manual counterfactual, use `roundtrip --record-mlir --emission-plan choice
 ```
 
 The native evaluator rejects stale hashes, unknown or overlapping sites and unavailable forms. This experimental option permits deliberately wrong relocations. Use it only to measure alternatives. Keep the plan, reports, IR, recovered source and native logs together in a local ignored output directory.
+
+### Searching for simpler expressions
+
+Run an experiment on a trusted corpus with distinct development and held-out titles.
+
+```sh
+python3 -m tools.plan expressions games out/expressions \
+  --holdout lamp clock --budget 12 --jobs 4 --with-source
+```
+
+The default control uses the normal writer. Add `--retain-expressions` to keep
+optional call and random results, branch results, two-arm stack joins and arithmetic
+operations in the control. This tests whether the search can independently
+recover reductions from replay feedback. Ordinary operand inlining stays on.
+Omit `--with-source` for story-only experiments.
+
+Only exact controls enter the search. Each trial changes one decision and
+runs the native regression checks. Among passing trials the planner minimizes
+emitted stack operations, temporary storage, forms and then differing
+subtrees of paired source routines. It verifies combined edits by replay
+and freezes the learned predicates in `rules.json` before opening held-out
+results. Inspect `result.json` for individual probes, joint outcomes,
+confirmation and repeated reasons for retained operations. A limited sample
+can miss improvements. An empty inventory identifies a gap in available
+alternatives and cannot establish optimality.
+
+For a native trial use a title's `expressions` map alongside or in place of
+its initializer `choices` in the emission plan. Copy the decimal
+`entry/pc/kind` key and a named alternative from the same story's
+`planner.choices`. Unknown keys, unsupported alternatives and edits made
+unavailable by another choice fail the trial. The writer accepts no source
+text through this interface.
