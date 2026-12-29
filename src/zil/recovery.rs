@@ -1,4 +1,4 @@
-//! Address-sensitive runtime checks and shared instruction tails.
+//! Address-sensitive runtime checks.
 use crate::{Op, Operand, Routine, Story};
 use std::collections::BTreeSet;
 
@@ -47,43 +47,4 @@ pub(super) fn string_bounds(
         }
     }
     sites
-}
-
-// An inter-routine jump keeps the caller's frame. Include only the target's
-// reachable instructions, without introducing a call or an extra return.
-pub(super) fn shared_tail(r: &Routine, code: &[Routine]) -> Option<Routine> {
-    let last = r.code.last()?.insn.pc;
-    let outside = |pc| pc < r.entry || pc > last;
-    if !r
-        .code
-        .iter()
-        .flat_map(|l| &l.successors)
-        .any(|&pc| outside(pc))
-    {
-        return None;
-    }
-    let mut pending = vec![r.entry];
-    let mut result = r.clone();
-    let mut seen = BTreeSet::new();
-    while let Some(pc) = pending.pop() {
-        if !seen.insert(pc) {
-            continue;
-        }
-        if !outside(pc) {
-            let line = &r.code[r.code.binary_search_by_key(&pc, |l| l.insn.pc).ok()?];
-            pending.extend(&line.successors);
-            continue;
-        }
-        let owner = &code[code
-            .partition_point(|other| other.entry <= pc)
-            .checked_sub(1)?];
-        let line = &owner.code[owner.code.binary_search_by_key(&pc, |l| l.insn.pc).ok()?];
-        pending.extend(&line.successors);
-        result.code.push(line.clone());
-        result
-            .locals
-            .resize(result.locals.len().max(owner.locals.len()), 0);
-    }
-    result.code.sort_unstable_by_key(|l| l.insn.pc);
-    Some(result)
 }

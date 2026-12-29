@@ -2,10 +2,25 @@
 
 Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8, as a Rust library, a Python package and a command line.
 
+## Linux installation
+
+From the checkout, run `cargo install --locked --path .` or `python3 -m pip install .` in a Python 3.12+ virtual environment. Both source builds need Rust.
+
+For `zil` and `roundtrip`, also build the plugin from the matching checkout. On Debian with the LLVM 22 repository enabled, run
+
+```sh
+sudo apt-get install g++ llvm-22-dev libmlir-22-dev mlir-22-tools
+export LLVM=/usr/lib/llvm-22
+export PATH="$LLVM/bin:$PATH"
+mlir/build.sh out/dialect
+export Z_PLUGIN="$PWD/out/dialect/z.so"
+```
+
+See [ZIL setup](docs/zil.md#mlir-setup) for system installation.
+
 ## Usage
 
 ```
-cargo install --path .
 dezorkify info STORY [--json]
 dezorkify disasm STORY [--json | --dot] [--routine=HEX ...] [--no-sweep]
 dezorkify pcode STORY [--routine=HEX ...] [--no-sweep]
@@ -14,6 +29,7 @@ dezorkify idioms STORY FILE [--json]
 dezorkify zap STORY [--facts=FILE] [--built=FILE] [--move-code=N]
 dezorkify zil STORY [--routine=HEX ...] [--no-sweep] [--metrics=FILE [--built=FILE]]
 dezorkify roundtrip CORPUS OUTPUT [--stories-only] [--baseline REPORT] [--jobs N] [--seeds 1,2,3]
+python3 tools/study.py CORPUS OUTPUT --pass cse --depth 2 --budget 2 --holdout TITLE
 dezorkify audit STORY [--json]
 dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]
 dezorkify repeat STORY --line=TEXT ... [--key=N] [--inputs=FILE] [--turns=N] [--json]
@@ -71,7 +87,7 @@ print(deeper.stop == dz.Stop.GOAL)
 
 ## Tests
 
-The tests need `inform6`, `txd`, `dfrotz`, `zilf`, `zapf` and the stories that `tests/stories.toml` pins.
+The tests need the MLIR setup above, `inform6`, `txd`, `dfrotz`, `zilf`, `zapf` and the stories that `tests/stories.toml` pins.
 
 ```
 pip install '.[dev]'
@@ -80,7 +96,7 @@ cargo test --release -- --include-ignored
 pytest -n auto --dist=worksteal
 ```
 
-`docker build --target test .` installs all of these and runs every check but those of the MLIR plugin, which `docker build --target mlir .` runs.
+`docker build --target test .` builds the plugin and runs the regular tests with ZIL recovery enabled. `docker build --target mlir .` runs the dedicated MLIR checks.
 
 ## License
 

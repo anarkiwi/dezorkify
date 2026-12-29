@@ -11,7 +11,7 @@ use std::{
 use thiserror::Error as ThisError;
 
 /// The version of the format that is read. A file with another major version is refused.
-const VERSION: [u32; 2] = [1, 2];
+const VERSION: [u32; 2] = [1, 3];
 /// Variables from this one are globals.
 const FIRST_GLOBAL: u8 = 16;
 const GLOBALS: usize = 256 - FIRST_GLOBAL as usize;
@@ -253,6 +253,9 @@ struct Routine {
     address: Option<u32>,
     /// The address of each instruction, and the facts of its operations.
     code: Vec<Vec<u32>>,
+    #[serde(default)]
+    flow: Vec<Vec<u32>>,
+    arity: Option<usize>,
     #[serde(flatten)]
     others: Others,
 }
@@ -311,6 +314,8 @@ struct File {
     #[serde(default)]
     roles: Vec<Initializer>,
     #[serde(default)]
+    types: Vec<(String, u32, i32, u8)>,
+    #[serde(default)]
     globals: Globals,
     #[serde(flatten)]
     others: Others,
@@ -346,6 +351,9 @@ pub struct Facts {
     pub about: About,
     /// Instruction ranges in file order for routines with operations.
     pub(crate) routines: BTreeMap<Option<u32>, Range<usize>>,
+    pub(crate) types: Vec<(String, u32, i32, u8)>,
+    pub(crate) flow: BTreeMap<Option<u32>, Vec<Vec<u32>>>,
+    pub(crate) arities: BTreeMap<u32, usize>,
     roles: Vec<Initializer>,
     values: Vec<Value>,
     needs: Vec<Arc<Needs>>,
@@ -457,7 +465,26 @@ impl Facts {
 
         let (mut places, mut operations) = (Vec::new(), Vec::new());
         let mut routines = BTreeMap::new();
-        for Routine { address, code, .. } in file.routines {
+        let mut flow = BTreeMap::new();
+        let mut arities = BTreeMap::new();
+        for Routine {
+            address,
+            code,
+            flow: rows,
+            arity,
+            ..
+        } in file.routines
+        {
+            if !rows.is_empty() {
+                check(rows.iter().all(|row| (2..=4).contains(&row.len())), || {
+                    "invalid source control flow".into()
+                })?;
+                flow.insert(address, rows);
+            }
+            if let (Some(target), Some(count)) = (address, arity) {
+                check(count <= 7, || "invalid direct call arity".into())?;
+                arities.insert(target, count);
+            }
             let name = || address.map_or("the start".into(), |a| format!("routine {a:x}"));
             let range = places.len()..places.len() + code.len();
             check(routines.insert(address, range).is_none(), || {
@@ -539,7 +566,10 @@ impl Facts {
         )?;
         let facts = Facts {
             about,
+            types: file.types,
             routines,
+            flow,
+            arities,
             roles,
             values,
             needs,
@@ -610,12 +640,13 @@ impl Facts {
             return Err("facts do not match this lift".into());
         }
         let code = pcode::instructions(found);
-        let mut paths = BTreeMap::new();
-        let mut instruction = |routine: Option<u32>, pc| {
-            let reached = paths
-                .entry(routine)
-                .or_insert_with(|| pcode::reachable(&code, routines[&routine].entry));
-            code.get(&pc).filter(|_| reached.contains(&pc))
+        if routines.keys().ne(self.flow.keys()) {
+            return Err("missing MLIR instruction graph".into());
+        }
+        let instruction = |routine: Option<u32>, pc| {
+            let places = &self.places[self.routines.get(&routine)?.clone()];
+            places.binary_search_by_key(&pc, |p| p.pc).ok()?;
+            code.get(&pc)
         };
         for src in self.roles.iter().flat_map(|init| &init.sources) {
             if !matches!(

@@ -22,6 +22,9 @@ struct Roles {
 
   Roles(mlir::ModuleOp module, mlir::AnalysisManager &manager);
   std::map<unsigned, Word> words;
+  /// Source roles indexed by location, storage and field. A missing index
+  /// on a word table denotes an access with a variable subscript.
+  std::map<std::tuple<llvm::StringRef, unsigned, int>, unsigned> types;
   unsigned needs = 0, conflicts = 0, visits = 0;
 };
 

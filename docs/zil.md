@@ -1,6 +1,19 @@
 # Recovering ZIL
 
-See [initializer roles](facts.md#initializer-roles) for optional MLIR evidence and [paired replay](roundtrip.md#comparing-mlir-recovery) for verification.
+## MLIR setup
+
+The Rust library, both CLI installations and [round-trip tests](roundtrip.md) require LLVM 22 `mlir-opt` on `PATH` and the matching recovery plugin for ZIL. Follow the [Linux installation instructions](../README.md#linux-installation) even when using a prebuilt Python wheel. The wheel omits LLVM and the plugin.
+
+To install the plugin system-wide after building it, run
+
+```sh
+sudo install -D -m 755 out/dialect/z.so /usr/local/lib/dezorkify/z.so
+unset Z_PLUGIN
+```
+
+Recovery uses `Z_PLUGIN` when set. Otherwise it checks `/usr/local/lib/dezorkify/z.so` then `/usr/lib/dezorkify/z.so`. Each invocation runs [the MLIR pipeline](pcode.md#zil-recovery) in a private temporary directory. A missing tool, failed pass or invalid result stops recovery.
+
+## Example
 
 ```sh
 dezorkify zil original.z3 --metrics=quality.json > recovered.zil
@@ -21,11 +34,11 @@ The library entry point is `zil(&story, &disassembly)`. Versions 3, 4, 5, 6 and 
 * Object names use the object number and short name. Declarations preserve numbering. Moves at the beginning of GO restore sibling order where definition order cannot express it. Direction words name exit properties. The writer recognizes direct, message, routine, conditional and door exits. A room with no recognizable exits can be written as an object.
 * The old parser uses preposition, action, preaction and verb tables. The writer locates these through consecutive globals or direct table accesses. The writer recognizes both the compact Infocom tables and the ZILF layout with 255 verb slots. Fixed eight-byte records and variable-length compact records give object counts, prepositions, flags, search options and actions. ZILF prepends lines and numbers actions in declaration order. When those numbers change, translation tables connect recognized parser loads and dispatches to the original action numbers.
 * For version 6 stories with the new parser, the writer restores lexical classes, verb descriptors and counted syntax lines. It follows the LALR state and reduction tables to relocate action lists, goto lists and reduction routines. This depends on recognizing the table layout and direct references to the two indexes.
-* A dominator tree structures forward joins with named PROG exits and backward edges with REPEAT and AGAIN. The algorithm follows [Beyond Relooper](https://www.cs.tufts.edu/~nr/pubs/relooper.pdf). For routines with irreducible loops, a single outer REPEAT routes backward edges to the corresponding named exits. A local variable selects the destination. In an entry point without locals or a routine using all 15 slots, the selector is pushed before AGAIN and popped before the next instruction. Computed jumps remain unsupported.
+* The MLIR dominator tree structures forward joins with named PROG exits and backward edges with REPEAT and AGAIN. The algorithm follows [Beyond Relooper](https://www.cs.tufts.edu/~nr/pubs/relooper.pdf). For routines with irreducible loops, a single outer REPEAT routes backward edges to the corresponding named exits. A local variable selects the destination. In an entry point without locals or a routine using all 15 slots, the selector is pushed before AGAIN and popped before the next instruction. Computed jumps remain unsupported.
 * For recognized Inform layouts in versions 5 and 8, the writer reconstructs the encoded dictionary, grammar and action tables. READ and TOKENISE use the relocated dictionary. Property 3 can point to a mutable list of individual properties, including methods. The writer checks record sizes and bounds before relocating it. The runtime can also depend on physical addresses. Recognized region tests use the start of the rebuilt string pool, and checked reads use the new high-memory boundary.
 * With `--experimental-inform`, a property number passed to a routine that calls a word from that property identifies a potential method. Such properties prefer a known routine when its packed address coincides with a dictionary entry.
 * With `--experimental-inform`, for Inform 7 dispatch, a checked index bounds a vector of packed routines or pointers to consecutive rulebooks. Each rulebook must end in a negative-one word. A shared empty list may precede the vector. The writer preserves the word boundaries of validated arrays even when a global value coincides with an interior byte. A parallel callback table can also contain null entries.
-* Consecutive output instructions in a basic block share a TELL form. Calls and branch targets separate output runs. Adjacent stack producers are nested in their consumers within a block. Multiple producers are folded together when independent. Explicit PUSH and POP preserve other stack uses. Calls through variables use APPLY. The story does not record which locals were arguments, so locals are optional parameters. Direct calls and argument-count tests can require extra slots. Where multiple stack operands would exceed the local limit, the writer can save popped values in locals that are dead on all successor paths.
+* Consecutive output instructions in a basic block share a TELL form. Calls and branch targets separate output runs. Adjacent stack producers are nested in their consumers within a block. Multiple producers are folded together when independent. Explicit PUSH and POP preserve other stack uses. Calls through variables use APPLY. The story does not record which locals were arguments, so locals are optional parameters. MLIR supplies direct call arities. These, [proven indirect calls](facts.md#initializer-roles) and argument-count tests can require extra slots. Where multiple stack operands would exceed the local limit, the writer can save popped values in locals that are dead on all successor paths.
 * A jump into another routine keeps the current frame. The writer includes the reachable target instructions in the caller. A direct call to an undecodable address outside the recovered code appears as numeric APPLY. That address cannot be relocated reliably.
 
 ## Verification and limits

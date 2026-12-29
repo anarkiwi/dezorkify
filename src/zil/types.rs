@@ -1,7 +1,5 @@
-//! Infer each literal's role from its consumers. Call arguments and returns
-//! carry demands towards the definition, never from one caller to another.
-use super::{data, flag};
-use crate::{Insn, Op, Operand, Routine};
+//! Bind the SSA role analysis to source operands and storage locations.
+use crate::Routine;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,78 +30,18 @@ impl Kind {
     }
 }
 
-fn role(ins: Insn, i: usize) -> Kind {
-    use Op::*;
-    if ins.routine_place() == Some(i) {
-        return Kind::Routine;
-    }
-    match (ins.op, i) {
-        (
-            GetParent | GetChild | GetSibling | RemoveObj | PrintObj | TestAttr | SetAttr
-            | ClearAttr | GetProp | GetPropAddr | PutProp | GetNextProp,
-            0,
-        )
-        | (Jin | InsertObj, _) => Kind::Object,
-        (GetProp | GetPropAddr | PutProp | GetNextProp, 1) => Kind::Property,
-        (TestAttr | SetAttr | ClearAttr, 1) => Kind::Attribute,
-        (PrintPaddr, _) => Kind::Text,
-        _ if data::address_operand(ins.op, i) => Kind::Table,
-        (Loadw | Loadb | Storew | Storeb, 1)
-        | (
-            And | Or | Test | Mul | Div | Mod | Not | PrintNum | PrintChar | Random | IncChk
-            | DecChk | Inc | Dec | Jump | CheckArgCount,
-            _,
-        )
-        | (Store | Load | Pull, 0) => Kind::Number,
-        _ => Kind::Unknown,
-    }
-}
-
-type Id = usize;
 #[derive(Default)]
-struct Node {
-    kind: Kind,
-    sources: Vec<Id>,
-}
-
-#[derive(Default)]
-struct Graph(Vec<Node>);
-
-impl Graph {
-    fn new_node(&mut self) -> Id {
-        self.0.push(Node::default());
-        self.0.len() - 1
-    }
-
-    fn copy(&mut self, src: Id, dst: Id) {
-        self.0[dst].sources.push(src);
-        self.0[src].sources.push(dst);
-    }
-
-    fn solve(&mut self) {
-        let mut work: Vec<_> = self
-            .0
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| (n.kind != Kind::Unknown).then_some(i))
-            .collect();
-        while let Some(id) = work.pop() {
-            let kind = self.0[id].kind;
-            for i in 0..self.0[id].sources.len() {
-                let next = self.0[id].sources[i];
-                if self.0[next].kind.merge(kind) {
-                    work.push(next);
-                }
-            }
-        }
-    }
-}
-
 pub(super) struct Types {
+    pub parameters: BTreeMap<(u32, usize), Kind>,
     pub literals: BTreeMap<(u32, usize), Kind>,
     pub globals: Vec<Kind>,
     pub properties: BTreeMap<u16, Kind>,
     pub vectors: BTreeMap<(u16, bool), Kind>,
+    pub methods: BTreeSet<u16>,
+    pub indexed: BTreeSet<u16>,
+    pub text_tables: BTreeSet<u8>,
+    pub object_tables: BTreeSet<u8>,
+    pub dynamic_address: bool,
     fields: BTreeMap<(u16, Option<u16>), Kind>,
 }
 
@@ -120,220 +58,97 @@ impl Types {
     }
 }
 
-pub(super) fn infer(code: &[Routine]) -> Types {
-    use Op::*;
-    let mut graph = Graph::default();
-    graph.0.resize_with(256, Node::default);
-    // Slot zero in the signature represents the result.
-    let signatures: Vec<[Id; 16]> = code
-        .iter()
-        .map(|_| std::array::from_fn(|_| graph.new_node()))
-        .collect();
-    let mut literals = BTreeMap::new();
-    let mut properties = BTreeMap::new();
-    let mut addresses = Vec::new();
-    let mut reads = Vec::new();
-    let mut fields = Vec::new();
-    for (routine, signature) in code.iter().zip(&signatures) {
-        let mut entries = BTreeMap::new();
-        let mut targets = BTreeSet::from([routine.entry]);
-        for line in &routine.code {
-            for &to in &line.successors {
-                if to != line.insn.next {
-                    targets.insert(to);
+impl Types {
+    pub fn read(code: &[Routine], facts: &crate::Facts) -> Result<Self, String> {
+        let mut result = Self {
+            globals: vec![Kind::Unknown; 256],
+            ..Self::default()
+        };
+
+        for (space, id, index, mask) in &facts.types {
+            let kind = match mask {
+                1 => Kind::Routine,
+                2 => Kind::Text,
+                4 => Kind::Table,
+                8 => Kind::Number,
+                16 => Kind::Object,
+                32 => Kind::Property,
+                64 => Kind::Attribute,
+                _ => Kind::Conflict,
+            };
+            let key = u16::try_from(*id);
+            match space.as_str() {
+                "literal" => {
+                    result.literals.insert(
+                        (*id, usize::try_from(*index).map_err(|_| "invalid operand")?),
+                        kind,
+                    );
                 }
+                "parameter" => {
+                    result.parameters.insert(
+                        (
+                            *id,
+                            usize::try_from(*index).map_err(|_| "invalid parameter")?,
+                        ),
+                        kind,
+                    );
+                }
+                "indexed" => {
+                    result
+                        .indexed
+                        .insert(key.map_err(|_| "invalid vector property")?);
+                }
+                "dynamic" => result.dynamic_address = true,
+                "method" => {
+                    result.methods.insert(key.map_err(|_| "invalid method")?);
+                }
+                "elements" if *id < 256 => match kind {
+                    Kind::Object => {
+                        result.object_tables.insert(*id as u8);
+                    }
+                    Kind::Text => {
+                        result.text_tables.insert(*id as u8);
+                    }
+                    _ => {}
+                },
+                "global" if *id < 256 => result.globals[*id as usize] = kind,
+                "property" => {
+                    result
+                        .properties
+                        .insert(key.map_err(|_| "invalid property")?, kind);
+                }
+                "vector" => {
+                    result
+                        .vectors
+                        .insert((key.map_err(|_| "invalid vector")?, *index == 1), kind);
+                }
+                "field" => {
+                    result.fields.insert(
+                        (
+                            key.map_err(|_| "invalid table")?,
+                            u16::try_from(*index).ok(),
+                        ),
+                        kind,
+                    );
+                }
+                _ => return Err(format!("invalid source role {space}")),
             }
         }
-        for pc in targets {
-            entries.insert(pc, std::array::from_fn::<_, 16, _>(|_| graph.new_node()));
-        }
-        for v in 1..16 {
-            graph.copy(signature[v], entries[&routine.entry][v]);
-        }
-        let mut locals = entries[&routine.entry];
-        let mut stack = Vec::new();
-        for line in &routine.code {
+        for line in code.iter().flat_map(|r| &r.code) {
             let ins = line.insn;
-            if let Some(&entry) = entries.get(&ins.pc) {
-                locals = entry;
-                stack.clear();
-                stack.push(entry[0]);
-            }
-            let mut args = [0; 8];
-            for (i, &op) in ins.operands().iter().enumerate() {
-                let id = match op {
-                    Operand::Variable(0) => stack.pop().unwrap_or_else(|| graph.new_node()),
-                    Operand::Variable(v @ 1..=15) => locals[usize::from(v)],
-                    Operand::Variable(v) => usize::from(v),
-                    _ => {
-                        let id = graph.new_node();
-                        literals.insert((ins.pc, i), id);
-                        id
-                    }
-                };
-                args[i] = id;
-                graph.0[id].kind.merge(role(ins, i));
-            }
-            let result = graph.new_node();
-            let mut dst = ins.store;
-            let operands = ins.operands();
-            let first = operands.first().and_then(|x| x.constant());
-            match ins.op {
-                GetParent | GetChild | GetSibling => graph.0[result].kind = Kind::Object,
-                GetNextProp => graph.0[result].kind = Kind::Property,
-                GetProp | PutProp | GetPropAddr => {
-                    if let Some(p) = operands.get(1).and_then(|x| x.constant()) {
-                        if ins.op == GetPropAddr {
-                            addresses.push((result, p));
+            for (i, arg) in ins.operands().iter().enumerate() {
+                if arg.constant().is_some() {
+                    result.literals.entry((ins.pc, i)).or_insert(
+                        if ins.routine_place() == Some(i) {
+                            Kind::Routine
                         } else {
-                            let field = *properties.entry(p).or_insert_with(|| graph.new_node());
-                            if ins.op == GetProp {
-                                graph.copy(field, result);
-                            } else {
-                                graph.0[field].sources.push(args[2]);
-                            }
-                        }
-                    }
-                }
-                Loadw | Loadb | Storew => {
-                    if ins.op != Storew {
-                        reads.push((args[0], result, ins.op == Loadb));
-                    }
-                    if ins.op != Loadb
-                        && let Some(base) = first
-                    {
-                        let offset = operands.get(1).and_then(|x| x.constant());
-                        fields.push((
-                            (base, offset),
-                            if ins.op == Storew { args[2] } else { result },
-                        ));
-                    }
-                }
-                Je => {
-                    if let Some(i) = operands.iter().position(|o| o.constant().is_none()) {
-                        for (j, op) in operands.iter().enumerate() {
-                            if op.constant().is_some() {
-                                graph.0[args[i]].sources.push(args[j]);
-                            }
-                        }
-                    }
-                }
-                Ret => graph.0[signature[0]].sources.push(args[0]),
-                RetPopped | Pop => {
-                    if let Some(v) = stack.pop()
-                        && ins.op == RetPopped
-                    {
-                        graph.0[signature[0]].sources.push(v);
-                    }
-                }
-                Push => {
-                    dst = Some(0);
-                    graph.copy(args[0], result);
-                }
-                Pull if ins.store.is_some() => {
-                    if operands.is_empty()
-                        && let Some(v) = stack.pop()
-                    {
-                        graph.copy(v, result);
-                    }
-                }
-                Load | Store | Pull | Inc | Dec | IncChk | DecChk => {
-                    let var = first.and_then(|v| u8::try_from(v).ok());
-                    if ins.op != Load {
-                        dst = var;
-                    }
-                    match ins.op {
-                        Load => {
-                            if let Some(v) = var {
-                                let src = match v {
-                                    0 => stack.last().copied(),
-                                    1..=15 => Some(locals[usize::from(v)]),
-                                    _ => Some(usize::from(v)),
-                                };
-                                if let Some(src) = src {
-                                    graph.copy(src, result);
-                                }
-                            }
-                        }
-                        Store => graph.copy(args[1], result),
-                        Pull => {
-                            if let Some(v) = stack.pop() {
-                                graph.copy(v, result);
-                            }
-                        }
-                        _ => graph.0[result].kind = Kind::Number,
-                    }
-                    if dst == Some(0) {
-                        stack.pop();
-                    }
-                }
-                _ if ins.has(flag::R0) => {
-                    if let Some(at) = line.call
-                        && let Ok(j) = code.binary_search_by_key(&at, Routine::start)
-                    {
-                        let callee = &signatures[j];
-                        for i in 1..operands.len() {
-                            graph.0[callee[i]].sources.push(args[i]);
-                        }
-                        graph.0[result].sources.push(callee[0]);
-                    }
-                }
-                _ => {}
-            }
-            match dst {
-                Some(0) => stack.push(result),
-                Some(v @ 1..=15) => locals[usize::from(v)] = result,
-                Some(v) => graph.0[usize::from(v)].sources.push(result),
-                None => {}
-            }
-            for to in &line.successors {
-                if let Some(entry) = entries.get(to) {
-                    for v in 1..=routine.locals.len() {
-                        graph.copy(locals[v], entry[v]);
-                    }
-                    if let Some(&top) = stack.last() {
-                        graph.copy(top, entry[0]);
-                    }
+                            Kind::Unknown
+                        },
+                    );
                 }
             }
         }
-    }
-    graph.solve();
-    let mut schema = BTreeMap::<_, Kind>::new();
-    for (key, id) in fields {
-        schema.entry(key).or_default().merge(graph.0[id].kind);
-    }
-    let values: Vec<_> = graph.0.iter().map(|n| n.kind).collect();
-    let mut vectors = BTreeMap::<_, Kind>::new();
-    for byte in [false, true] {
-        for node in &mut graph.0 {
-            node.kind = Kind::Unknown;
-        }
-        for &(base, result, width) in &reads {
-            if width == byte {
-                graph.0[base].kind.merge(values[result]);
-            }
-        }
-        graph.solve();
-        for &(id, p) in &addresses {
-            vectors
-                .entry((p, byte))
-                .or_default()
-                .merge(graph.0[id].kind);
-        }
-    }
-    Types {
-        literals: literals
-            .into_iter()
-            .map(|(k, id)| (k, values[id]))
-            .collect(),
-        globals: values[..256].to_vec(),
-        properties: properties
-            .into_iter()
-            .map(|(k, id)| (k, values[id]))
-            .collect(),
-        vectors,
-        fields: schema,
+        Ok(result)
     }
 }
 
@@ -341,6 +156,17 @@ pub(super) fn infer(code: &[Routine]) -> Types {
 mod tests {
     use super::*;
     use crate::{Basis, Ground, Line, Story};
+    fn infer(code: &[Routine]) -> Types {
+        let mut bytes = vec![0; 512];
+        bytes[0] = 3;
+        bytes[6..8].copy_from_slice(&(code[0].entry as u16).to_be_bytes());
+        let story = Story::new(bytes).unwrap();
+        let mut found = crate::disassemble(&story, &[], false);
+        found.routines = code.to_vec();
+        let facts = crate::mlir::recover(&story, &found).unwrap();
+        Types::read(code, &facts).unwrap()
+    }
+
     fn routine(at: u16, code: &[u8]) -> Routine {
         let mut bytes = vec![0; usize::from(at) + 1];
         bytes[0] = 3;
@@ -380,9 +206,9 @@ mod tests {
             ],
         );
         let mut code = [caller, dispatch];
-        assert_eq!(crate::zil::inform::called_properties(&code), [27].into());
-        code[1].code.remove(0);
-        assert!(crate::zil::inform::called_properties(&code).is_empty());
+        assert_eq!(infer(&code).methods, [27].into());
+        code[1] = routine(128, &[0x4f, 3, 0, 0, 0xe0, 0xbf, 0, 1, 0xb0]);
+        assert!(infer(&code).methods.is_empty());
     }
 
     #[test]
@@ -401,6 +227,15 @@ mod tests {
         assert_eq!(t.literals[&(70, 1)], Kind::Number);
         assert_eq!(t.literals[&(76, 1)], Kind::Conflict);
         assert_eq!(t.literals[&(84, 0)], Kind::Unknown);
+    }
+
+    #[test]
+    fn equal_literals_can_have_different_roles() {
+        let caller = routine(64, &[0xe0, 0x57, 64, 9, 9, 0, 0xb0]);
+        let callee = routine(128, &[0xaa, 1, 0xe6, 0xbf, 2, 0xb0]);
+        let t = infer(&[caller, callee]);
+        assert_eq!(t.literals[&(65, 1)], Kind::Object);
+        assert_eq!(t.literals[&(65, 2)], Kind::Number);
     }
 
     #[test]

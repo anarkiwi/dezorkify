@@ -3,6 +3,7 @@ mod benchmark;
 mod coverage;
 mod relax;
 mod source;
+mod tune;
 use super::{hexadecimal, open, play};
 use crate::{Disassembly, Object, Story, disassemble, zil};
 use clap::Args;
@@ -28,6 +29,12 @@ type Traces = BTreeMap<String, Vec<Value>>;
 
 #[derive(Args)]
 pub struct Options {
+    /// MLIR stages before recovery, in order. Repeat to compose stages.
+    #[arg(long = "pass", value_enum, requires = "record_mlir")]
+    passes: Vec<tune::Stage>,
+    /// Keep the source MLIR, solver facts and pass timings alongside replay results.
+    #[arg(long)]
+    record_mlir: bool,
     /// Directory of trusted game sources, stories and input scripts.
     corpus: PathBuf,
     /// New directory for builds, transcripts and report.json.
@@ -38,12 +45,6 @@ pub struct Options {
     /// Try Inform dispatch inference and text packing.
     #[arg(long)]
     experimental_inform: bool,
-    /// Compare the automatic writer with a separate arm using SHA256.json files.
-    #[arg(long)]
-    facts_dir: Option<PathBuf>,
-    /// Apply proven relocations in the facts arm.
-    #[arg(long, requires = "facts_dir")]
-    apply_facts: bool,
     /// Fail on lost builds or replay regressions relative to this report.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -55,6 +56,16 @@ pub struct Options {
     /// Concurrent games. Each worker runs at most one ZILF compiler.
     #[arg(long, default_value = "1")]
     jobs: NonZeroUsize,
+}
+
+impl Options {
+    fn prefix(&self) -> String {
+        self.passes
+            .iter()
+            .map(|stage| stage.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 fn files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -219,7 +230,6 @@ impl Game<'_> {
     fn build(
         &self,
         arm: &str,
-        paired: Option<(&crate::Facts, &Value)>,
         found: &Disassembly,
         tabs: bool,
         control: &mut Traces,
@@ -251,32 +261,35 @@ impl Game<'_> {
             }
             root
         } else {
-            let (mut text, metrics) = match zil::write(
-                &self.story,
-                found,
-                self.options.experimental_inform,
-                paired.map(|(f, _)| (f, self.options.apply_facts)),
-            ) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    report["error"] = json!(e);
-                    return Ok(report);
-                }
+            let facts = if self.options.record_mlir {
+                crate::mlir::lift(&self.story, found, &dir)?;
+                crate::mlir::optimize(
+                    &dir,
+                    &self.options.prefix(),
+                    Some(Path::new("stage.mlir")),
+                    Some("passes.json"),
+                )?;
+                let stage = dir.join("stage.mlir");
+                report["ir_sha256"] = json!(hex(&Sha256::digest(fs::read(&stage)?)));
+                fs::rename(stage, dir.join("story.mlir"))?;
+                crate::mlir::analyze(&self.story, &dir, true)?
+            } else {
+                crate::mlir::recover(&self.story, found)?
             };
+            report["mlir"] = tune::profile(&facts);
+            let (mut text, metrics) =
+                match zil::emit(&self.story, found, self.options.experimental_inform, &facts) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        report["error"] = json!(e);
+                        return Ok(report);
+                    }
+                };
             fs::write(
                 dir.join("metrics.json"),
                 serde_json::to_vec_pretty(&metrics)?,
             )?;
-            if let Some((_, previous)) = paired {
-                report["roles"] = metrics["roles"]["counts"].clone();
-                let original = self.out.join("recovered/recovered.zil");
-                if original.try_exists()? && fs::read(original)? == text.as_bytes() {
-                    let mut same = previous.clone();
-                    same["roles"] = report["roles"].take();
-                    same["reused"] = json!(true);
-                    return Ok(same);
-                }
-            }
+            report["roles"] = metrics["roles"]["counts"].clone();
             if !self.options.stories_only {
                 let originals = files(&self.path.join("source"))?
                     .into_iter()
@@ -415,28 +428,16 @@ impl Game<'_> {
         game["compiler"] = json!(benchmark::compiler(header));
         game["execution"] = self.paths.report(&found);
         if !self.options.stories_only {
-            game["control"] = self.build("control", None, &found, false, &mut control)?;
+            game["control"] = self.build("control", &found, false, &mut control)?;
         }
         if game["control"]["built"] == false && self.path.join("assisted").exists() {
             game["assisted_control"] =
-                self.build("assisted_control", None, &found, false, &mut control)?;
+                self.build("assisted_control", &found, false, &mut control)?;
         }
-        game["recovered"] = self.build("recovered", None, &found, false, &mut control)?;
-        if let Some(dir) = &self.options.facts_dir {
-            let file = dir.join(format!("{}.json", found.sha256));
-            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let facts = crate::Facts::read(&bytes, &self.story)?;
-            game[FACTS] = self.build(
-                FACTS,
-                Some((&facts, &game["recovered"])),
-                &found,
-                false,
-                &mut control,
-            )?;
-        }
+        game["recovered"] = self.build("recovered", &found, false, &mut control)?;
         if game["recovered"]["built"] == false {
             if game["recovered"]["branch_overflow"] == true {
-                game["relaxed"] = self.build("relaxed", None, &found, false, &mut control)?;
+                game["relaxed"] = self.build("relaxed", &found, false, &mut control)?;
             }
             let hint = self.path.join("routine");
             let tabs = self.path.join("restore-tabs").exists();
@@ -451,7 +452,7 @@ impl Game<'_> {
                     &found
                 };
                 game["assisted_recovered"] =
-                    self.build("assisted_recovered", None, analysis, tabs, &mut control)?;
+                    self.build("assisted_recovered", analysis, tabs, &mut control)?;
             }
         }
         Ok(game)
@@ -465,28 +466,22 @@ const ARMS: &[&str] = &[
     "assisted_recovered",
     "relaxed",
 ];
-const FACTS: &str = "facts_recovered";
 
 fn regressions(old: &Value, new: &Value) -> Vec<String> {
-    compare_arms(old, new, ARMS)
-}
-
-fn compare_arms(old: &Value, new: &Value, arms: &[&str]) -> Vec<String> {
     let mut lost = vec![];
     for (game, before) in old.as_object().unwrap() {
         let after = &new[game];
         if before["archive_error"].is_null() && before["reference"] != after["reference"] {
             lost.push(format!("{game} archive replay changed"));
         }
-        for &key in arms {
-            let arm = if key == FACTS { "recovered" } else { key };
+        for &arm in ARMS {
             let a = &before[arm];
             let b = if arm == "relaxed" && after["recovered"]["built"] == true {
                 &after["recovered"]
-            } else if after[key].is_null() {
-                &after[key.trim_start_matches("assisted_")]
+            } else if after[arm].is_null() {
+                &after[arm.trim_start_matches("assisted_")]
             } else {
-                &after[key]
+                &after[arm]
             };
             if a["routines"].is_number() && b["routines"].is_null() {
                 lost.push(format!("{game} {arm} emission"));
@@ -588,6 +583,17 @@ fn scripts_in(path: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+fn input(path: &Path, name: &str) -> Result<PathBuf> {
+    let inputs: Vec<_> = files(path)?
+        .into_iter()
+        .filter(|p| p.file_stem().is_some_and(|n| n == "input"))
+        .collect();
+    let [input] = inputs.as_slice() else {
+        return Err(format!("{name}: expected one input story").into());
+    };
+    Ok(input.clone())
+}
+
 fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Result<Value> {
     let mut scripts = common.to_vec();
     let local = path.join("scripts");
@@ -605,13 +611,7 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
     let out = options.output.join(name);
     let archive = out.join("archive");
     fs::create_dir_all(&archive)?;
-    let inputs: Vec<_> = files(path)?
-        .into_iter()
-        .filter(|p| p.file_stem().is_some_and(|n| n == "input"))
-        .collect();
-    let [input] = inputs.as_slice() else {
-        return Err(format!("{name}: expected one input story").into());
-    };
+    let input = input(path, name)?;
     let replays = scripts.len() * options.seeds.len();
     let story = match Story::new(fs::read(input)?) {
         Err(e) if options.stories_only => {
@@ -647,7 +647,37 @@ fn measure(name: &str, path: &Path, common: &[PathBuf], options: &Options) -> Re
     }
     result["replays"] = json!(replays);
     result["reference"] = json!(reference);
+    result["exact"] = json!(benchmark::exact(&result));
     Ok(result)
+}
+
+fn run_set(options: &Options, dirs: &[&PathBuf], scripts: &[PathBuf]) -> Result<Value> {
+    let start = Instant::now();
+    let done = AtomicUsize::new(0);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.jobs.get().min(dirs.len()))
+        .build()?;
+    let games = pool.install(|| {
+        dirs.par_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .ok_or("invalid game name")?;
+                let measured =
+                    measure(name, path, scripts, options).map_err(|e| format!("{name}: {e}"))?;
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                eprintln!(
+                    "[{n}/{}] {name} ({:.2} games/min)",
+                    dirs.len(),
+                    60.0 * n as f64 / start.elapsed().as_secs_f64()
+                );
+                Ok::<_, String>((name.to_owned(), measured))
+            })
+            .collect::<std::result::Result<BTreeMap<_, _>, _>>()
+    })?;
+    Ok(Value::Object(games.into_iter().collect()))
 }
 
 pub fn run(options: &Options) -> Result<bool> {
@@ -690,33 +720,8 @@ pub fn run(options: &Options) -> Result<bool> {
         json!({})
     };
     fs::create_dir(&options.output).map_err(|e| format!("{}: {e}", options.output.display()))?;
-    let start = Instant::now();
-    let done = AtomicUsize::new(0);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.jobs.get().min(dirs.len()))
-        .build()?;
-    let games = pool.install(|| {
-        dirs.par_iter()
-            .map(|path| {
-                let name = path
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .ok_or("invalid game name")?;
-                let measured =
-                    measure(name, path, &scripts, options).map_err(|e| format!("{name}: {e}"))?;
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                eprintln!(
-                    "[{n}/{}] {name} ({:.2} games/min)",
-                    dirs.len(),
-                    60.0 * n as f64 / start.elapsed().as_secs_f64()
-                );
-                Ok::<_, String>((name.to_owned(), measured))
-            })
-            .collect::<std::result::Result<BTreeMap<_, _>, _>>()
-    })?;
-    let games = Value::Object(games.into_iter().collect());
-    let benchmark = benchmark::report(&games, &old, "recovered");
+    let games = run_set(options, &dirs, &scripts)?;
+    let benchmark = benchmark::report(&games, &old);
     let mut lost = regressions(&old, &games);
     for name in benchmark["lost"].as_array().unwrap() {
         lost.push(format!("{} lost exact recovery", name.as_str().unwrap()));
@@ -754,22 +759,7 @@ pub fn run(options: &Options) -> Result<bool> {
             json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
     }
     let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"benchmark":benchmark});
-    if options.facts_dir.is_some() {
-        report["apply_facts"] = json!(options.apply_facts);
-        report["facts_benchmark"] = benchmark::report(&games, &games, FACTS);
-        scores[FACTS] = score(&games, total, FACTS);
-        lost.extend(
-            compare_arms(&games, &games, &[FACTS])
-                .into_iter()
-                .map(|r| format!("facts {r}")),
-        );
-        for name in report["facts_benchmark"]["lost"].as_array().unwrap() {
-            lost.push(format!(
-                "{} lost exact recovery with facts",
-                name.as_str().unwrap()
-            ));
-        }
-    }
+    report["pipeline"] = json!({"prefix":options.prefix(),"recovery":crate::mlir::RECOVERY});
     report["games"] = games;
     report["regressions"] = json!(lost);
     report["summary"] = scores;
@@ -882,26 +872,6 @@ mod tests {
         assert_eq!(regressions(&fixed, &patched), ["game recovered build"]);
         let regression = json!({"game":{"recovered":failed,"relaxed":failed}});
         assert_eq!(regressions(&patched, &regression), ["game relaxed build"]);
-    }
-
-    #[test]
-    fn facts_compete_only_with_the_automatic_arm() {
-        let good = json!({"built":true,"routines":1,"runs":{"a":{"pass":true,"objects":{"mismatches":[]}}}});
-        let failed = json!({"built":false});
-        let games = json!({
-            "one":{"replays":1,"recovered":good,"facts_recovered":failed,"relaxed":good},
-            "two":{"replays":1,"recovered":failed,"facts_recovered":good,"assisted_recovered":good},
-            "three":{"replays":1,"recovered":good,"facts_recovered":good}
-        });
-        let result = benchmark::report(&games, &games, FACTS);
-        assert_eq!(result["gained"], json!(["two"]));
-        assert_eq!(result["lost"], json!(["one"]));
-        assert_eq!(result["total"]["exact"], 2);
-        assert_eq!(score(&games, 3, FACTS)["passed"], 2);
-        assert_eq!(
-            compare_arms(&games, &games, &[FACTS]),
-            ["one recovered emission", "one recovered build"]
-        );
     }
 
     #[test]

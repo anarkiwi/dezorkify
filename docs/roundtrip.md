@@ -1,6 +1,6 @@
 # ZIL round-trip regression tests
 
-Use the Rust CLI, GNU coreutils and ZILF 1.10 with ZAPF on PATH. Run only trusted sources. ZILF evaluates compile-time code. Keep the corpus, compiler output, reports and transcripts local. The repository's Docker `test` stage runs a small fixture without downloading the Infocom corpus.
+Set up [LLVM 22 and the recovery plugin](zil.md#mlir-setup) for the CLI. Install GNU coreutils and ZILF 1.10 with ZAPF on `PATH`. Run only trusted sources. ZILF evaluates compile-time code. Keep the corpus, compiler output, reports and transcripts local. The repository's Docker `test` stage runs a small fixture without downloading the Infocom corpus.
 
 ## Run
 
@@ -23,7 +23,7 @@ Each run needs a new output directory outside the corpus. Workers process indepe
 
 ## Read the results
 
-`report.json` contains a corpus fingerprint, settings, per-game results, four summary scores and regressions. For example, to inspect the first parser difference for Zork I, read `games.zork1.recovered.runs["commands:1"]` and compare the indicated stops in `zork1/archive/commands:1.jsonl` and `zork1/recovered/commands:1.jsonl`. Stop zero is startup. Stop one follows the first input line, which may answer a key prompt.
+`report.json` contains a corpus fingerprint, settings, per-game results, summary scores and regressions. For example, to inspect the first parser difference for Zork I, read `games.zork1.recovered.runs["commands:1"]` and compare the indicated stops in `zork1/archive/commands:1.jsonl` and `zork1/recovered/commands:1.jsonl`. Stop zero is startup. Stop one follows the first input line, which may answer a key prompt.
 
 | Result | Meaning |
 | --- | --- |
@@ -111,14 +111,18 @@ Optional files apply only on failure. An `assisted/` directory supplies an alter
 
 The pinned corpus uses routine hints for Enchanter and Planetfall and restored tabs for Zork I. Source compatibility copies repair Zork II's misplaced COND delimiter, Planetfall's truncated object and missing MOVES declaration, Sorcerer's malformed predicate and Trinity's escaped space in a routine name.
 
-## Comparing MLIR recovery
+## Searching pass orders
 
-With the CLI and LLVM 22 tools on PATH and `Z_PLUGIN` set to the plugin, generate a new directory of facts keyed by story SHA-256. The helper uses the default sweep and omits block globals and per-value basis to reduce work. Role evidence still carries its module assumptions.
+Install `pystoneburner==0.5.0` and `tqdm`. Set `Z_PLUGIN` to the absolute plugin path and put `dezorkify`, `mlir-opt`, `zilf` and `zapf` on PATH. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
 
 ```sh
-JOBS=4 tools/recover-facts.sh out/ifarchive/corpus out/facts
-dezorkify roundtrip --stories-only --jobs 4 --facts-dir out/facts --apply-facts \
-  out/ifarchive/corpus out/trial --baseline out/before/report.json
+dezorkify roundtrip games out/profile --stories-only --record-mlir --jobs 4
+python3 tools/study.py games out/search --jobs 4 --budget 12 \
+  --depth 2 --pass mem2reg --pass cse --pass sccp --holdout lamp clock
 ```
 
-The ordinary build remains in `recovered`. The paired `facts_recovered` result includes [role counts](facts.md#initializer-roles). If the emitted source matches byte for byte the result reuses the ordinary build and replays and sets `reused`. Otherwise it builds and replays independently. The report compares the ordinary arm to the supplied baseline and the trial to the ordinary arm on the same inputs. Both comparisons gate exit status. See `facts_benchmark` for changed exact titles. Omit `--apply-facts` for a shadow comparison. A missing or damaged file fails the run.
+Stoneburner tracks proposals in `study.sqlite`. Each ordered prefix runs through the MLIR pass manager before mandatory recovery. Repeated stages are allowed. Only distinct development IR states are expanded. A transformation can produce valid MLIR while losing instruction boundaries needed by the writer.
+
+Inspect `development/plan.json` for input fingerprints, `recovery/report.json` under development for control measurements and `run-N/report.json` for each completed trial. Each title’s `recovered/` directory contains `story.mlir`, `passes.json`, `solve.json` and `facts.json`. Keep artifacts local because they contain story data.
+
+Repeat the same study command with `--resume` to continue. Add `--confirm ARM` for a nominated schedule to lock the choice and evaluate the held-out titles. The replay regression gate protects individual cases. Stoneburner compares exact titles, builds, transcript matches, object matches and matching prefix lengths. Timing is diagnostic. A positive result applies only to the tested inputs. Adoption requires a separate code change.

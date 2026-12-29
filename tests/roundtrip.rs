@@ -236,3 +236,49 @@ fn cached_inform_game() {
     assert_eq!(report["recovered"]["passed"], 3);
     assert_eq!(report["recovered"]["object_state_passed"], 3);
 }
+
+#[test]
+#[ignore = "requires ZILF, ZAPF and MLIR"]
+fn pass_schedules_keep_native_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("games/lamp")).unwrap();
+    fs::write(root.join("games/lamp/input.z3"), zap::compile("lamp")).unwrap();
+    fs::write(root.join("games/start.txt"), "").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .current_dir(root)
+        .args([
+            "roundtrip",
+            "games",
+            "results",
+            "--stories-only",
+            "--seeds",
+            "1",
+            "--pass",
+            "mem2reg",
+            "--pass",
+            "mem2reg",
+            "--record-mlir",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let read = |name: &str| {
+        serde_json::from_slice::<Value>(&fs::read(root.join("results").join(name)).unwrap())
+            .unwrap()
+    };
+    let report = read("report.json");
+    assert_eq!(
+        report["pipeline"]["prefix"],
+        "func.func(mem2reg),func.func(mem2reg)"
+    );
+    assert!(
+        report["games"]["lamp"]["recovered"]["mlir"]["instructions"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(read("lamp/recovered/solve.json").is_array());
+    assert!(read("lamp/recovered/passes.json").is_array());
+    assert!(read("lamp/recovered/facts.json")["routines"][0]["flow"].is_array());
+}

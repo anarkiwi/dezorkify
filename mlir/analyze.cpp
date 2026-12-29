@@ -589,6 +589,8 @@ struct State {
   /// What was passed on for the first time.
   llvm::DenseSet<std::tuple<const void *, const void *, int>> ways;
   std::deque<Version> versions;
+  /// Unversioned reads need the union of every write to the variable.
+  DenseMap<unsigned, llvm::SmallSetVector<Any, 2>> deferred;
   std::deque<Edge> edges;
   DenseMap<const Version *, SmallVector<Value, 1>> results;
   DenseMap<const Version *, llvm::SmallSetVector<unsigned, 1>> readers;
@@ -771,7 +773,23 @@ private:
         return loose.held[variable]
                    ? sets.all
                    : sets.join(look(link.from), look(stray[variable]));
-    return look(ever[variable]);
+    Version *all = ever[variable];
+    if (auto it = deferred.find(variable); it != deferred.end()) {
+      SmallVector<Any> values(it->second.begin(), it->second.end());
+      while (values.size() > 1) {
+        size_t n = 0;
+        for (size_t i = 0; i < values.size(); i += 2)
+          values[n++] = i + 1 < values.size()
+                            ? sets.join(values[i], values[i + 1])
+                            : values[i];
+        values.resize(n);
+      }
+      if (writing)
+        return sets.join(all->value, values.front());
+      join(all, values.front(), values.front(), false);
+      deferred.erase(it);
+    }
+    return look(all);
   }
   /// Write to a variable, for sure or not. If the operation has no version for
   /// that, the variable is loose if it can be anything. Else all that read it
@@ -791,8 +809,11 @@ private:
       strays[op].set(variable);
     if (to && sure)
       replaced = to;
-    for (Version *version : {to ? to : stray[variable], ever[variable]})
-      join(version, value, value, false);
+    join(to ? to : stray[variable], value, value, false);
+    if (!writing && !ever[variable]->isRead)
+      deferred[variable].insert(value);
+    else
+      join(ever[variable], value, value, false);
   }
   void system(z::Sys op);
   Any load(Operation *op, unsigned which, Any base, Any index, int width);
@@ -3571,17 +3592,16 @@ template <class Base> struct Settings : Base {
     trace = options.trace.getValue();
   }
   LogicalResult emit(ModuleOp module, const Solution &solution,
-                     const z::Roles *roles = nullptr) {
+                     const z::Roles *roles = nullptr,
+                     DominanceInfo *dominance = nullptr) {
     unsigned changed = solution.annotate(module);
     if (trace)
       llvm::errs() << "z-analyze changed=" << changed << "\n";
     if (facts.empty())
       return success();
-    z::Told told{{},
-                 {open.begin(), open.end()},
-                 globals,
-                 basis && leaveOut.empty(),
-                 roles};
+    z::Told told{{},      {open.begin(), open.end()},
+                 globals, basis && leaveOut.empty(),
+                 roles,   dominance};
     for (const std::string &name : assumed)
       if (name != leaveOut && (leaveOut != "ALL" || name == Found))
         told.assumed.push_back(name);
@@ -3864,7 +3884,8 @@ struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
                      << " conflicts=" << roles->conflicts
                      << " visits=" << (cached ? 0 : roles->visits) << "\n";
     }
-    if (failed(emit(getOperation(), getAnalysis<Solution>(), roles)))
+    if (failed(emit(getOperation(), getAnalysis<Solution>(), roles,
+                    &getAnalysis<DominanceInfo>())))
       signalPassFailure();
     markAllAnalysesPreserved();
   }

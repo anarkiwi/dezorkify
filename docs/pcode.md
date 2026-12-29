@@ -114,7 +114,7 @@ The pointers of all runs together can be more than 16 and stay a set, as they ar
 The pass is `z-analyze`, after `mem2reg`:
 
 ```
-mlir-opt --load-dialect-plugin=z.so --load-pass-plugin=z.so \
+mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" \
     '--pass-pipeline=builtin.module(func.func(mem2reg),z-analyze{open=19328,19336})' story.mlir
 ```
 
@@ -258,7 +258,7 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 
 ## Adaptive recovery
 
-The LLVM 22 plugin registers `z-recover` as a module pipeline. Use [facts](facts.md#initializer-roles) to pass its result to the writer.
+The LLVM 22 plugin registers `z-recover` as a module pipeline. On the output of `dezorkify pcode`, it writes [format 1.2 facts](facts.md#initializer-roles). Set `Z_PLUGIN` to the [built plugin](../README.md#linux-installation) for these commands.
 
 ```sh
 dezorkify pcode story.z5 > story.mlir
@@ -275,3 +275,9 @@ cmp a.json b.json
 * `trace=true` prints solver visits, restarts, rollbacks, changed operations, word counts and conflicts to stderr. Use `reverse=true` to force a different schedule and `closed=true` to check closure. Use a fresh invocation to check the result of changing assumptions.
 
 The pipeline defaults to `globals=true basis=true`. Standalone `z-analyze` retains its existing defaults. Structural transformations beyond slot promotion remain outside this pipeline. Role demands do not feed speculative types or bounds back into the forward solve.
+
+## ZIL recovery
+
+`zil` and `roundtrip` use a private lift with one entry block per instruction. An instruction can span several blocks. The function attribute `z.source` records the address after each instruction in entry order. The writer runs `builtin.module(z-recover{facts=facts.json globals=false basis=true})` to retain the assumptions behind [initializer roles](facts.md#initializer-roles) while omitting per-block global snapshots.
+
+The plugin projects the MLIR control-flow graph into reverse postorder and uses `DominanceInfo` to identify immediate dominators. A private format 1.3 file carries this graph and direct call arities alongside the analysis results. The ZIL writer uses them to structure routines and size parameter lists.

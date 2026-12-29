@@ -8,6 +8,7 @@
 #define Z_FACTS_H
 
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
 
 namespace z {
 
@@ -20,6 +21,7 @@ struct Told {
   llvm::SmallVector<unsigned> open;
   bool globals, basis;
   const Roles *roles = nullptr;
+  mlir::DominanceInfo *dominance = nullptr;
 };
 
 /// Write the facts of a module to a file.

@@ -19,6 +19,7 @@ mod input;
 mod layout;
 mod machine;
 mod map;
+mod mlir;
 #[allow(unsafe_code)]
 mod native;
 mod object;

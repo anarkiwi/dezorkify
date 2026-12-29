@@ -198,109 +198,6 @@ pub(super) fn address_operand(op: Op, i: usize) -> bool {
     )
 }
 
-#[derive(Default)]
-pub(super) struct PropertyUses {
-    printed: BTreeSet<u16>,
-    indexed: BTreeSet<u16>,
-    called: BTreeSet<u16>,
-    vectors: BTreeSet<u16>,
-    object_tables: BTreeSet<u8>,
-    text_tables: BTreeSet<u8>,
-    dynamic_address: bool,
-}
-
-// Follow GETP and GETPT results along fallthrough edges until a local is
-// overwritten or a stack result is consumed.
-pub(super) fn property_uses(code: &[crate::Routine]) -> PropertyUses {
-    let mut uses = PropertyUses::default();
-    let word_readers: BTreeSet<_> = code
-        .iter()
-        .filter_map(|r| {
-            let ins = r.code.first()?.insn;
-            (ins.op == Op::Loadw && ins.operands().first() == Some(&Operand::Variable(1)))
-                .then_some(r.address?)
-        })
-        .collect();
-    for routine in code {
-        let mut properties = [None; 16];
-
-        for line in &routine.code {
-            let ins = line.insn;
-            uses.dynamic_address |= ins.op == Op::GetPropAddr
-                && matches!(ins.operands().get(1), Some(Operand::Variable(_)));
-            for (i, &operand) in ins.operands().iter().enumerate() {
-                if let Operand::Variable(v @ 0..=15) = operand
-                    && let Some((op, id)) = properties[usize::from(v)]
-                {
-                    if op == Op::Loadw {
-                        if ins.op == Op::PrintPaddr {
-                            uses.text_tables.insert(id as u8);
-                        }
-                        if i == 0
-                            && matches!(
-                                ins.op,
-                                Op::TestAttr
-                                    | Op::SetAttr
-                                    | Op::ClearAttr
-                                    | Op::GetProp
-                                    | Op::GetPropAddr
-                                    | Op::PutProp
-                                    | Op::PrintObj
-                            )
-                        {
-                            uses.object_tables.insert(id as u8);
-                        }
-                    } else if op == Op::GetPropAddr {
-                        if i == 0 && matches!(ins.op, Op::Loadw | Op::CopyTable) {
-                            uses.vectors.insert(id);
-                        }
-                    } else if ins.op == Op::PrintPaddr {
-                        uses.printed.insert(id);
-                    } else if address_operand(ins.op, i) {
-                        uses.indexed.insert(id);
-                    } else if i == 0 && ins.routine().is_some() {
-                        uses.called.insert(id);
-                    }
-                    if v == 0 {
-                        properties[0] = None;
-                    }
-                }
-            }
-            if matches!(
-                ins.op,
-                Op::Store | Op::Inc | Op::Dec | Op::IncChk | Op::DecChk | Op::Pull
-            ) && let Some(v @ 0..=15) = ins.operands().first().and_then(|op| op.constant())
-            {
-                properties[usize::from(v)] = None;
-            }
-            properties[0] = None;
-            if let Some(v @ 0..=15) = ins.store {
-                let vector = if ins.op == Op::Loadw {
-                    ins.operands().first()
-                } else if line.call.is_some_and(|at| word_readers.contains(&at)) {
-                    ins.operands().get(1)
-                } else {
-                    None
-                };
-                properties[usize::from(v)] = if let Some(Operand::Variable(base @ 16..)) = vector {
-                    Some((Op::Loadw, u16::from(*base)))
-                } else if matches!(ins.op, Op::GetProp | Op::GetPropAddr) {
-                    ins.operands()
-                        .get(1)
-                        .and_then(|op| op.constant())
-                        .map(|id| (ins.op, id))
-                } else {
-                    None
-                };
-            }
-            if !line.successors.contains(&ins.next) {
-                properties.fill(None);
-            }
-        }
-    }
-    uses
-}
-
 // Read-only tables may also occupy the space between two runs of code.
 fn pure_end(layout: &crate::Layout, found: &super::Symbols<'_>, at: u32) -> Option<u32> {
     let i = found
@@ -429,10 +326,10 @@ pub(super) fn tables(
             }
         }
     }
-    let uses = &found.properties;
+    let uses = &found.types;
     let mut pointers = BTreeSet::new();
     for p in objects.iter().flat_map(|object| &object.properties) {
-        if p.data.len() == 2 && uses.indexed.contains(&u16::from(p.id)) {
+        if p.data.len() == 2 && uses.properties.get(&u16::from(p.id)) == Some(&Kind::Table) {
             let address = u32::from(number(&p.data));
             if in_data(&address) {
                 bounds.insert(address);
@@ -562,7 +459,7 @@ pub(super) fn tables(
     let vectors = objects.iter().flat_map(|o| &o.properties).filter(|p| {
         p.data.len() > 2
             && p.data.len().is_multiple_of(2)
-            && (uses.dynamic_address || uses.vectors.contains(&u16::from(p.id)))
+            && (uses.dynamic_address || uses.indexed.contains(&u16::from(p.id)))
             && words_in(&p.data).all(|n| in_data(&u32::from(n)))
     });
     let ids: BTreeSet<_> = vectors
@@ -700,7 +597,7 @@ fn globals(
     let fields = scalar_fields(story, found, objects)?;
     let mut object_tables = BTreeSet::new();
     for (i, n) in words_in(values).enumerate() {
-        if found.properties.object_tables.contains(&((i + 16) as u8)) {
+        if found.types.object_tables.contains(&((i + 16) as u8)) {
             object_tables.insert(u32::from(n));
         }
         let value = if found.types.globals[i + 16] == Kind::Object
@@ -915,10 +812,6 @@ pub(super) fn emit(
     limit: Option<u32>,
 ) -> Result<String, Error> {
     let objects = story.objects()?;
-    let mut called = found.properties.called.clone();
-    if found.experimental_inform && found.inform.is_some() {
-        called.extend(super::inform::called_properties(found.code));
-    }
     let dictionary: BTreeMap<_, _> = words
         .iter()
         .filter_map(|w| Some((u16::try_from(w.address).ok()?, w.text.to_ascii_uppercase())))
@@ -1098,7 +991,7 @@ pub(super) fn emit(
             } else if found.parser.is_some()
                 && p.data.len() > 2
                 && !bytes[usize::from(p.id)]
-                && found.properties.vectors.contains(&u16::from(p.id))
+                && found.types.indexed.contains(&u16::from(p.id))
                 && words_in(&p.data).all(|n| (1..=objects.len()).contains(&usize::from(n)))
             {
                 for n in words_in(&p.data) {
@@ -1110,13 +1003,16 @@ pub(super) fn emit(
                 }
             } else {
                 for (i, n) in words_in(&p.data).enumerate() {
-                    let item = if found.properties.printed.contains(&u16::from(p.id))
+                    let item = if found.types.properties.get(&u16::from(p.id)) == Some(&Kind::Text)
                         && n != 0
                         && found.strings.contains(&n)
                         && let Ok((text, _)) = story.text(story.layout().string(n))
                     {
                         quote(&text)
-                    } else if called.contains(&u16::from(p.id))
+                    } else if (found.types.properties.get(&u16::from(p.id)) == Some(&Kind::Routine)
+                        || (found.experimental_inform
+                            && found.inform.is_some()
+                            && found.types.methods.contains(&u16::from(p.id))))
                         && let Some(name) = symbol(story, found, n)
                         && name.starts_with('R')
                     {

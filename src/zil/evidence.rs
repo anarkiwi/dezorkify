@@ -12,19 +12,14 @@ struct Site<'a> {
     proven: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Evidence<'a> {
     sites: BTreeMap<u32, Site<'a>>,
-    apply: bool,
     uncovered: usize,
     pub arity: BTreeMap<u32, usize>,
 }
 
 impl<'a> Evidence<'a> {
-    pub fn new(input: Option<(&'a Facts, bool)>, found: &Disassembly) -> Result<Self, String> {
-        let Some((facts, apply)) = input else {
-            return Ok(Self::default());
-        };
+    pub fn new(facts: &'a Facts, found: &Disassembly) -> Result<Self, String> {
         let arity = facts.checked_arities(found)?;
         let mut sites = BTreeMap::new();
         for (init, needs) in facts.initializers() {
@@ -42,7 +37,6 @@ impl<'a> Evidence<'a> {
         Ok(Self {
             sites,
             arity,
-            apply,
             uncovered: 0,
         })
     }
@@ -70,8 +64,7 @@ impl<'a> Evidence<'a> {
         };
         site.original = Some(original.clone());
         site.candidate = choice;
-        if self.apply
-            && site.proven
+        if site.proven
             && let Some(ref name) = site.candidate
         {
             return name.clone();
@@ -139,13 +132,13 @@ impl<'a> Evidence<'a> {
             if differs {
                 *counts.entry("disagreements").or_default() += 1;
             }
-            if differs && self.apply && site.proven {
+            if differs && site.proven {
                 *counts.entry("changed").or_default() += 1;
             }
             sites.push(json!({"address":site.init.address,"word":site.init.word,"role":site.init.role,"sources":site.init.sources,"needs":site.needs,"status":status,"original":site.original,"candidate":site.candidate}));
         }
         counts.insert("uncovered", self.uncovered);
         counts.insert("indirect_signatures", self.arity.len());
-        json!({"apply":self.apply,"counts":counts,"sites":sites,"arity":self.arity})
+        json!({"counts":counts,"sites":sites,"arity":self.arity})
     }
 }

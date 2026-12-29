@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate a SHA-keyed facts directory for roundtrip.
+# Generate standalone SHA-keyed facts for inspection.
 set -euo pipefail
 if [[ $# != 2 || ! -d $1 || -e $2 ]]; then
     echo "usage: $0 CORPUS NEW_DIRECTORY" >&2

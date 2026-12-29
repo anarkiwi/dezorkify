@@ -126,6 +126,8 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
     }
   }
   if (isa<func::FuncOp>(op)) {
+    if (name == "z.source" && isa<DenseI32ArrayAttr>(attr.getValue()))
+      return success();
     if (name == "z.address")
       return within(0, INT32_MAX);
     if (name == "z.basis" || name == "z.explicit") {
@@ -134,6 +136,8 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
       return op->emitOpError() << "needs a string in '" << name << "'";
     }
   }
+  if (isa<arith::ConstantOp>(op) && name == "z.operand")
+    return within(0, 7);
   if (isa<func::CallOp>(op) && name == "z.given")
     return within(0, 7);
   return op->emitOpError() << "has no attribute '" << name << "'";
