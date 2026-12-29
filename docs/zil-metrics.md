@@ -172,3 +172,75 @@ trace through block arguments. A selected retention can be reversed using
 the corresponding choice. A demand or ordering constraint needs a proof
 before it can be relaxed. Inspect recurring unlinked operands and missing
 rules when extending the writer.
+
+## Quality reports and budgets
+
+Use `dezorkify zil-metrics PATH` on a ZIL file or a directory of ZIL files.
+Add `--original SOURCE` when PATH is a recovered file. Neither input is
+executed. Directory scans read the immediate ZIL files in filename order.
+The standalone result appears in `quality.zil.recovered`. It uses the same
+rules as `zil --metrics` and the recovered arm of `roundtrip`.
+
+| Field under `quality` | Evidence |
+| --- | --- |
+| `zil` | Raw and normalized source measurements. With a compatible baseline, `zil.three_way` contains the shared population. |
+| `emission` | Planner costs, stack inputs, role counts and blocked operations |
+| `bytecode` | Instruction coverage and optional comparison to a rebuilt story |
+| `replay` | Build status and per-run transcript and object differences when replay was requested |
+| `performance` | Monotonic wall time through ZIL generation in nanoseconds, exclusive limit and pass status |
+
+The corpus timer sums disassembly and recovery through in-memory emission,
+including lifting, MLIR startup and analysis. It excludes corpus preparation,
+source scanning, output files, compilation and replay. The single-story
+`zil` timer also includes opening the story. Concurrent workers compete for
+resources. Use identical builds, hardware and worker counts for timing
+comparisons.
+
+### Ratcheting the Infocom corpus
+
+With the release CLI and its matching plugin, install the pinned
+[virtuous-cycles](https://github.com/anarkiwi/virtuous-cycles) release and
+prepare the [Infocom corpus](roundtrip.md). Choose a fresh output directory
+for each run. The checked-in configuration reads `out/quality/report.json`.
+
+```sh
+pip install 'https://codeload.github.com/anarkiwi/virtuous-cycles/zip/bde1cd4ea58cd8222b181b22a4984ff90c1fe161'
+tools/infocom.sh out/infocom
+dezorkify roundtrip out/infocom out/quality --quality-only --jobs 2
+virtuous-cycles check --against origin/main
+virtuous-cycles report
+virtuous-cycles tighten
+git diff -- budgets
+```
+
+Only tighten on the complete pinned corpus. Commit the tighter budgets
+with the change. CI checks them against the base revision. The story count
+and per-story pair counts have lower bounds. Each story has upper bounds on
+explicit stack operations and temporaries. For matched routines, upper
+bounds apply to absolute differences between original and recovered totals
+and to the raw and normalized shares of unmatched subtrees. When no pairs
+exist, the count is zero and no distance is charged. New coverage needs
+budgets for the newly measurable distances. Inspect pair churn and the
+three-way summaries before interpreting changes as improvements.
+
+`--quality-only` needs no compiler, scripts or replay. With `--stories-only`
+it also skips original source comparisons. A missing recovery fails the
+run. Each successful recovery must take less than 60 seconds. The report
+records every measured time, and the performance budget limits excess
+above 59,999,999,999 ns to zero. This keeps each story independently gated
+without tightening to incidental timer fluctuations. The command finishes
+the measurements and writes the report before failing for elapsed time.
+Use the full roundtrip replay gate separately for behavioral checks.
+
+For a fast three-way comparison, keep the entire previous output directory
+and add `--baseline PREVIOUS/report.json` to `--quality-only`. Each input
+must have the same title and story digest as its baseline. Missing
+`source.json` files leave the comparison unavailable.
+
+The CI performance check also runs two pinned IF Archive stories with
+interdependent counters. Run the same checks locally with
+
+```sh
+tools/ifarchive.sh out/timing-input 3q4jekm4creceb58 4qfjt6y5pkan2220
+dezorkify roundtrip out/timing-input out/timing --stories-only --quality-only
+```

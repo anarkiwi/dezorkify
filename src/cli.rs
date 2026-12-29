@@ -44,6 +44,13 @@ enum Command {
     Idioms(idioms::Name),
     /// Write a story of version 3 as assembly for ZAPF, the assembler of ZILF.
     Zap(zap::Write),
+    /// Measure ZIL text in a file or source directory without executing it.
+    ZilMetrics {
+        path: PathBuf,
+        /// Compare a recovered file with original ZIL.
+        #[arg(long)]
+        original: Option<PathBuf>,
+    },
     /// Write editable ZIL for ZILF.
     Zil {
         #[command(flatten)]
@@ -159,18 +166,29 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
         Command::Facts(options) => facts::show(options, &open(&options.story)?, &mut out)?,
         Command::Idioms(options) => idioms::name(options, &open(&options.story)?, &mut out)?,
         Command::Zap(options) => zap::write(options, &open(&options.story)?, &mut out)?,
+        Command::ZilMetrics { path, original } => {
+            let zil = roundtrip::quality::scan(path, original.as_deref())?;
+            serde_json::to_writer_pretty(&mut out, &serde_json::json!({"quality":{"zil":zil}}))?;
+        }
         Command::Zil {
             experimental_inform,
             code,
             metrics,
             built,
         } => {
+            let start = std::time::Instant::now();
             let (story, found) = code.find()?;
             let (text, mut report) = crate::zil::write(&story, &found, *experimental_inform)?;
+            let elapsed = start.elapsed();
             if let Some(path) = built {
                 report["comparison"] = crate::zil::metrics::compare(&story, &found, &open(path)?)?;
             }
             if let Some(path) = metrics {
+                report["quality"] = roundtrip::quality::families(
+                    &report,
+                    elapsed,
+                    roundtrip::source::standalone(&text),
+                );
                 std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
             }
             out.write_all(text.as_bytes())?;

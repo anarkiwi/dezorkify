@@ -67,6 +67,26 @@ RUN cargo test --release --locked --features mlir --test mlir -- --include-ignor
 FROM sources AS wheel
 RUN maturin build --release --locked --out /wheels
 
+FROM llvm-runtime AS infocom
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+COPY tools/infocom.sh tools/
+COPY tools/scripts tools/scripts
+RUN tools/infocom.sh /corpus
+COPY tools/ifarchive.sh tools/
+COPY tests/ifarchive.tsv tests/
+RUN tools/ifarchive.sh /archive 3q4jekm4creceb58 4qfjt6y5pkan2220
+
+FROM infocom AS measure
+COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
+COPY --from=wheel /wheels /wheels
+RUN pip install --no-cache-dir --no-deps /wheels/*.whl
+RUN --network=none dezorkify roundtrip /archive /timing --stories-only --quality-only
+RUN --network=none dezorkify roundtrip /corpus /quality --quality-only --jobs 2
+
+FROM scratch AS quality
+COPY --from=measure /quality/report.json /
+COPY --from=measure /timing/report.json /archive.json
+
 FROM dependencies AS test
 COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
 COPY . .

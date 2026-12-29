@@ -28,7 +28,8 @@ dezorkify facts STORY FILE [HEX ...] [--json]
 dezorkify idioms STORY FILE [--json]
 dezorkify zap STORY [--facts=FILE] [--built=FILE] [--move-code=N]
 dezorkify zil STORY [--routine=HEX ...] [--no-sweep] [--metrics=FILE [--built=FILE]]
-dezorkify roundtrip CORPUS OUTPUT [--stories-only] [--baseline REPORT] [--jobs N] [--seeds 1,2,3]
+dezorkify zil-metrics FILE_OR_DIRECTORY [--original FILE_OR_DIRECTORY]
+dezorkify roundtrip CORPUS OUTPUT [--stories-only] [--baseline REPORT] [--quality-only] [--jobs N] [--seeds 1,2,3]
 python3 tools/study.py CORPUS OUTPUT --pass cse --depth 2 --budget 2 --holdout TITLE
 python3 -m tools.plan profile OUTPUT --holdout TITLE
 python3 -m tools.plan probe CORPUS PROBES --budget N --holdout TITLE
