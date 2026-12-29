@@ -1139,6 +1139,10 @@ func.func @present() -> i16 attributes {z.explicit = "name"} {
   %two = arith.constant 2 : i16
   %five = arith.constant 5 : i16
   %any = z.random %two
+  %max = arith.constant 31 : i16
+  %selector = z.random %max
+  // CHECK: z.propaddr {{.*}}z.out = [#z.numbers<0, 146, 148, 153>]}
+  %dynamic = z.propaddr %any[%selector]
   %seven = arith.constant 7 : i16
   %number = z.random %seven
   z.set 16, %any

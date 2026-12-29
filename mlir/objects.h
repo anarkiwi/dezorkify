@@ -44,7 +44,10 @@ public:
   /// the data of the property.
   Any address(Sets &sets, Any objects, int number);
   /// Project the nonzero property-address relation onto both operands.
-  std::pair<Any, Any> present(Sets &sets, Any objects, Any numbers);
+  struct Present {
+    Any objects, numbers, addresses;
+  };
+  Present present(Sets &sets, Any objects, Any numbers);
   /// The physical first cell of each selected object, using the default
   /// only for reads of absent properties.
   void each(Any objects, int number, bool useDefault,
@@ -93,7 +96,7 @@ private:
   std::vector<uint64_t> provided;
   llvm::BitVector shape, entry, names;
   llvm::DenseMap<std::pair<Any, int>, Any> values, addresses;
-  llvm::DenseMap<std::pair<Any, Any>, std::pair<Any, Any>> presentPairs;
+  llvm::DenseMap<std::pair<Any, Any>, Present> presentPairs;
 };
 
 } // namespace z

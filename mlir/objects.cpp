@@ -180,7 +180,7 @@ bool Objects::isIn(int number, int address) const {
          address < std::prev(after)->address + std::prev(after)->size;
 }
 
-std::pair<Any, Any> Objects::present(Sets &sets, Any objects, Any numbers) {
+Objects::Present Objects::present(Sets &sets, Any objects, Any numbers) {
   auto [it, fresh] = presentPairs.try_emplace({objects, numbers});
   if (!fresh)
     return it->second;
@@ -197,7 +197,23 @@ std::pair<Any, Any> Objects::present(Sets &sets, Any objects, Any numbers) {
   for (int n = 1; n <= defaults; ++n)
     if (matched & (uint64_t(1) << n))
       properties.push_back(n);
-  return it->second = {sets.listed(ids), sets.listed(properties)};
+  Any found = nullptr;
+  if (numbers->few.empty()) {
+    // Absent properties return zero. An open selector still chooses from
+    // the physical data of the selected objects.
+    SmallVector<int> locations{0}, origins;
+    for (int n : properties)
+      origins.push_back(DataOf + n);
+    for (const Cell &cell : cells)
+      if (cell.object && objects->contains(cell.object) &&
+          numbers->contains(cell.number))
+        locations.push_back(int16_t(cell.address));
+    found = sets.of(locations,
+                    origins.size() > Sets::Few ? sets.anywhere
+                                               : sets.of(origins, nullptr),
+                    true);
+  }
+  return it->second = {sets.listed(ids), sets.listed(properties), found};
 }
 
 void Objects::bounds(function_ref<void(int)> give) const {

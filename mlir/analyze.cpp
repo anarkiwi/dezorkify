@@ -3316,7 +3316,8 @@ bool Analyzer::act(Operation *op) {
       .Case([&](z::Propaddr op) {
         Any made = nullptr;
         if (hasObjects(op)) {
-          auto [ids, fields] = objects->present(sets, in[0], in[1]);
+          auto [ids, fields, addresses] = objects->present(sets, in[0], in[1]);
+          made = addresses;
           auto &relation = present[op];
           give(relation[0], ids);
           give(relation[1], fields);
