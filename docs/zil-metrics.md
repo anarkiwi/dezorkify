@@ -93,6 +93,62 @@ only for the measurements they contain.
 
 For paired routines, `different_subtrees` counts the unmatched subtrees on both sides, including duplicate occurrences. The comparison preserves the order of children, lists and control operators. It ignores atomic operands, names and distinctions between ordinary calls. Zero indicates the same form structure under those rules. `cognitive_ratio` divides the recovered cognitive complexity by the original and is null when the original has zero complexity.
 
+### ZIL family
+
+The `zil` object in `source.json` uses version 1 of the scanner, measurement
+rules and normalization. The same scanner handles standalone text and each
+side of a source comparison. Each item in `inputs` records a SHA-256 digest
+of the supplied UTF-8 text, the number of literal routine declarations and
+the number skipped. Source files read with replacement characters have a
+digest of the decoded text. Pair spans are triples of zero-based file index,
+start byte and exclusive end byte in that text. The scanner includes all
+literal definitions it can read, regardless of build configuration. A source
+revision can differ from the story.
+
+The raw `original` and `recovered` summaries cover their entire populations.
+Each summary gives the routine count, totals in four groups and per-routine
+`distributions`. The `paired` summaries cover only unique message matches.
+The pairing counts on each side separate definitions without messages,
+definitions with duplicated messages and unique candidates without a match.
+The subtree difference share divides the number of differing subtrees by
+the combined subtree count of both paired populations. A zero denominator
+gives null. Without a source comparison the original and paired results are
+null.
+
+| Group | Measures |
+| --- | --- |
+| `control` | COND forms and arms, logical chains, loops, AGAIN transfers, named joins, cognitive complexity and the sum of routine nesting depths |
+| `expressions` | Forms, NOT forms, PUSH and POP operations, temporary idioms, nested expressions and calls to declared macros |
+| `references` | Decimal tokens and comparison operand categories, including unresolved or ambiguous declaration lookups |
+| `structure` | Subtrees in the ordered representation, including routine and list nodes |
+
+The expression scanner counts one temporary for a local SET from a direct
+POP and one for a REPEAT binding of ROUTE to zero. These patterns can occur
+in hand-written code. A nested expression is a form directly inside a form
+other than ROUTINE, COND, REPEAT or PROG. `opaque_macros` counts calls to
+names declared by DEFMAC in the same inputs. The scanner cannot identify
+undeclared macros or verify their meaning.
+
+`reference_positions` groups the comparison categories by candidate
+position starting at one, excluding the subject. The declaration lookup
+checks comma references and bare macro candidates against OBJECT, ROOM,
+GLOBAL, CONSTANT, ROUTINE and DEFMAC names across the input files. Missing
+and repeated declarations contribute to `unresolved` and `ambiguous`.
+Implicit compiler symbols can be unresolved. The role spelling counts still
+include those operands. No independent identity check is implied.
+
+`normalized` repeats the raw summaries after flattening nonempty AND or OR
+forms directly inside the same operator. This preserves operand order and
+short circuiting. A declaration shadowing that operator or an enclosing
+declared macro prevents flattening. Comparison macros remain unexpanded.
+
+When both reports have compatible versions, inclusion policy and identical
+original inputs, the baseline comparison includes a `zil` summary over the
+shared pairs with matching source spans and measurements. It gives the
+same `count` for the original, previous recovery and current recovery, with
+both raw and normalized totals. This summary is null for older reports
+without matching versioned measurements.
+
 ### Comparing decompiler revisions
 
 Keep the previous build directories alongside the baseline report. With `--baseline`, the runner reads each corresponding `source.json` when present. The build's `quality` summary reports stable, lost and gained pair counts, signed totals in `delta` and a count of changed pairs. The new build's `quality.json` lists the changes by routine.

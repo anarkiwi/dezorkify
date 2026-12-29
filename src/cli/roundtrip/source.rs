@@ -2,6 +2,7 @@
 use crate::zil::metrics::{distributions, ratio};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Serialize)]
@@ -23,11 +24,28 @@ struct Shape {
     forms: usize,
 }
 
+#[derive(Default, Serialize)]
+struct Detail {
+    negations: usize,
+    stack_ops: usize,
+    temporaries: usize,
+    nested: usize,
+    opaque_macros: usize,
+    ambiguous: usize,
+    unresolved: usize,
+    positions: BTreeMap<usize, BTreeMap<&'static str, usize>>,
+}
+
+type Tree = Vec<(&'static str, usize)>;
+
 struct Routine {
     name: String,
     messages: Vec<String>,
     shape: Shape,
-    tree: Vec<(&'static str, usize)>,
+    detail: Detail,
+    span: [usize; 3],
+    tree: Tree,
+    normalized: Tree,
 }
 
 // ZIL comments discard the next expression. Escapes can quote delimiters in atoms too.
@@ -85,28 +103,68 @@ fn tokens(mut text: &str) -> impl Iterator<Item = &str> + Clone {
     })
 }
 
-fn definitions<'a>(files: impl IntoIterator<Item = &'a str> + Clone) -> Vec<Routine> {
-    let mut objects = BTreeSet::new();
+#[derive(Default)]
+struct Declarations<'a> {
+    names: BTreeMap<&'a str, usize>,
+    objects: BTreeSet<&'a str>,
+    macros: BTreeSet<&'a str>,
+}
+
+struct Population {
+    rows: Vec<Routine>,
+    inputs: Vec<Value>,
+}
+
+fn definitions<'a>(files: impl IntoIterator<Item = &'a str> + Clone) -> Population {
+    let mut declarations = Declarations::default();
+    let mut inputs = vec![];
     for text in files.clone() {
         let mut words = tokens(text).peekable();
+        let mut definitions = 0;
         while let Some(word) = words.next() {
-            if word == "<"
-                && words.next_if(|w| matches!(*w, "OBJECT" | "ROOM")).is_some()
-                && let Some(name) = words.next()
-            {
-                objects.insert(name);
+            if word != "<" {
+                continue;
+            }
+            let Some(kind) = words.next_if(|w| {
+                w.eq_ignore_ascii_case("ROUTINE")
+                    || matches!(*w, "OBJECT" | "ROOM" | "DEFMAC" | "GLOBAL" | "CONSTANT")
+            }) else {
+                continue;
+            };
+            definitions += usize::from(kind.eq_ignore_ascii_case("ROUTINE"));
+            if let Some(name) = words.next() {
+                *declarations.names.entry(name).or_default() += 1;
+                if matches!(kind, "OBJECT" | "ROOM") {
+                    declarations.objects.insert(name);
+                } else if kind == "DEFMAC" {
+                    declarations.macros.insert(name);
+                }
             }
         }
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        inputs.push(json!({"sha256":digest,"definitions":definitions}));
     }
-    files
-        .into_iter()
-        .flat_map(|text| parse(text, &objects))
-        .collect()
+    let mut rows = vec![];
+    for (file, text) in files.into_iter().enumerate() {
+        let found = parse(text, file, &declarations);
+        inputs[file]["skipped"] = json!(
+            inputs[file]["definitions"]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(found.len() as u64)
+        );
+        rows.extend(found);
+    }
+    Population { rows, inputs }
 }
 
 fn comparison<'a>(
     shape: &mut Shape,
-    objects: &BTreeSet<&str>,
+    detail: &mut Detail,
+    declarations: &Declarations,
     mut words: impl Iterator<Item = &'a str>,
 ) {
     let op = words.next();
@@ -114,36 +172,60 @@ fn comparison<'a>(
         return;
     }
     let mut depth = 0;
+    let mut position = 0;
     for word in words {
+        let nested = depth > 0;
         match word {
-            ">" | ")" | "]" if depth == 0 => break,
-            "<" | "(" | "[" => {
-                if depth == 0 {
-                    shape.comparison_other += 1;
-                }
-                depth += 1;
-            }
+            ">" | ")" | "]" if !nested => break,
+            "<" | "(" | "[" => depth += 1,
             ">" | ")" | "]" => depth -= 1,
-            _ if depth > 0 => (),
-            _ if word.parse::<i32>().is_ok() => shape.comparison_numbers += 1,
-            _ if word.starts_with(",P?") => shape.comparison_properties += 1,
-            _ if word.starts_with(",V?")
-                || word.starts_with(",ACT-")
-                || (op == Some("VERB?") && !word.starts_with(['.', ',', '"'])) =>
-            {
-                shape.comparison_actions += 1
-            }
-            _ if !word.starts_with('.')
-                && objects.contains(word.strip_prefix(',').unwrap_or(word)) =>
-            {
-                shape.comparison_objects += 1;
-            }
-            _ => shape.comparison_other += 1,
+            _ => (),
         }
+        if nested {
+            continue;
+        }
+        let number = word.parse::<i32>().is_ok();
+        let bare = !number && depth == 0 && !word.starts_with(['.', ',', '"']);
+        if let Some(name) = word
+            .strip_prefix(',')
+            .or_else(|| (op != Some("EQUAL?") && bare).then_some(word))
+        {
+            match declarations.names.get(name) {
+                None => detail.unresolved += 1,
+                Some(1) => (),
+                _ => detail.ambiguous += 1,
+            }
+        }
+        let (role, count) = if number {
+            ("number", &mut shape.comparison_numbers)
+        } else if word.starts_with(",P?") {
+            ("property", &mut shape.comparison_properties)
+        } else if word.starts_with(",V?")
+            || word.starts_with(",ACT-")
+            || (op == Some("VERB?") && bare)
+        {
+            ("action", &mut shape.comparison_actions)
+        } else if !word.starts_with('.')
+            && declarations
+                .objects
+                .contains(word.strip_prefix(',').unwrap_or(word))
+        {
+            ("object", &mut shape.comparison_objects)
+        } else {
+            ("other", &mut shape.comparison_other)
+        };
+        *count += 1;
+        position += 1;
+        *detail
+            .positions
+            .entry(position)
+            .or_default()
+            .entry(role)
+            .or_default() += 1;
     }
 }
 
-fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
+fn parse(text: &str, file: usize, declarations: &Declarations) -> Vec<Routine> {
     let mut result = vec![];
     let mut words = tokens(text).peekable();
     while let Some(word) = words.next() {
@@ -155,7 +237,12 @@ fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
             continue;
         }
         let Some(name) = words.next() else { break };
+        let start = word.as_ptr() as usize - text.as_ptr() as usize;
         let mut stack = vec!["ROUTINE"];
+        let mut opaque = 0usize;
+        let mut detail = Detail::default();
+        let mut normalized = vec![];
+        let mut normalized_starts = vec![Some(0)];
         let mut messages = vec![];
         let mut tree = vec![];
         let mut starts = vec![0];
@@ -172,6 +259,26 @@ fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
                         continue;
                     }
                     shape.forms += 1;
+                    let parent = stack.last().copied().unwrap();
+                    detail.nested += usize::from(!matches!(
+                        parent,
+                        "ROUTINE" | "(" | "PROG" | "COND" | "REPEAT"
+                    ));
+                    if declarations.macros.contains(op) {
+                        detail.opaque_macros += 1;
+                        opaque += 1;
+                    }
+                    let flatten = opaque == 0
+                        && matches!(op, "AND" | "OR")
+                        && parent == op
+                        && !declarations.names.contains_key(op)
+                        && words.clone().nth(1) != Some(">");
+                    normalized_starts.push((!flatten).then_some(normalized.len()));
+                    detail.negations += usize::from(op == "NOT");
+                    detail.stack_ops += usize::from(matches!(op, "PUSH" | "POP"));
+                    if op == "SET" && words.clone().skip(2).take(4).eq(["<", "POP", ">", ">"]) {
+                        detail.temporaries += 1;
+                    }
                     match op {
                         "COND" | "REPEAT" => {
                             depth += 1;
@@ -192,7 +299,7 @@ fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
                         }
                         "AGAIN" => shape.transfers += 1,
                         "EQUAL?" | "PRSO?" | "PRSI?" | "ROOM?" | "VERB?" => {
-                            comparison(&mut shape, objects, words.clone());
+                            comparison(&mut shape, &mut detail, declarations, words.clone());
                         }
                         _ if op == name => recursive = true,
                         _ => (),
@@ -208,6 +315,12 @@ fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
                         *n += 1;
                     }
                     starts.push(tree.len());
+                    if stack.ends_with(&["REPEAT", "("])
+                        && words.clone().take(3).eq(["ROUTE", "0", ")"])
+                    {
+                        detail.temporaries += 1;
+                    }
+                    normalized_starts.push(Some(normalized.len()));
                     stack.push("(");
                 }
                 ")" | ">" => {
@@ -226,6 +339,12 @@ fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
                         _ => "form",
                     };
                     tree.push((label, starts.pop().unwrap()));
+                    if let Some(at) = normalized_starts.pop().unwrap() {
+                        normalized.push((label, at));
+                    }
+                    if head.is_some_and(|op| op != "ROUTINE" && declarations.macros.contains(op)) {
+                        opaque -= 1;
+                    }
                     match head {
                         Some("COND") => {
                             arms.pop();
@@ -240,6 +359,13 @@ fn parse(text: &str, objects: &BTreeSet<&str>) -> Vec<Routine> {
                         result.push(Routine {
                             name: name.into(),
                             messages,
+                            span: [
+                                file,
+                                start,
+                                token.as_ptr() as usize - text.as_ptr() as usize + 1,
+                            ],
+                            detail,
+                            normalized,
                             tree,
                             shape,
                         });
@@ -280,12 +406,12 @@ fn unique(rows: &[Routine]) -> BTreeMap<&[String], &Routine> {
 }
 
 /// Intern ordered subtrees in postorder, counting repeated occurrences separately.
-fn difference(a: &Routine, b: &Routine) -> usize {
+fn difference(a: &Tree, b: &Tree) -> usize {
     let mut ids = BTreeMap::new();
     let mut balance = Vec::<isize>::new();
     for (routine, sign) in [(a, 1), (b, -1)] {
         let mut forest = Vec::new();
-        for &(label, start) in &routine.tree {
+        for &(label, start) in routine {
             let mut children = Vec::new();
             while forest.last().is_some_and(|&(at, _)| at >= start) {
                 children.push(forest.pop().unwrap().1);
@@ -301,24 +427,196 @@ fn difference(a: &Routine, b: &Routine) -> usize {
     balance.into_iter().map(isize::unsigned_abs).sum()
 }
 
+const GROUPS: &[(&str, &[&str])] = &[
+    (
+        "control",
+        &[
+            "conditions",
+            "arms",
+            "predicates",
+            "depth",
+            "loops",
+            "transfers",
+            "joins",
+            "cognitive",
+        ],
+    ),
+    (
+        "expressions",
+        &[
+            "forms",
+            "negations",
+            "stack_ops",
+            "temporaries",
+            "nested",
+            "opaque_macros",
+        ],
+    ),
+    (
+        "references",
+        &[
+            "numbers",
+            "comparison_numbers",
+            "comparison_objects",
+            "comparison_actions",
+            "comparison_properties",
+            "comparison_other",
+            "ambiguous",
+            "unresolved",
+        ],
+    ),
+    ("structure", &["subtrees"]),
+];
+
+impl Routine {
+    fn detail(&self) -> Value {
+        let mut fields = json!(self.detail);
+        fields["subtrees"] = json!(self.tree.len());
+        fields["flattened"] = json!(self.tree.len() - self.normalized.len());
+        fields
+    }
+}
+
+fn row(mut shape: Value, detail: Value) -> Value {
+    if let Value::Object(fields) = detail {
+        shape.as_object_mut().unwrap().extend(fields);
+    }
+    shape
+}
+
+fn summary(rows: &[Value], normalized: bool) -> Value {
+    let mut report = json!({"routines": rows.len(), "distributions":{}});
+    let mut positions = BTreeMap::<_, BTreeMap<_, u64>>::new();
+    for row in rows {
+        if let Some(items) = row["positions"].as_object() {
+            for (index, counts) in items {
+                if let Some(counts) = counts.as_object() {
+                    for (role, count) in counts {
+                        *positions.entry(index).or_default().entry(role).or_default() +=
+                            count.as_u64().unwrap();
+                    }
+                }
+            }
+        }
+    }
+    report["reference_positions"] = json!(positions);
+    let mut column = Vec::with_capacity(rows.len());
+    for &(group, fields) in GROUPS {
+        'field: for &name in fields {
+            column.clear();
+            for r in rows {
+                let value = r[name].as_u64().and_then(|n| {
+                    if normalized && matches!(name, "forms" | "nested" | "subtrees") {
+                        n.checked_sub(r["flattened"].as_u64()?)
+                    } else {
+                        Some(n)
+                    }
+                });
+                let Some(n) = value else {
+                    report[group][name] = Value::Null;
+                    report["distributions"][name] = Value::Null;
+                    continue 'field;
+                };
+                column.push(n);
+            }
+            report[group][name] = json!(column.iter().sum::<u64>());
+            column.sort_unstable();
+            let n = column.len();
+            report["distributions"][name] = if n == 0 {
+                Value::Null
+            } else {
+                json!({"median":column[(n-1)/2],"p90":column[n-1-n/10],
+                    "p95":column[n-1-n/20],"p99":column[n-1-n/100],"worst":column[n-1]})
+            };
+        }
+    }
+    report
+}
+
+fn population(rows: &[Routine]) -> (Value, Value) {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| row(json!(r.shape), r.detail()))
+        .collect();
+    (summary(&rows, false), summary(&rows, true))
+}
+
+fn family(recovered: &Population) -> Value {
+    let (raw, normalized) = population(&recovered.rows);
+    json!({"parser_version":1,"rules_version":1,"normalization_version":1,
+        "inclusion":"literal-routines","inputs":{"original":null,"recovered":recovered.inputs},
+        "original":null,"recovered":raw,"paired":null,
+        "normalized":{"original":null,"recovered":normalized,"paired":null}})
+}
+
+pub(crate) fn standalone(emitted: &str) -> Value {
+    family(&definitions([emitted]))
+}
+
+pub(crate) fn sources(files: &[String]) -> Value {
+    family(&definitions(files.iter().map(String::as_str)))
+}
+
+fn paired(
+    original: &[Value],
+    recovered: &[Value],
+    differences: [usize; 2],
+    normalized: bool,
+) -> Value {
+    let before = summary(original, normalized);
+    let after = summary(recovered, normalized);
+    let total = before["structure"]["subtrees"].as_u64().unwrap()
+        + after["structure"]["subtrees"].as_u64().unwrap();
+    let different = differences[usize::from(normalized)];
+    json!({"count":original.len(),"original":before,"recovered":after,"different_subtrees":different,
+        "total_subtrees":total,"subtree_difference_share":ratio(different as f64,total as usize)})
+}
+
 pub(super) fn compare(files: &[String], emitted: &str) -> Value {
     let original = definitions(files.iter().map(String::as_str));
     let recovered = definitions([emitted]);
-    let before = unique(&original);
-    let after = unique(&recovered);
+    let mut zil = family(&recovered);
+    let (raw, normalized) = population(&original.rows);
+    zil["original"] = raw;
+    zil["normalized"]["original"] = normalized;
+    zil["inputs"]["original"] = json!(original.inputs);
+    let before = unique(&original.rows);
+    let after = unique(&recovered.rows);
     let mut pairs = vec![];
-    for (key, a) in before {
+    let (mut left, mut right) = (vec![], vec![]);
+    let mut differences = [0, 0];
+    for (key, a) in &before {
         if let Some(b) = after.get(key) {
+            left.push(row(json!(a.shape), a.detail()));
+            right.push(row(json!(b.shape), b.detail()));
+            let raw = difference(&a.tree, &b.tree);
+            let normalized =
+                if a.tree.len() == a.normalized.len() && b.tree.len() == b.normalized.len() {
+                    raw
+                } else {
+                    difference(&a.normalized, &b.normalized)
+                };
+            differences[0] += raw;
+            differences[1] += normalized;
             pairs.push(
                 json!({"original":a.name,"recovered":b.name,"before":a.shape,"after":b.shape,
-                "different_subtrees":difference(a,b),
+                "original_span":a.span,"recovered_span":b.span,"before_detail":a.detail(),"after_detail":b.detail(),
+                "different_subtrees":raw,"normalized_different_subtrees":normalized,
                 "cognitive_ratio":ratio(b.shape.cognitive as f64,a.shape.cognitive)}),
             );
         }
     }
+    zil["paired"] = paired(&left, &right, differences, false);
+    zil["normalized"]["paired"] = paired(&left, &right, differences, true);
+    let coverage = |rows: &[Routine], unique: usize| {
+        let empty = rows.iter().filter(|r| r.messages.is_empty()).count();
+        json!({"no_message":empty,"ambiguous":rows.len()-empty-unique,"unmatched":unique-pairs.len()})
+    };
+    zil["pairing"] = json!({"method":"unique-message-multiset",
+        "original":coverage(&original.rows,before.len()),"recovered":coverage(&recovered.rows,after.len())});
     let stats =
         |rows: &[Routine]| distributions(&json!(rows.iter().map(|r| &r.shape).collect::<Vec<_>>()));
-    json!({"original":stats(&original),"recovered":stats(&recovered),"definitions":original.len(),"generated":recovered.len(),"pairs":pairs})
+    json!({"original":stats(&original.rows),"recovered":stats(&recovered.rows),"definitions":original.rows.len(),"generated":recovered.rows.len(),"pairs":pairs,"zil":zil})
 }
 
 /// Address identities keep the same handler paired across naming changes.
@@ -366,6 +664,16 @@ pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
         return Value::Null;
     };
     let previous = pair_index(before);
+    let compatible = [
+        "parser_version",
+        "rules_version",
+        "normalization_version",
+        "inclusion",
+    ]
+    .iter()
+    .all(|key| !old["zil"][key].is_null() && old["zil"][key] == new["zil"][key])
+        && old["zil"]["inputs"]["original"] == new["zil"]["inputs"]["original"];
+    let (mut source, mut baseline, mut candidate) = (vec![], vec![], vec![]);
     let mut stable = 0;
     let mut totals = BTreeMap::<_, i64>::new();
     let mut changes = vec![];
@@ -389,6 +697,15 @@ pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
             continue;
         }
         stable += 1;
+        if compatible
+            && a["before_detail"] == b["before_detail"]
+            && a["original_span"] == b["original_span"]
+            && a["after"].is_object()
+        {
+            source.push(row(b["before"].clone(), b["before_detail"].clone()));
+            baseline.push(row(a["after"].clone(), a["after_detail"].clone()));
+            candidate.push(row(b["after"].clone(), b["after_detail"].clone()));
+        }
         let mut delta = BTreeMap::new();
         let metrics = shape
             .iter()
@@ -410,13 +727,66 @@ pub(super) fn quality_delta(old: &Value, new: &Value) -> Value {
             changes.push(json!({"original":key.0,"recovered":b["recovered"],"delta":delta}));
         }
     }
-    json!({"stable":stable,"lost":before.len()-stable,"gained":after.len()-stable,
+    let zil = compatible.then(|| json!({"count":source.len(),"original":summary(&source,false),
+        "previous":summary(&baseline,false),"recovered":summary(&candidate,false),
+        "normalized":{"original":summary(&source,true),"previous":summary(&baseline,true),"recovered":summary(&candidate,true)}}));
+    json!({"zil":zil,"stable":stable,"lost":before.len()-stable,"gained":after.len()-stable,
         "delta":totals,"changes":changes})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_text_has_same_scores_and_inspectable_spans() {
+        let text = r#";"Ignore <COND>" <OBJECT BOX> <OBJECT BOX>
+            <ROUTINE A () <SET V <POP>> <PUSH 1> <NOT <EQUAL? ,X ,BOX ,MISS>> <TELL "a">>
+            <ROUTINE B () <REPEAT ((ROUTE 0)) <AGAIN>>> <ROUTINE BROKEN ("#;
+        let report = compare(&[text.into()], text);
+        let zil = &report["zil"];
+        assert_eq!(zil["original"], zil["recovered"]);
+        assert_eq!(standalone(text)["recovered"], zil["original"]);
+        assert_eq!(sources(&[text.into()]), standalone(text));
+        assert_eq!(zil["inputs"]["original"][0]["skipped"], 1);
+        assert_eq!(zil["original"]["routines"], 2);
+        assert_eq!(zil["paired"]["count"], 1);
+        assert_eq!(zil["paired"]["subtree_difference_share"], 0.0);
+        assert_eq!(zil["original"]["references"]["unresolved"], 1);
+        assert_eq!(zil["original"]["references"]["ambiguous"], 1);
+        assert_eq!(zil["original"]["expressions"]["stack_ops"], 2);
+        assert_eq!(zil["original"]["expressions"]["negations"], 1);
+        assert_eq!(zil["original"]["expressions"]["temporaries"], 2);
+        assert_eq!(zil["original"]["distributions"]["depth"]["worst"], 1);
+        let span = &report["pairs"][0]["original_span"];
+        assert_eq!(span[0], 0);
+        let start = span[1].as_u64().unwrap() as usize;
+        let end = span[2].as_u64().unwrap() as usize;
+        assert_eq!(&text[start..end], text.lines().nth(1).unwrap().trim());
+    }
+
+    #[test]
+    fn normalization_preserves_order_and_opaque_macro_arguments() {
+        let nested = r#"<ROUTINE A () <AND <X> <AND <Y> <NOT <Z>>>> <TELL "a">>"#;
+        let flat = r#"<ROUTINE A () <AND <X> <Y> <NOT <Z>>> <TELL "a">>"#;
+        let report = compare(&[nested.into()], flat);
+        assert_ne!(report["zil"]["paired"]["different_subtrees"], 0);
+        assert_eq!(
+            report["zil"]["normalized"]["paired"]["different_subtrees"],
+            0
+        );
+        let reversed = flat.replace("<Y> <NOT <Z>>", "<NOT <Z>> <Y>");
+        assert_ne!(
+            compare(&[nested.into()], &reversed)["zil"]["normalized"]["paired"]["different_subtrees"],
+            0
+        );
+        let opaque = sources(&[
+            "<DEFMAC M (X) .X>".into(),
+            "<ROUTINE A () <M <AND <X> <AND <Y> <Z>>>>>".into(),
+        ]);
+        assert_eq!(opaque["recovered"]["expressions"]["opaque_macros"], 1);
+        assert_eq!(opaque["recovered"], opaque["normalized"]["recovered"]);
+    }
 
     #[test]
     fn comparison_roles_use_each_sources_own_declarations() {
@@ -438,6 +808,10 @@ mod tests {
         );
         let pair = &new["pairs"][0];
         assert_eq!(pair["before"]["comparison_objects"], 3);
+        assert_eq!(
+            new["zil"]["paired"]["recovered"]["reference_positions"]["1"]["object"],
+            1
+        );
         assert_eq!(pair["before"]["comparison_numbers"], 1);
         assert_eq!(pair["before"]["comparison_actions"], 3);
         assert_eq!(pair["before"]["comparison_properties"], 1);
@@ -448,6 +822,19 @@ mod tests {
         let delta = quality_delta(&old, &new);
         assert_eq!(delta["delta"]["comparison_objects"], 1);
         assert_eq!(delta["delta"]["comparison_numbers"], -1);
+    }
+
+    #[test]
+    fn incompatible_or_missing_baseline_is_unavailable() {
+        let source = r#"<ROUTINE A () <TELL "a">>"#;
+        let current = compare(&[source.into()], source);
+        let mut old = current.clone();
+        old["zil"]["rules_version"] = json!(0);
+        assert!(quality_delta(&old, &current)["zil"].is_null());
+        old["zil"] = Value::Null;
+        assert!(quality_delta(&old, &current)["zil"].is_null());
+        let revised = compare(&[format!("{source} ")], source);
+        assert!(quality_delta(&revised, &current)["zil"].is_null());
     }
 
     #[test]
@@ -494,6 +881,10 @@ mod tests {
         );
         let report = quality_delta(&old, &new);
         assert_eq!(report["stable"], 2);
+        assert_eq!(report["zil"]["count"], 2);
+        assert_eq!(report["zil"]["original"]["expressions"]["forms"], 2);
+        assert_eq!(report["zil"]["previous"]["expressions"]["forms"], 3);
+        assert_eq!(report["zil"]["recovered"]["expressions"]["forms"], 2);
         assert_eq!(report["lost"], 1);
         assert_eq!(report["gained"], 1);
         assert_eq!(report["delta"]["numbers"], 0);
@@ -556,7 +947,11 @@ mod tests {
     fn ambiguous_messages() {
         let a = r#"<ROUTINE A () <TELL "duplicate">>"#;
         let b = r#"<ROUTINE B () <TELL "duplicate">>"#;
-        assert_eq!(compare(&[a.into(), b.into()], a)["pairs"], json!([]));
+        let report = compare(&[a.into(), b.into()], a);
+        assert_eq!(report["pairs"], json!([]));
+        assert_eq!(report["zil"]["pairing"]["original"]["ambiguous"], 2);
+        assert_eq!(report["zil"]["pairing"]["recovered"]["unmatched"], 1);
+        assert!(report["zil"]["paired"]["subtree_difference_share"].is_null());
         assert_eq!(compare(&[a.into()], &format!("{a}{b}"))["pairs"], json!([]));
     }
 }
