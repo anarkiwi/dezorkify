@@ -3664,6 +3664,8 @@ func.func @start() -> i16 {
   %i = z.random %two
   %j = z.random %two
   %word = z.loadw %src[%i]
+  cf.br ^copy_fields
+^copy_fields:
   z.storew %word, %dst[%i]
   z.storew %word, %other[%j]
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 257>]

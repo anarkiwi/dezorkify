@@ -278,6 +278,11 @@ fn pass_schedules_keep_native_evidence() {
             .unwrap()
             > 0
     );
+    let profile = &report["games"]["lamp"]["recovered"]["mlir"];
+    assert!(profile["accesses"].as_u64().unwrap() >= 2);
+    assert_eq!(profile["unrestricted_bases"], 0);
+    assert_eq!(profile["unrestricted_indices"], 0);
+    assert_eq!(profile["unrestricted"], 0);
     assert!(read("lamp/recovered/solve.json").is_array());
     assert!(read("lamp/recovered/passes.json").is_array());
     assert!(read("lamp/recovered/facts.json")["routines"][0]["flow"].is_array());

@@ -55,7 +55,7 @@ func.func @start() -> i16 {
   %2 = arith.cmpi sle, %1, %last : i16
   cf.cond_br %2, ^few(%1 : i16), ^many(%b : i16)
 ^many(%q: i16):
-  // CHECK: z.loadb{{.*}}z.ends = [#z.end<next 1100 to 1200, 1100 to 65536>], {{.*}}#z.range<-32768 to 32766 by 2>, #z.numbers<0>
+  // CHECK: z.loadb{{.*}}z.ends = [#z.end<next 1100 to 1200, 1100 to 65536>], {{.*}}#z.range<1100 to 1198 by 2>, #z.numbers<0>
   %3 = z.loadb %q[%zero]
   %4 = arith.addi %q, %two : i16
   %5 = arith.cmpi eq, %3, %zero : i16
@@ -228,7 +228,7 @@ func.func @start() -> i16 {
   // CHECK: z.loadb{{.*}}z.assumes = ["TABLES", "NEXT"], z.ends = [#z.end<format 200 to 256, 202 to 256>]
   %1 = z.loadb %a[%any0]
   %any1 = z.loadw %zero[%zero]
-  // CHECK: z.loadb{{.*}}z.ends = [#z.end<format 260 to 266, 262 to 266>]
+  // CHECK: z.loadb{{.*}}z.ends = [#z.end<format 260 to 266, 262 to 266>]{{.*}}z.in = [#z.numbers<260>, #z.numbers<0, 1, 2, 3, 4, 5>]
   %2 = z.loadb %b[%any1]
   // CHECK: z.loadw{{.*}} {z.in = [#z.numbers<-2>, unit]}
   %3 = z.loadw %last[%any1]
@@ -583,6 +583,156 @@ func.func @cursor() -> i16 {
   %word = z.loadw %ptr[%zero]
   // CHECK-NEXT: arith.addi{{.*}}z.out = [#z.range<-32766 to 32766 by 4>]
   %after = arith.addi %ptr, %four : i16
+  return %after : i16
+}
+}
+
+// -----
+
+// Counted blocks rounded to whole words, with the displacement first.
+module attributes {z.version = 3 : i32, z.entry = @padded, z.dynamic_end = 64 : i32,
+  z.bytes = dense<"0x0300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000640068006c007000740078007c008000840088008c009000940098009c00a000a400a8010a0b00010b0c00010c0d00010d0e00010e0f00010f100001101100011112000112130001131400011415000115160001161700011718000118190001191a00011a1b00011b1c00"> : tensor<172xi8>} {
+// CHECK-LABEL: func.func @padded
+func.func @padded() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %table = arith.constant 64 : i16
+  %index = z.loadw %zero[%zero]
+  // CHECK: z.loadw{{.*}}#z.end<next 64 to 100
+  %base = z.loadw %table[%index]
+  %count = z.loadb %base[%zero]
+  %first = arith.addi %one, %base : i16
+  cf.br ^head(%count, %first : i16, i16)
+^head(%left: i16, %ptr: i16):
+  %value = z.loadb %ptr[%zero]
+  %two = arith.constant 2 : i16
+  %advance = arith.addi %two, %ptr : i16
+  %decr = arith.subi %left, %one : i16
+  %more = arith.cmpi sgt, %decr, %zero : i16
+  cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end
+^end:
+  return %value : i16
+}
+}
+// -----
+
+// A nonzero trailing byte is not padding.
+module attributes {z.version = 3 : i32, z.entry = @invalid, z.dynamic_end = 64 : i32,
+  z.bytes = dense<"0x0300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000640068006c007000740078007c008000840088008c009000940098009c00a000a400a8010a0b00010b0c00010c0d00010d0e00010e0f00010f100001101100011112000112130001131400011415000115160001161700011718000118190001191a00011a1b00011b1cff"> : tensor<172xi8>} {
+// CHECK-LABEL: func.func @invalid
+func.func @invalid() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %table = arith.constant 64 : i16
+  %index = z.loadw %zero[%zero]
+  // CHECK-NOT: z.loadw{{.*}}#z.end<next 64 to 100
+  %base = z.loadw %table[%index]
+  %count = z.loadb %base[%zero]
+  %first = arith.addi %one, %base : i16
+  cf.br ^head(%count, %first : i16, i16)
+^head(%left: i16, %ptr: i16):
+  %value = z.loadb %ptr[%zero]
+  %two = arith.constant 2 : i16
+  %advance = arith.addi %two, %ptr : i16
+  %decr = arith.subi %left, %one : i16
+  %more = arith.cmpi sgt, %decr, %zero : i16
+  cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end
+^end:
+  return %value : i16
+}
+}
+
+// -----
+
+// A counted pointer vector names contiguous counted tables. A gap
+// between the two records in the second vector invalidates its layout.
+module attributes {z.version = 3 : i32, z.entry = @start, z.dynamic_end = 64 : i32,
+    z.bytes = dense<"0x0300000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010007000200080009000000000000000200400044000000000002004000460000"> : tensor<98xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %a = arith.constant 80 : i16
+  %b = arith.constant 90 : i16
+  %i = z.loadw %zero[%zero]
+  %n = z.loadw %a[%zero]
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<length 80 to 86, 86 to 256>{{.*}}z.out = [#z.numbers<2, 64, 68>]
+  %p = z.loadw %a[%i]
+  %m = z.loadw %b[%zero]
+  // CHECK-NOT: #z.end<length 90
+  %q = z.loadw %b[%i]
+  return %p : i16
+}
+}
+
+// -----
+
+// Only the first traversal must dereference the cursor before advancing.
+module attributes {z.version = 3 : i32, z.entry = @first,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @first
+func.func @first() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %four = arith.constant 4 : i16
+  %base = arith.constant 1002 : i16
+  %end = arith.constant 1022 : i16
+  %i = z.loadw %zero[%zero]
+  %offset = arith.muli %i, %four : i16
+  %at = arith.addi %base, %offset : i16
+  %next = z.loadw %end[%zero]
+  %flag = arith.cmpi ne, %next, %i : i16
+  cf.cond_br %flag, ^start(%at : i16), ^start(%zero : i16)
+^start(%p: i16):
+  cf.br ^head(%p, %zero : i16, i16)
+^head(%ptr: i16, %state: i16):
+  %first = arith.cmpi eq, %state, %zero : i16
+  cf.cond_br %first, ^load, ^advance
+^load:
+  %word = z.loadw %ptr[%zero]
+  // CHECK: arith.addi{{.*}}z.out = [#z.range<-32766 to 32766 by 4>]
+  %after = arith.addi %ptr, %four : i16
+  %stop = arith.cmpi eq, %word, %one : i16
+  cf.cond_br %stop, ^done, ^advance
+^advance:
+  %new = arith.addi %ptr, %four : i16
+  cf.br ^head(%new, %one : i16, i16)
+^done:
+  return %after : i16
+}
+}
+
+// -----
+
+// A marker can advance before the first dereference.
+module attributes {z.version = 3 : i32, z.entry = @later,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @later
+func.func @later() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %four = arith.constant 4 : i16
+  %base = arith.constant 1002 : i16
+  %end = arith.constant 1022 : i16
+  %i = z.loadw %zero[%zero]
+  %offset = arith.muli %i, %four : i16
+  %at = arith.addi %base, %offset : i16
+  %next = z.loadw %end[%zero]
+  %flag = arith.cmpi ne, %next, %i : i16
+  cf.cond_br %flag, ^start(%at : i16), ^start(%zero : i16)
+^start(%p: i16):
+  cf.br ^head(%p, %one : i16, i16)
+^head(%ptr: i16, %state: i16):
+  %first = arith.cmpi eq, %state, %zero : i16
+  cf.cond_br %first, ^load, ^advance
+^load:
+  %word = z.loadw %ptr[%zero]
+  // CHECK: arith.addi{{.*}}z.out = [#z.range<-32768 to 32766 by 2>]
+  %after = arith.addi %ptr, %four : i16
+  %stop = arith.cmpi eq, %word, %one : i16
+  cf.cond_br %stop, ^done, ^advance
+^advance:
+  %new = arith.addi %ptr, %four : i16
+  cf.br ^head(%new, %zero : i16, i16)
+^done:
   return %after : i16
 }
 }

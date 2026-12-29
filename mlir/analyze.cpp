@@ -830,6 +830,7 @@ private:
       join(ever[variable], value, value, false);
   }
   void system(z::Sys op);
+  Any scan(z::Scan op, Any key, Any table, Any count, Any form);
   Any load(Operation *op, unsigned which, Any base, Any index, int width);
   /// Write a value to some cells. One that is written for sure has nothing else
   /// after that, unless the operation may not write.
@@ -943,7 +944,7 @@ private:
   bool isOpen(Operation *op) const;
   bool stays(Operation *op, Any from, z::EndKind why);
   bool excludesFlags(Operation *op, Any base);
-  Any indexWithin(Operation *op, Any base, Any index, ArrayRef<z::End> tables);
+  void project(Operation *op, Any &base, Any &index, ArrayRef<z::End> tables);
   Any afterLoads(Operation *op, Value value, Any any);
   ArrayRef<z::End> endsOf(const z::Ends *ends, Operation *op, Any base);
 
@@ -971,11 +972,14 @@ private:
   std::optional<z::Objects> objects;
   DominanceInfo &dominance;
   std::unique_ptr<Cycles> cycles;
-  /// Matching loads and stores within a block. A load's partition lives
-  /// through this visit only, including across intervening writes.
+  /// A store uses the field values at its dominating load. The partition
+  /// can grow even when the union of all the fields stays the same.
+  struct Partition : Tracked {
+    SmallVector<std::pair<Any, Any>, 0> parts;
+  };
   DenseMap<Operation *, Operation *> copies, stores;
   Operation *lastStore(Operation *load);
-  DenseMap<Operation *, SmallVector<std::pair<Any, Any>, 0>> fields;
+  DenseMap<Operation *, Partition> fields;
   const z::Equals &equals;
   const DenseMap<Block *, z::Loop> &loops;
 
@@ -1298,7 +1302,7 @@ LogicalResult Analyzer::initialize() {
         if (!isa<z::Storeb, z::Storew>(op))
           continue;
         Operation *source = first(op.getOperand(0)).getDefiningOp();
-        if (source && source->getBlock() == block &&
+        if (source && dominance.properlyDominates(source, &op) &&
             (isa<z::Storeb>(op) ? isa<z::Loadb>(source)
                                 : isa<z::Loadw>(source)) &&
             first(source->getOperand(1)) == first(op.getOperand(2))) {
@@ -1776,6 +1780,10 @@ void Analyzer::runLoop(Block *block) {
       records && !told[records->first])
     told[records->first] = records->second;
   loop.countdown(sets, {known, compute}, told);
+  if (limits)
+    loop.cursors(
+        sets, {known, compute},
+        [&](Operation *op, Any base) { return excludesFlags(op, base); }, told);
   for (auto [argument, any] : llvm::zip(block->getArguments(), told)) {
     Known &state = stateOf(argument);
     Any before = state.value(), run = state.run.value_or(nullptr);
@@ -1861,40 +1869,55 @@ ArrayRef<z::End> Analyzer::endsOf(const z::Ends *ends, Operation *op,
 
 /// Invert the guarded effective address in the 16-bit address ring. Word
 /// indices differing by half the address space have the same image.
-Any Analyzer::indexWithin(Operation *op, Any base, Any index,
-                          ArrayRef<z::End> tables) {
-  if (base->all().empty() || !index->all().empty() ||
+void Analyzer::project(Operation *op, Any &base, Any &index,
+                       ArrayRef<z::End> tables) {
+  bool findBase = base->all().empty();
+  if (findBase == index->all().empty() ||
       !isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op) ||
-      llvm::all_of(
-          tables,
-          [](const auto &end) { return end.why == z::EndKind::Format; }) ||
       !llvm::all_of(tables, [&](const auto &end) {
         return stays(op, base->from, end.why);
       }))
-    return index;
+    return;
   int width = isa<z::Loadw, z::Storew>(op) ? 2 : 1;
   llvm::BitVector allowed(MemoryBytes);
-  for (int number : base->all()) {
-    int start = uint16_t(number);
-    const auto *own = tableOf(tables, start);
-    for (auto &table : own ? ArrayRef<z::End>(*own) : tables) {
-      for (int wrap = 0; wrap <= width; ++wrap) {
-        int by = wrap * MemoryBytes - start;
-        int first = std::max(0, table.start + by + width - 1) / width;
-        int limit = std::min(MemoryBytes, (table.end + by) / width);
-        if (first < limit)
-          allowed.set(first, limit);
+  if (findBase) {
+    // A computed base may lie outside every table. Only its displaced
+    // address has to fit, including the last byte of a word.
+    for (int number : index->all()) {
+      int offset = uint16_t(width * number);
+      for (auto &table : tables) {
+        for (int by : {-offset, MemoryBytes - offset}) {
+          int first = std::max(0, table.start + by);
+          int limit = std::min(MemoryBytes, table.end + by - width + 1);
+          if (first < limit)
+            allowed.set(first, limit);
+        }
       }
     }
-  }
+  } else
+    for (int number : base->all()) {
+      int start = uint16_t(number);
+      const auto *own = tableOf(tables, start);
+      for (auto &table : own ? ArrayRef<z::End>(*own) : tables) {
+        for (int wrap = 0; wrap <= width; ++wrap) {
+          int by = wrap * MemoryBytes - start;
+          int first = std::max(0, table.start + by + width - 1) / width;
+          int limit = std::min(MemoryBytes, (table.end + by) / width);
+          if (first < limit)
+            allowed.set(first, limit);
+        }
+      }
+    }
   if (allowed.all())
-    return index;
+    return;
+  Any &operand = findBase ? base : index;
   SmallVector<int> values;
   for (unsigned n : allowed.set_bits())
-    if (index->contains(int16_t(n)))
+    if (operand->contains(int16_t(n)))
       values.push_back(int16_t(n));
   // An empty projection signals a possible violation to the checker.
-  return values.empty() ? index : sets.of(values, index->from, true);
+  if (!values.empty())
+    operand = sets.of(values, operand->from, !findBase);
 }
 
 /// A dereference also constrains subsequent uses of the same SSA value.
@@ -3258,6 +3281,52 @@ void Analyzer::branch(BranchOpInterface op) {
   }
 }
 
+/// A successful scan returns a field address, never the field value.
+/// In a fixed table only the first occurrence of each key is reachable.
+Any Analyzer::scan(z::Scan op, Any key, Any table, Any count, Any form) {
+  Any miss = sets.of(0);
+  if (!count->low && !count->high)
+    return miss;
+  if (table->few.empty() || form->low != form->high)
+    return sets.all;
+  int stride = form->low & 127;
+  int width = (form->low & 128) ? 2 : 1;
+  if (width == 1 && (key->high < 0 || key->low > UINT8_MAX))
+    return miss;
+  auto ends = endsOf(limits, op, table);
+  SmallVector<int> addresses;
+  for (int number : table->few) {
+    int start = uint16_t(number);
+    int n = !stride ? 1 : count->low < 0 ? UINT16_MAX : count->high;
+    if (const auto *end = tableOf(ends, start);
+        stride && end && start + width <= end->end &&
+        end->end - width + stride < MemoryBytes &&
+        start + (n - 1) * stride + width > end->end &&
+        stays(op, table->from, end->why))
+      n = 1 + (end->end - start - width) / stride;
+    if (start + (n - 1) * stride + width > MemoryBytes)
+      return sets.all;
+    llvm::DenseSet<int> seen;
+    bool canMiss = true;
+    for (int i = 0; i < n; ++i) {
+      int at = start + i * stride;
+      if (isFixed({at, at, 0, width})) {
+        int field = width == 1 ? byteAt(at) : wordAt(at);
+        if (!key->contains(field) || !seen.insert(field).second)
+          continue;
+        if (key->low == key->high && i < count->low)
+          canMiss = false;
+      }
+      addresses.push_back(int16_t(at));
+      if (!canMiss)
+        break;
+    }
+    if (canMiss)
+      addresses.push_back(0);
+  }
+  return sets.of(addresses, table->from, true);
+}
+
 /// What an instruction of the interpreter does to memory and to the flow.
 void Analyzer::system(z::Sys op) {
   ValueRange values = op.getValues();
@@ -3435,18 +3504,25 @@ bool Analyzer::act(Operation *op) {
         accesses[op] = {in[0], in[1], isOpen(op)};
         int width = isa<z::Loadw>(op) ? 2 : 1;
         auto found = fields.find(op);
-        if (found != fields.end())
-          found->second.clear();
         if (found == fields.end() || in[1]->few.size() < 2) {
+          if (found != fields.end() && !found->second.parts.empty()) {
+            found->second.parts.clear();
+            change(found->second, true);
+          }
           give(op.getValue(), load(op, 0, in[0], in[1], width));
           return true;
         }
         Any joined = nullptr;
+        SmallVector<std::pair<Any, Any>, 0> parts;
         for (int n : in[1]->few) {
           Any index = sets.of(n);
           Any value = load(op, 0, in[0], index, width);
-          found->second.emplace_back(index, value);
+          parts.emplace_back(index, value);
           joined = sets.join(joined, value);
+        }
+        if (found->second.parts != parts) {
+          found->second.parts = std::move(parts);
+          change(found->second, true);
         }
         give(op.getValue(), joined);
         return true;
@@ -3455,7 +3531,7 @@ bool Analyzer::act(Operation *op) {
         accesses[op] = {in[1], in[2], isOpen(op)};
         int width = isa<z::Storew>(op) ? 2 : 1;
         if (Operation *source = copies.lookup(op)) {
-          auto &parts = fields[source];
+          const auto &parts = read(fields[source]).parts;
           // A strong update of a global requires a unique destination.
           auto where = span(in[1], in[2], width);
           if (!parts.empty() && where &&
@@ -3490,7 +3566,7 @@ bool Analyzer::act(Operation *op) {
           } else
             unknownMemory(false);
         }
-        other();
+        give(op.getAddress(), scan(op, in[0], in[1], in[2], in[3]));
         return true;
       })
       .Case([&](z::Copy op) {
@@ -3498,9 +3574,11 @@ bool Analyzer::act(Operation *op) {
         int size = std::max(std::abs(sizes->low), std::abs(sizes->high));
         if (size == 0)
           return true;
-        // Without a size it has no known end.
-        bool open = sets.with(sizes, nullptr) == sets.anywhere;
         bool isEven = sizes->low % 2 == 0 && sizes->stride % 2 == 0;
+        // An arbitrary word count doubled to bytes has no known end either.
+        bool open =
+            sets.with(sizes, nullptr) ==
+            (isEven ? sets.range(INT16_MIN, INT16_MAX - 1, 2) : sets.anywhere);
         auto write = [&](unsigned which, Any to, bool sure) {
           bool clears = which == 0;
           // A copy forwards can repeat a byte of its own, which parts words.
@@ -3720,7 +3798,7 @@ z::Ends Analyzer::ends() {
     return width == 2 ? wordAt(address) : byteAt(address);
   };
   // A vector immediately followed by the counted blocks it indexes.
-  // Each pointer must coincide with the end of the preceding block.
+  // Blocks are either packed or individually rounded to whole words.
   SmallVector<int> records;
   for (const auto &entry : loops) {
     auto shape = entry.second.layout();
@@ -3742,6 +3820,7 @@ z::Ends Analyzer::ends() {
     size_t before = records.size();
     int width = isa<z::Loadb>(shape->count) ? 1 : 2;
     int64_t next = first;
+    std::optional<bool> padded;
     for (int slot = start; slot < first; slot += 2) {
       if (next != uint16_t(wordAt(slot)) || next + width > staticEnd)
         break;
@@ -3751,6 +3830,15 @@ z::Ends Analyzer::ends() {
       int64_t end = next + shape->first + int64_t(count) * shape->stride;
       if (end > staticEnd)
         break;
+      if ((end - next) % 2) {
+        if (!padded && slot + 2 < first)
+          padded = uint16_t(wordAt(slot + 2)) == end + 1;
+        if (padded.value_or(false)) {
+          if (end == staticEnd || byteAt(end))
+            break;
+          ++end;
+        }
+      }
       records.push_back(next);
       next = end;
     }
@@ -3836,8 +3924,8 @@ void Analyzer::tell(const z::Ends &tables,
           auto access = accesses.find(&op);
           Any base = access == accesses.end() ? nullptr : access->second.base;
           auto ends = base ? endsOf(&tables, &op, base) : ArrayRef<z::End>();
-          if (!ends.empty() && !in.empty())
-            in.back() = indexWithin(&op, base, in.back(), ends);
+          if (!ends.empty() && in.size() >= 2 && base == in[in.size() - 2])
+            project(&op, in[in.size() - 2], in.back(), ends);
           for (Any any : in)
             told.in.push_back(fact(any));
           for (const z::End &end : ends) {

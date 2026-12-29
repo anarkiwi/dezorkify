@@ -154,3 +154,73 @@ func.func @walk() -> i16 {
   return %cursor : i16
 }
 }
+
+// -----
+
+// Fixed scans stop at the first match. Mutable tables preserve stride and
+// allow a miss. A zero stride repeatedly checks the same address.
+module attributes {z.version = 6 : i32, z.entry = @find,
+    z.dynamic_end = 96 : i32, z.static_end = 112 : i32,
+    z.bytes = dense<[
+        6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 2, 0, 1]> : tensor<102xi8>} {
+// CHECK-LABEL: func.func @find
+func.func @find() -> i16 {
+  %fixed = arith.constant 96 : i16
+  %mutable = arith.constant 80 : i16
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %count = arith.constant 3 : i16
+  %words = arith.constant 130 : i16
+  %stride = arith.constant 4 : i16
+  %key = z.loadw %zero[%zero]
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<96>]
+  %found = z.scan %one, %fixed, %count, %words
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<0, 96, 98>]
+  %any = z.scan %key, %fixed, %count, %words
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<0, 80, 84, 88>]
+  %possible = z.scan %key, %mutable, %count, %stride
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<0, 80>]
+  %same = z.scan %key, %mutable, %count, %zero
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<0>]
+  %empty = z.scan %key, %mutable, %zero, %stride
+  %large = arith.constant 256 : i16
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<0>]
+  %impossible = z.scan %large, %mutable, %count, %stride
+  // CHECK: z.scan{{.*}}z.out = [#z.numbers<97>]
+  %byte = z.scan %one, %fixed, %count, %one
+  return %found : i16
+}
+}
+
+// -----
+
+// A clearing copy with an unconstrained even byte count can cross the
+// dynamic boundary. Its own table changes, an unrelated table stays apart.
+module attributes {z.version = 6 : i32, z.entry = @clear,
+    z.dynamic_end = 256 : i32, z.static_end = 512 : i32,
+    z.bytes = dense<1> : tensor<114xi8>} {
+// CHECK-LABEL: func.func @clear
+func.func @clear() -> i16 {
+  %zero = arith.constant 0 : i16
+  %two = arith.constant 2 : i16
+  %value = arith.constant 7 : i16
+  %table = arith.constant 96 : i16
+  %other = arith.constant 112 : i16
+  %count = z.loadw %zero[%zero]
+  %size = arith.muli %count, %two : i16
+  z.storew %value, %table[%zero]
+  // CHECK: z.copy{{.*}}z.apart = [#z.numbers<96>, unit, unit], z.assumes = ["BOUNDS"]
+  z.copy %table, %zero, %size
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 7, 257>]
+  %own = z.loadw %table[%zero]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<257>]
+  %separate = z.loadw %other[%zero]
+  return %own : i16
+}
+}

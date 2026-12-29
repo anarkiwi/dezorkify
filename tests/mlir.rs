@@ -664,12 +664,12 @@ fn room_for_code() -> Vec<u8> {
     make::single(5, make::forms(5)[0], 2, make::Way::Locals, 0, true).0
 }
 
-/// scan_table word address 1 -> sp, which gives the address if the word is there. The analysis does
-/// not know that.
-fn find(bytes: &[u8], address: u16) -> [u8; 9] {
-    let at = usize::from(address);
-    let [high, low] = address.to_be_bytes();
-    [0xf7, 0x07, bytes[at], bytes[at + 1], high, low, 1, 0, 0xc2]
+/// Derive an opaque address from the release word in the header.
+fn opaque_address(bytes: &[u8], address: u16) -> [u8; 10] {
+    let release = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let [high, low] = release.wrapping_sub(address).to_be_bytes();
+    // loadw 0 1 -> sp; sub sp displacement -> sp
+    [0x0f, 0, 1, 0, 0xd5, 0x8f, 0, high, low, 0]
 }
 
 /// The routine that the story starts with is a target like others if data names it.
@@ -696,11 +696,11 @@ fn an_assumption_that_is_broken_is_named() {
     let code = [
         // store g05 5
         &[0x0d, 21, 5][..],
-        &find(&story, global as u16),
+        &opaque_address(&story, global as u16),
         // storew sp 0 7; inc g05; rtrue
         &[0xe1, 0x97, 0, 0, 7, 0x95, 21, 0xb0],
     ];
-    assert_eq!(opened("a store", &story, &code), [12]);
+    assert_eq!(opened("a store", &story, &code), [13]);
 }
 
 /// A store from the address of a global can go to that one, and is assumed to go to no other. Nor is
@@ -715,18 +715,18 @@ fn a_global_that_is_written_from_elsewhere_is_named() {
     let read = [0x74, 21, 22, 23, 0xb0];
     // storeb own sp 7
     let store = [0xe2, 0x27, own.to_be_bytes()[0], own.to_be_bytes()[1], 0, 7];
-    for (to, open) in [(own, vec![]), (other, vec![15])] {
-        let code = [&find(&story, to)[..], &less(own), &store, &read];
+    for (to, open) in [(own, vec![]), (other, vec![16])] {
+        let code = [&opaque_address(&story, to)[..], &less(own), &store, &read];
         assert_eq!(opened("a store", &story, &code), open);
     }
     // store [sp] 7, to g06
     let code = [
-        &find(&story, other)[..],
+        &opaque_address(&story, other)[..],
         &less(other - 22),
         &[0xcd, 0x9f, 0, 7],
         &read,
     ];
-    assert_eq!(opened("a number", &story, &code), [15]);
+    assert_eq!(opened("a number", &story, &code), [16]);
 }
 
 /// A store through an unknown address writes to a property that is read by its number.
@@ -736,19 +736,19 @@ fn a_property_that_is_written_by_an_address_is_named() {
     let objects = Story::new(story.clone()).unwrap().objects().unwrap();
     let property = &objects[0].properties[0];
     let code = [
-        &find(&story, property.address as u16)[..],
+        &opaque_address(&story, property.address as u16)[..],
         // storeb sp 0 77; get_prop 1 property -> g05; rtrue
         &[0xe2, 0x97, 0, 0, 77, 0x11, 1, property.id, 21, 0xb0],
     ];
-    assert_eq!(opened("a property", &story, &code), [9]);
+    assert_eq!(opened("a property", &story, &code), [10]);
     // The same, but loadb or loadw reads the property by its address.
     let [high, low] = (property.address as u16).to_be_bytes();
     let load = if property.data.len() == 1 { 0xd0 } else { 0xcf };
     let code = [
-        &find(&story, property.address as u16)[..],
+        &opaque_address(&story, property.address as u16)[..],
         &[0xe2, 0x97, 0, 0, 77, load, 0x1f, high, low, 0, 21, 0xb0],
     ];
-    assert_eq!(opened("a property by its address", &story, &code), [9]);
+    assert_eq!(opened("a property by its address", &story, &code), [10]);
 }
 
 /// An access through the address of a property is assumed to stay in its data.
@@ -785,7 +785,11 @@ fn an_access_that_leaves_its_table_is_named() {
     // What is left of the address is an index that the analysis does not know.
     let index = |n: u16| {
         let [h, l] = (table - n).to_be_bytes();
-        [&find(&story, table)[..], &[0xd5, 0x8f, 0, h, l, 0]].concat()
+        [
+            &opaque_address(&story, table)[..],
+            &[0xd5, 0x8f, 0, h, l, 0],
+        ]
+        .concat()
     };
     // loadw next 0 -> g06; rtrue
     let rest = [0xcf, 0x1f, nh, nl, 0, 22, 0xb0];
@@ -800,7 +804,7 @@ fn an_access_that_leaves_its_table_is_named() {
         ("a store", &store),
         ("a search", &scan),
     ] {
-        for (n, count, open) in [(1, 2, vec![]), (2, 3, vec![15])] {
+        for (n, count, open) in [(1, 2, vec![]), (2, 3, vec![16])] {
             let n = if name == "a search" { count } else { n };
             let code = [&index(n), access, &rest];
             assert_eq!(opened(name, &story, &code), open, "{name}");
@@ -823,7 +827,7 @@ fn an_access_that_leaves_its_table_is_named() {
     let end = ("next".to_owned(), u32::from(next));
     assert_eq!(ends(&[]), [end.clone(), end]);
     let all = ("format".to_owned(), make::STATIC as u32);
-    assert_eq!(ends(&[start as u32 + 15]), [all]);
+    assert_eq!(ends(&[start as u32 + 16]), [all]);
 }
 
 /// What is read from a table is written through something that is assumed to be apart from it: an
@@ -834,18 +838,18 @@ fn a_table_that_is_written_from_elsewhere_is_named() {
     let (other, table) = (make::TABLES as u16, make::TABLES as u16 + 2);
     story[make::TABLES..make::TABLES + 4].copy_from_slice(&[40, 0, 1, 2]);
     let ([h, l], [oh, ol]) = (table.to_be_bytes(), other.to_be_bytes());
-    let find = find(&story, table);
+    let find = opaque_address(&story, table);
     // loadw table 0 -> g05; rtrue
     let read = [0xcf, 0x1f, h, l, 0, 21, 0xb0];
     // sub sp address -> sp
     let less = |by: u16| [0xd5, 0x8f, 0, by.to_be_bytes()[0], by.to_be_bytes()[1], 0];
     // storew sp 0 7
     let code = [&find[..], &[0xe1, 0x97, 0, 0, 7], &read];
-    assert_eq!(opened("an address", &story, &code), [9]);
+    assert_eq!(opened("an address", &story, &code), [10]);
     // storeb other sp 7
     let store = [0xe2, 0x27, oh, ol, 0, 7];
     let code = [&find[..], &less(other), &store, &read];
-    assert_eq!(opened("a table", &story, &code), [15]);
+    assert_eq!(opened("a table", &story, &code), [16]);
     // output_stream 3 other; print_char 'x'; output_stream -3
     let print = [
         0xf3, 0x4f, 3, oh, ol, 0xe5, 0x7f, b'x', 0xf3, 0x3f, 0xff, 0xfd,
@@ -1298,10 +1302,10 @@ fn what_is_open_is_open_in_all_runs() {
     let (own, start) = (make::GLOBALS as u16 + 10, make::SINGLE + 1);
     let [high, low] = own.to_be_bytes();
     let code = [
-        &find(&story, own)[..],
+        &opaque_address(&story, own)[..],
         // storew sp 0 7
         &[0xe1, 0x97, 0, 0, 7],
-        &find(&story, own),
+        &opaque_address(&story, own),
         // store g06 5; storeb own sp 7; add g05 g06 -> g07; rtrue
         &[
             0x0d, 22, 5, 0xe2, 0x27, high, low, 0, 7, 0x74, 21, 22, 23, 0xb0,
@@ -1310,7 +1314,7 @@ fn what_is_open_is_open_in_all_runs() {
     let code = code.concat();
     story[start..start + code.len()].copy_from_slice(&code);
     let story = Story::new(story).unwrap();
-    let options = format!("globals=true open={}", start + 9);
+    let options = format!("globals=true open={}", start + 10);
     let (_, more) = needs_hold("two stores", &story, &options, None);
     assert!(more > 0);
 }
