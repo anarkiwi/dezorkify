@@ -156,6 +156,7 @@ private:
   void addGlobals(const Place &place);
   void writeStory(json::OStream &to);
 
+  bool startup = false;
   ModuleOp module;
   const z::Told &told;
   const z::Solution &solution;
@@ -248,6 +249,7 @@ void Writer::names(json::OStream &to, StringRef key, Attribute all) {
 FailureOr<unsigned> Writer::fact(Operation &op, bool never,
                                  std::optional<int> why) {
   auto results = solution.lookup(&op);
+  startup |= results.contains("z.start_address");
   for (NamedAttribute attribute : op.getAttrs())
     if (attribute.getName().strref().starts_with("z.") &&
         attribute.getName() != "z.given" &&
@@ -289,6 +291,8 @@ FailureOr<unsigned> Writer::fact(Operation &op, bool never,
   return facts.add([&](json::OStream &to) {
     to.object([&] {
       to.attribute("name", op.getName().getStringRef());
+      if (auto at = results.getAs<IntegerAttr>("z.start_address"))
+        to.attribute("start_address", at.getInt());
       if (never)
         to.attribute("never", true);
       for (auto &[key, all] : lists)
@@ -449,11 +453,12 @@ void Writer::write(json::OStream &to) {
   to.object([&] {
     to.attributeArray("version", [&] {
       to.value(Major);
-      to.value(
-          llvm::any_of(routines, [](const Code &c) { return !c.flow.empty(); })
-              ? 4
-          : told.roles ? Minor
-                       : 1);
+      to.value(startup ? 5
+               : llvm::any_of(routines,
+                              [](const Code &c) { return !c.flow.empty(); })
+                   ? 4
+               : told.roles ? Minor
+                            : 1);
     });
     if (auto version = module->getAttrOfType<StringAttr>("z.dezorkify"))
       to.attribute("dezorkify", version.getValue());

@@ -11,7 +11,7 @@ use std::{
 use thiserror::Error as ThisError;
 
 /// The version of the format that is read. A file with another major version is refused.
-const VERSION: [u32; 2] = [1, 4];
+const VERSION: [u32; 2] = [1, 5];
 /// Variables from this one are globals.
 const FIRST_GLOBAL: u8 = 16;
 const GLOBALS: usize = 256 - FIRST_GLOBAL as usize;
@@ -240,6 +240,7 @@ struct Fact {
     apart: Vec<u32>,
     #[serde(default)]
     ends: Vec<TableEnd>,
+    start_address: Option<u16>,
     targets: Option<Vec<u32>>,
     needs: Option<usize>,
     #[serde(default)]
@@ -492,6 +493,14 @@ impl Fact {
         let good = own.all(|n| in_table(n).is_some_and(is_value))
             && bases.all(|n| in_table(n).is_some())
             && self.needs.is_none_or(|n| n < needs)
+            && self.start_address.is_none_or(|at| {
+                !self.never
+                    && match self.name.as_str() {
+                        "z.loadw" | "z.storew" => at < u16::MAX,
+                        "z.loadb" | "z.storeb" => true,
+                        _ => false,
+                    }
+            })
             && self.ends.iter().all(|table| table.start < table.end)
             && self.targets.as_ref().is_none_or(|all| ascends(all.iter()));
         check(good, || format!("fact {number} is none"))
@@ -936,6 +945,11 @@ impl<'a> Operation<'a> {
         &self.fact.name
     }
 
+    /// Effective byte address on the first visit from the initial story image.
+    pub fn start_address(self) -> Option<u16> {
+        self.fact.start_address
+    }
+
     /// What each operand can be. It is empty if nothing is known of any.
     pub fn operands(self) -> Vec<&'a Value> {
         self.all(&self.fact.operands)
@@ -1020,6 +1034,8 @@ impl Serialize for Operation<'_> {
             from: Vec<&'a Value>,
             apart: Vec<&'a Value>,
             ends: &'a [TableEnd],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            start_address: Option<u16>,
             targets: Option<&'a [u32]>,
             needs: Option<&'a Needs>,
             assumes: &'a [String],
@@ -1038,6 +1054,7 @@ impl Serialize for Operation<'_> {
             from: self.from(),
             apart: self.apart(),
             ends: self.ends(),
+            start_address: self.start_address(),
             targets: self.targets(),
             needs: self.needs(),
             assumes: self.assumes(),
@@ -1066,6 +1083,9 @@ impl fmt::Display for Operation<'_> {
             for (n, value) in all.iter().enumerate() {
                 write!(f, "\n  {what} {n}: {value}")?;
             }
+        }
+        if let Some(address) = self.start_address() {
+            write!(f, "\n  first access at {address:#x}")?;
         }
         for (n, end) in self.ends().iter().enumerate() {
             write!(f, "\n  table {n}: {end}")?;

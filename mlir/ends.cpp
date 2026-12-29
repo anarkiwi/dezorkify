@@ -230,8 +230,15 @@ private:
 bool z::canBeHeader(Any base) {
   if (!base->all().empty())
     return llvm::any_of(base->all(), [](int n) { return n > 0 && n < 64; });
-  return (base->low > Least || base->high < Most) && base->low < 64 &&
-         base->high > 0;
+  // A full residue class constrains alignment alone. Use the table
+  // origins for its extent, as for a completely unknown offset.
+  if ((1 << 16) % base->stride == 0 && base->low - base->stride < Least &&
+      base->high + base->stride > Most)
+    return false;
+  for (int address = 1; address < 64; ++address)
+    if (base->contains(address))
+      return true;
+  return false;
 }
 
 Finder::Finder(const Ends::Story &story,

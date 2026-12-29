@@ -17,6 +17,10 @@ mlir::BlockArgument guardOf(mlir::Operation *op, llvm::ArrayRef<char> bytes);
 
 bool writes(mlir::Operation &op);
 
+/// Explicit frame reads and the definitions that reach them on every path.
+llvm::SmallVector<std::pair<mlir::Value, mlir::Value>>
+frameCopies(mlir::Region &body);
+
 class Equals {
 public:
   /// Find the equal values of a routine.

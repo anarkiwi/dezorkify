@@ -392,7 +392,7 @@ r840 841.1 func.return
     let about: Json = serde_json::from_str(&text).unwrap();
     assert!(good && about["story"] == EXAMPLE["story"]);
 
-    let mut newer = with("/version", json!([1, 5]));
+    let mut newer = with("/version", json!([1, 6]));
     newer["later"] = json!(1);
     let (good, _, errors) = run(&newer, &[]);
     assert!(good && errors.contains("does not know later of the facts"));
@@ -507,4 +507,23 @@ fn source_frames_bind_inputs_to_earlier_producers() {
         invalid["routines"][0][field] = value;
         assert!(matches!(read(&invalid), Err(FactsError::Damaged(_))));
     }
+}
+
+#[test]
+fn first_address_is_separate_from_all_visits() {
+    let mut file = with("/version", json!([1, 5]));
+    let index = file["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|fact| fact["name"] == "z.loadw")
+        .unwrap();
+    file["facts"][index]["start_address"] = json!(65534);
+    let facts = read(&file).unwrap();
+    let load = facts.at(2053).next().unwrap();
+    assert_eq!(load.start_address(), Some(65534));
+    assert_eq!(known(&load.operands())[0], Known::Any);
+    assert_eq!(serde_json::to_value(load).unwrap()["start_address"], 65534);
+    file["facts"][index]["start_address"] = json!(65535);
+    assert!(read(&file).is_err());
 }

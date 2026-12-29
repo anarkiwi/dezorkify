@@ -53,7 +53,7 @@ func.func @start() -> i16 {
   %2 = arith.cmpi sle, %1, %last : i16
   cf.cond_br %2, ^few(%1 : i16), ^many(%b : i16)
 ^many(%q: i16):
-  // CHECK: z.loadb{{.*}}z.ends = [#z.end<next 1100 to 1200, 1100 to 65536>], {{.*}}unit, #z.numbers<0>
+  // CHECK: z.loadb{{.*}}z.ends = [#z.end<next 1100 to 1200, 1100 to 65536>], {{.*}}#z.range<-32768 to 32766 by 2>, #z.numbers<0>
   %3 = z.loadb %q[%zero]
   %4 = arith.addi %q, %two : i16
   %5 = arith.cmpi eq, %3, %zero : i16
