@@ -126,7 +126,8 @@ LogicalResult z::ZDialect::verifyOperationAttribute(Operation *op,
     }
   }
   if (isa<func::FuncOp>(op)) {
-    if (name == "z.source" && isa<DenseI32ArrayAttr>(attr.getValue()))
+    if ((name == "z.source" || name == "z.frame") &&
+        isa<DenseI32ArrayAttr>(attr.getValue()))
       return success();
     if (name == "z.address")
       return within(0, INT32_MAX);

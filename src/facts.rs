@@ -11,7 +11,7 @@ use std::{
 use thiserror::Error as ThisError;
 
 /// The version of the format that is read. A file with another major version is refused.
-const VERSION: [u32; 2] = [1, 3];
+const VERSION: [u32; 2] = [1, 4];
 /// Variables from this one are globals.
 const FIRST_GLOBAL: u8 = 16;
 const GLOBALS: usize = 256 - FIRST_GLOBAL as usize;
@@ -256,6 +256,18 @@ struct Routine {
     #[serde(default)]
     flow: Vec<Vec<u32>>,
     arity: Option<usize>,
+    #[serde(default)]
+    checked: usize,
+    #[serde(default)]
+    irreducible: bool,
+    #[serde(default)]
+    frame: Vec<FrameSite>,
+    #[serde(default)]
+    string_bounds: Vec<[u32; 3]>,
+    #[serde(default)]
+    checked_loads: Vec<[u32; 3]>,
+    #[serde(default)]
+    load_bases: Vec<u32>,
     #[serde(flatten)]
     others: Others,
 }
@@ -374,6 +386,25 @@ pub struct About {
     pub unknown: Vec<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct FrameSite {
+    pc: u32,
+    pub live: u16,
+    pub ordered: bool,
+    pub unused_call: bool,
+    pub pops: usize,
+    pub alternatives: u8,
+    pub inputs: Vec<u32>,
+}
+
+pub(crate) struct Frame {
+    pub checked: usize,
+    pub irreducible: bool,
+    pub sites: BTreeMap<u32, FrameSite>,
+    pub checked_loads: Vec<[u32; 3]>,
+    pub load_bases: Vec<u32>,
+}
+
 /// The facts of a story.
 pub struct Facts {
     pub about: About,
@@ -381,6 +412,8 @@ pub struct Facts {
     pub(crate) routines: BTreeMap<Option<u32>, Range<usize>>,
     pub(crate) types: Vec<(String, u32, i32, u8)>,
     pub(crate) flow: BTreeMap<Option<u32>, Vec<Vec<u32>>>,
+    pub(crate) frames: BTreeMap<Option<u32>, Frame>,
+    pub(crate) string_bounds: Vec<[u32; 3]>,
     pub(crate) arities: BTreeMap<u32, usize>,
     roles: Vec<Initializer>,
     values: Vec<Value>,
@@ -495,11 +528,19 @@ impl Facts {
         let mut routines = BTreeMap::new();
         let mut flow = BTreeMap::new();
         let mut arities = BTreeMap::new();
+        let mut frames = BTreeMap::new();
+        let mut string_bounds = Vec::new();
         for Routine {
             address,
             code,
             flow: rows,
             arity,
+            checked,
+            irreducible,
+            frame,
+            string_bounds: bounds,
+            checked_loads,
+            load_bases,
             ..
         } in file.routines
         {
@@ -507,6 +548,39 @@ impl Facts {
                 check(rows.iter().all(|row| (2..=4).contains(&row.len())), || {
                     "invalid source control flow".into()
                 })?;
+                if version >= [1, 4] {
+                    let count = frame.len();
+                    let sites: BTreeMap<_, _> =
+                        frame.into_iter().map(|site| (site.pc, site)).collect();
+                    check(
+                        checked <= 7
+                            && count == sites.len()
+                            && sites.len() == rows.len()
+                            && checked_loads.iter().all(|[pc, _, width]| {
+                                sites.contains_key(pc) && (1..=2).contains(width)
+                            })
+                            && sites.iter().all(|(pc, s)| {
+                                s.alternatives <= 3
+                                    && s.pops <= 9
+                                    && s.inputs.len() <= s.pops
+                                    && s.inputs.iter().all(|p| p < pc && sites.contains_key(p))
+                            })
+                            && rows.iter().all(|row| sites.contains_key(&row[0]))
+                            && bounds.iter().all(|b| sites.contains_key(&b[0])),
+                        || "invalid MLIR source frame".into(),
+                    )?;
+                    frames.insert(
+                        address,
+                        Frame {
+                            checked,
+                            irreducible,
+                            sites,
+                            checked_loads,
+                            load_bases,
+                        },
+                    );
+                    string_bounds.extend(bounds);
+                }
                 flow.insert(address, rows);
             }
             if let (Some(target), Some(count)) = (address, arity) {
@@ -597,6 +671,8 @@ impl Facts {
             types: file.types,
             routines,
             flow,
+            frames,
+            string_bounds,
             arities,
             roles,
             values,

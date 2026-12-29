@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 pub(super) struct Plan {
     entry: u32,
     signatures: Vec<Signature>,
+    discarded: Vec<(u32, u32)>,
     choices: Vec<Value>,
+    linked_inputs: usize,
+    materialized_inputs: usize,
 }
 
 #[derive(Serialize)]
@@ -24,9 +27,21 @@ struct Signature {
 
 impl Plan {
     pub fn report(self) -> Value {
-        let mut report = json!({"signatures":self.signatures});
+        let mut report =
+            json!({"signatures":self.signatures, "discarded_call_results":self.discarded});
+        report["stack_inputs"] =
+            json!({"linked":self.linked_inputs,"materialized":self.materialized_inputs});
         report["choices"] = Value::Array(self.choices);
         report
+    }
+
+    pub fn stack_inputs(&mut self, reads: usize, linked: usize) {
+        self.linked_inputs += linked;
+        self.materialized_inputs += reads - linked;
+    }
+
+    pub fn discard(&mut self, pc: u32) {
+        self.discarded.push((self.entry, pc));
     }
 
     /// The smallest frame satisfying the encoded locals and every observed call.
@@ -36,24 +51,11 @@ impl Plan {
         routine: &Routine,
         direct: &BTreeMap<u32, usize>,
         indirect: &BTreeMap<u32, usize>,
+        checked: usize,
     ) -> (usize, bool) {
         self.entry = routine.entry;
         let direct = routine.address.and_then(|a| direct.get(&a).copied());
         let indirect = routine.address.and_then(|a| indirect.get(&a).copied());
-        let checked = routine
-            .code
-            .iter()
-            .filter(|l| routine.address.is_some() && l.insn.op == Op::CheckArgCount)
-            .map(|l| {
-                l.insn
-                    .operands()
-                    .first()
-                    .and_then(|x| x.constant())
-                    .unwrap_or(7) as usize
-            })
-            .filter(|&n| n <= 7)
-            .max()
-            .unwrap_or_default();
         let locals = routine.locals.len();
         let slots = locals
             .max(checked)
@@ -123,7 +125,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Basis, Ground, Line, Story};
+    use crate::{Basis, Ground, Story};
 
     fn instruction(code: &[u8]) -> Insn {
         let mut bytes = vec![0; 64];
@@ -165,7 +167,7 @@ mod tests {
     #[test]
     fn signature_binds_all_callers_and_dynamic_argument_tests() {
         let mut plan = Plan::default();
-        let mut r = Routine {
+        let r = Routine {
             entry: 64,
             address: Some(63),
             locals: vec![0; 2],
@@ -174,17 +176,11 @@ mod tests {
             ground: Ground::Reached,
         };
         let empty = BTreeMap::new();
-        assert_eq!(plan.signature(&r, &empty, &empty), (2, false));
+        assert_eq!(plan.signature(&r, &empty, &empty, 0), (2, false));
         let direct = BTreeMap::from([(63, 0)]);
-        assert_eq!(plan.signature(&r, &direct, &empty), (2, true));
+        assert_eq!(plan.signature(&r, &direct, &empty, 0), (2, true));
         let indirect = BTreeMap::from([(63, 4)]);
-        assert_eq!(plan.signature(&r, &direct, &indirect), (4, true));
-        r.code.push(Line {
-            insn: instruction(&[0xff, 0xbf, 1, 0xc1]),
-            text: None,
-            call: None,
-            successors: vec![],
-        });
-        assert_eq!(plan.signature(&r, &direct, &indirect), (7, true));
+        assert_eq!(plan.signature(&r, &direct, &indirect, 0), (4, true));
+        assert_eq!(plan.signature(&r, &direct, &indirect, 7), (7, true));
     }
 }

@@ -64,7 +64,7 @@ struct Graph {
 }
 
 impl Graph {
-    fn new(r: &Routine, graph: &[Vec<u32>]) -> Result<Self, String> {
+    fn new(r: &Routine, graph: &[Vec<u32>], irreducible: bool) -> Result<Self, String> {
         let index = |pc| {
             r.code
                 .binary_search_by_key(&pc, |l| l.insn.pc)
@@ -106,15 +106,6 @@ impl Graph {
             parent.push(owner);
         }
         let mut dispatch = Vec::new();
-        let irreducible = edges.iter().enumerate().any(|(i, targets)| {
-            targets.iter().any(|&j| {
-                let mut d = i;
-                while d > j {
-                    d = parent[d];
-                }
-                j <= i && d != j
-            })
-        });
         if irreducible {
             // Route back edges through a single loop at entry. Each additional
             // entry edge must participate in dominance and join placement.
@@ -533,9 +524,10 @@ pub(super) fn measure(
     r: &Routine,
     forms: &[String],
     graph: &[Vec<u32>],
+    irreducible: bool,
     plan: &mut Plan,
 ) -> Result<(String, Metrics), String> {
-    let mut g = Graph::new(r, graph)?;
+    let mut g = Graph::new(r, graph, irreducible)?;
     let mut m = Metrics {
         entry: r.entry,
         instructions: g.order.len(),
@@ -809,6 +801,7 @@ mod tests {
             &found.routines[0],
             &forms.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &facts.flow[&None],
+            facts.frames[&None].irreducible,
             &mut Plan::default(),
         )
     }

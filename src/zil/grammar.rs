@@ -90,6 +90,7 @@ pub(super) fn find(
     story: &Story,
     found: &super::Symbols<'_>,
     words: &mut [Word],
+    facts: &crate::Facts,
 ) -> Option<Grammar> {
     let short =
         story.layout().version >= 4 && !words.is_empty() && words.iter().all(|w| w.data.len() == 2);
@@ -121,9 +122,8 @@ pub(super) fn find(
             let indexed: std::collections::BTreeSet<_> = found
                 .code
                 .iter()
-                .flat_map(|r| &r.code)
-                .filter(|l| l.insn.op == Op::Loadw)
-                .filter_map(|l| l.insn.operands().first()?.constant().map(u32::from))
+                .filter_map(|r| facts.frames.get(&r.address))
+                .flat_map(|frame| frame.load_bases.iter().copied())
                 .filter(|&addr| (v..layout.dictionary).contains(&addr))
                 .collect();
             if !indexed.contains(&v) {
@@ -285,26 +285,9 @@ pub(super) fn find(
     if old.iter().enumerate().any(|(i, &n)| i != usize::from(n)) {
         // The dispatcher saves its action argument in the same global that
         // the parser sets from the last byte of an eight-byte syntax record.
-        let action = match base {
-            Some(n) => Operand::Variable(u8::try_from(n + 17).ok()?),
-            None => Operand::Large(u16::try_from(actions).ok()?),
-        };
-        for r in found.code {
-            for l in &r.code {
-                if let (Op::Loadw, [v, index]) = (l.insn.op, l.insn.operands())
-                    && *v == action
-                {
-                    for line in &r.code {
-                        if let (Op::Store, [dst, value]) = (line.insn.op, line.insn.operands())
-                            && value == index
-                            && let Some(n) = dst.constant()
-                            && (16..=255).contains(&n)
-                        {
-                            dispatch.push(n as u8);
-                        }
-                    }
-                }
-            }
+        let action = base.map_or((false, actions), |n| (true, n + 17));
+        if let Some(globals) = found.types.dispatch.get(&action) {
+            dispatch.extend(globals.iter().copied());
         }
         let mut new = vec![0; ((before - actions) / 2) as usize];
         for (i, &n) in old.iter().enumerate() {

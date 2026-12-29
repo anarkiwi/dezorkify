@@ -153,7 +153,7 @@ With `globals` and `basis`, for three published stories:
 
 ## Initializer roles
 
-On ordinary p-code, [adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. [ZIL recovery](pcode.md#zil-recovery) uses a private format 1.3 file with additional control flow and direct call arities. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
+On ordinary p-code, [adaptive recovery](pcode.md#adaptive-recovery) writes format 1.2. [ZIL recovery](pcode.md#zil-recovery) uses a private format 1.4 file with additional control flow and direct call arities. Its `roles` array has one record per identified original word. A record comprises the byte `address`, unsigned `word`, `role` (routine, text, table or conflict), index `needs` and `sources`. Each source specifies an optional routine address, PC, operation ordinal and name. The ordinal starts at zero within that routine and PC. A role belongs to this location alone. A different location holding the same number can have a different role.
 
 Each source may also carry a `span` and a `demand` mask. The span gives inclusive first and last possible word starts (`low` and `high`), the byte stride `step` (zero for a singleton) and `width` in bytes. The reader checks that the site address belongs to each supplied span. Demands on the read's SSA result use bits 1 for routine, 2 for text, 4 for table and 8 for numeric. Demands include uses through calls, returns and copies.
 
@@ -178,6 +178,14 @@ Proven indirect dispatches also supply the maximum number of arguments observed 
 
 ### Source demands
 
-In the private ZIL lift an `arith.constant` can carry a `z.operand` index. The story location and operand index distinguish identical integers passed to different parameters. The `types` rows in format 1.3 contain a storage class, identifier, field and demand mask. A literal uses the instruction PC and operand index. A parameter uses the routine address and one-based parameter number. Field records use a table base and word index, with -1 for a variable index. Vector records distinguish word and byte elements.
+In the private ZIL lift an `arith.constant` can carry a `z.operand` index. The story location and operand index distinguish identical integers passed to different parameters. The `types` rows in format 1.4 contain a storage class, identifier, field and demand mask. A literal uses the instruction PC and operand index. A parameter uses the routine address and one-based parameter number. Field records use a table base and word index, with -1 for a variable index. Vector records distinguish word and byte elements.
 
 The low bits 1, 2, 4, 8, 16, 32 and 64 denote routine, text, table, number, object, property and attribute demands respectively. Multiple demands on a value produce a conflict. The SSA worklist follows copies, joins, function arguments, returns and storage cells. Element demands propagate from a load to its base. A routine demand on a property vector can reach its property-number argument through calls. These source classifications are separate from the proof required for initializer relocation.
+
+## Emission facts
+
+Private format 1.4 adds routine-scoped `frame` rows. Each contains the instruction PC, live local mask, ordering constraint, unused call result flag, stack operand count, equivalent operand mask and stack producer PCs. Producer order runs from the deepest linked value to the top. Bit zero of the equivalent operand mask selects the first operand. An empty list of producers leaves the physical stack intact.
+
+`checked` bounds the optional slots needed by argument tests. `irreducible` selects loop routing. `load_bases` lists constant word-load bases. `string_bounds` records comparison PC and packed string and routine bases. `checked_loads` records comparison PC, readable limit and load width. The writer validates the addresses against the story layout.
+
+The type spaces `byte-base`, `word-base` and `table-base` describe address arguments by routine and one-based argument index. Mixed widths establish only a base. `computed-base` records constants in address additions. The spaces `dispatch-global` and `dispatch-table` associate an action table with the global receiving its index through a shared SSA value.

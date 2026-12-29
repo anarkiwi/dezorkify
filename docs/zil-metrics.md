@@ -27,9 +27,12 @@ Each item in `planner.choices` identifies the routine `entry`, instruction `pc`,
 | --- | --- | --- |
 | `branch` | `forward`, `inverted` | COND forms, total enclosing COND depth across source tests, NOT forms introduced by predicate orientation |
 | `stack` | `materialize`, `inline` | Explicit stack pushes and pops, temporary slots for multiple pops |
+| `expression` | `operation`, `operand` | Operator count, operand text length |
 | `literal` | `number`, `symbol` | Unnamed fixed IDs, spelling length in bytes |
 
 The control planner works bottom-up after normalizing loop exits. A single conditional in the fallback arm can join the parent's COND. Swapping arms also negates the predicate, preserving short-circuit evaluation order. The child test count and eligibility to merge remain invariant under that swap, so the best child plans compose exactly for this grammar. Branch costs include the child subtrees and cannot be summed across sites.
+
+`planner.discarded_call_results` lists pairs of routine entry and call PC. `planner.stack_inputs` counts operands linked to producers and operands materialized through stack access. `roles.sites[].authority` identifies the MLIR proof, explicit override or fallback used for each selected initializer. A null value means the writer did not select a form. The separate `uncovered` count includes words with no initializer record.
 
 Stack folding only consumes adjacent values within a straight-line region while preserving effect order and local capacity. Literal alternatives cover known object, property and attribute IDs. Relocatable routine, table and string addresses require separate evidence.
 

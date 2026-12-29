@@ -102,6 +102,42 @@ fn region_uses_relocated_pool_start() {
 }
 
 #[test]
+fn region_follows_promoted_results_and_checks_both_paths() {
+    let code = "go(0)
+        call_2s @region @first -> sp
+        print_num sp
+        quit
+        region(2)
+        call_vs @compare l1 @first -> l2
+        jl l2 0 ?lower
+        ret 3
+        lower:
+        call_vs @compare l1 @go -> l2
+        jl l2 0 ?rfalse
+        ret 2
+        compare(2)
+        sub l1 l2 -> sp
+        ret_popped";
+    let classify = |src: &str| {
+        let mut story = game(src);
+        story.texts = vec![("first", "zebra")];
+        recover(story.story())
+    };
+    assert!(classify(code).contains(".L1 \"\""));
+    for (from, to) in [
+        ("?lower", "?~lower"),
+        ("l1 @go", "l2 @go"),
+        ("l1 @go", "l1 @compare"),
+        ("ret 2", "ret 1"),
+        ("lower:", "lower:\n        call_1n @effect"),
+        ("ret 3", "print_num l1\n        ret 3"),
+    ] {
+        let source = classify(&format!("{}\neffect(0)\nrtrue", code.replace(from, to)));
+        assert!(!source.contains(".L1 \"\""), "{source}");
+    }
+}
+
+#[test]
 fn entry_can_be_called_with_surplus_arguments() {
     let original = game(
         "go(0)
@@ -160,4 +196,52 @@ fn omitted_input_device_and_cursor_column() {
     assert!(source.contains("<CURSET 1 1>"));
     assert!(source.contains("<INPUT 1 0 0>"));
     assert_eq!(zap::play(&rebuild(&source), ""), "");
+}
+
+#[test]
+fn discard_only_dead_call_results() {
+    for (tail, expected, retained) in [
+        ("print_num 7", "37", false),
+        ("jz g16 ?skip\nprint_num 7\nskip:\nprint_num sp", "39", true),
+    ] {
+        let original = game(&format!(
+            "go(0)
+            call_1s @effect -> sp
+            {tail}
+            quit
+            effect(0)
+            print_num 3
+            ret 9"
+        ))
+        .story();
+        assert_eq!(zap::play(&original, ""), expected);
+        let source = recover(original);
+        assert_eq!(source.contains("<PUSH <R"), retained, "{source}");
+        assert_eq!(zap::play(&rebuild(&source), ""), expected);
+    }
+}
+
+#[test]
+fn equivalent_operands_preserve_effects_and_stack_consumption() {
+    let original = game(
+        "go(0)
+        call_2s @eval 17 -> sp
+        print_num sp
+        quit
+        eval(2)
+        add l1 0 -> l2
+        and l1 l2 -> sp
+        mul 1 sp -> sp
+        push l1
+        or sp sp -> sp
+        ret_popped",
+    )
+    .story();
+    assert_eq!(zap::play(&original, ""), "17");
+    let source = recover(original);
+    assert!(
+        !source.contains("<+ ") && !source.contains("<* ") && !source.contains("<BAND "),
+        "{source}"
+    );
+    assert_eq!(zap::play(&rebuild(&source), ""), "17");
 }

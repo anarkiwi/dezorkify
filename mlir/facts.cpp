@@ -2,6 +2,8 @@
 
 #include "facts.h"
 #include "basis.h"
+#include "emission.h"
+#include "idioms.h"
 #include "roles.h"
 #include "solution.h"
 #include "z.h"
@@ -54,7 +56,8 @@ struct Place {
 /// Project the promoted CFG onto instruction entries. Stack shuffles and
 /// branches inside an opcode can introduce several blocks at the same PC.
 using Flow = std::vector<SmallVector<unsigned, 4>>;
-static LogicalResult project(func::FuncOp fn, DominanceInfo &dom, Flow &flow) {
+static LogicalResult project(func::FuncOp fn, DominanceInfo &dom, Flow &flow,
+                             bool &irreducible) {
   auto next = fn->getAttrOfType<DenseI32ArrayAttr>("z.source");
   if (!next)
     return success();
@@ -122,7 +125,17 @@ static LogicalResult project(func::FuncOp fn, DominanceInfo &dom, Flow &flow) {
     for (Block *to : edges[block])
       row.push_back(pc.lookup(to));
   }
+  if (flow.size() != starts.size())
+    return fn.emitError("unreachable source instruction");
   std::reverse(flow.begin(), flow.end());
+  llvm::DenseSet<unsigned> earlier;
+  for (auto &row : flow) {
+    earlier.insert(row.front());
+    for (auto target : ArrayRef<unsigned>(row).drop_front(2))
+      if (earlier.contains(target) &&
+          !dom.dominates(starts.lookup(target), starts.lookup(row.front())))
+        irreducible = true;
+  }
   return success();
 }
 
@@ -154,6 +167,9 @@ private:
     std::optional<int> address;
     std::vector<Place> places;
     Flow flow;
+    bool irreducible = false;
+    z::SourceFrame frame;
+    SmallVector<std::array<unsigned, 3>> bounds, loads;
     std::optional<unsigned> arity;
   };
   std::vector<Code> routines;
@@ -365,8 +381,14 @@ LogicalResult Writer::collect() {
     });
   for (auto function : module.getOps<func::FuncOp>()) {
     Code code;
-    if (told.dominance && failed(project(function, *told.dominance, code.flow)))
+    if (told.dominance &&
+        failed(project(function, *told.dominance, code.flow, code.irreducible)))
       return failure();
+    if (!code.flow.empty()) {
+      if (failed(code.frame.analyze(function, *told.equals, code.flow)))
+        return failure();
+      code.bounds = z::stringBounds(function, code.loads);
+    }
     if (!code.flow.empty() && arities.contains(function))
       code.arity = arities.lookup(function);
     if (auto address = function->getAttrOfType<IntegerAttr>("z.address"))
@@ -429,7 +451,7 @@ void Writer::write(json::OStream &to) {
       to.value(Major);
       to.value(
           llvm::any_of(routines, [](const Code &c) { return !c.flow.empty(); })
-              ? 3
+              ? 4
           : told.roles ? Minor
                        : 1);
     });
@@ -476,6 +498,41 @@ void Writer::write(json::OStream &to) {
                     to.value(word);
                 });
             });
+          if (!code.flow.empty()) {
+            to.attribute("checked", code.frame.checked);
+            to.attribute("irreducible", code.irreducible);
+            to.attributeArray("frame", [&] {
+              for (auto &[pc, site] : code.frame.sites)
+                to.array([&] {
+                  to.value(pc);
+                  to.value(site.live);
+                  to.value(site.ordered);
+                  to.value(site.unusedCall);
+                  to.value(site.pops);
+                  to.value(site.alternatives);
+                  to.array([&] {
+                    for (auto input : site.inputs)
+                      to.value(input);
+                  });
+                });
+            });
+            to.attributeArray("load_bases", [&] {
+              for (auto base : code.frame.bases)
+                to.value(base);
+            });
+            auto triples = [&](StringRef name, const auto &rows) {
+              if (!rows.empty())
+                to.attributeArray(name, [&] {
+                  for (auto &row : rows)
+                    to.array([&] {
+                      for (auto n : row)
+                        to.value(n);
+                    });
+                });
+            };
+            triples("string_bounds", code.bounds);
+            triples("checked_loads", code.loads);
+          }
           to.attributeArray("code", [&] {
             ArrayRef<Place> rest = code.places;
             while (!rest.empty()) {
