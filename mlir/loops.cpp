@@ -124,11 +124,64 @@ Loop::Loop(Block *header, DominanceInfo &dominance)
 static int step(Value next, Value current) {
   Operation *op = next.getDefiningOp();
   APInt by;
-  if (!isa_and_present<arith::AddIOp, arith::SubIOp>(op) ||
-      op->getOperand(0) != current ||
-      !matchPattern(op->getOperand(1), m_ConstantInt(&by)))
+  if (!isa_and_present<arith::AddIOp, arith::SubIOp>(op))
+    return 0;
+  auto lhs = op->getOperand(0), rhs = op->getOperand(1);
+  if (isa<arith::AddIOp>(op) && rhs == current)
+    std::swap(lhs, rhs);
+  if (lhs != current || !matchPattern(rhs, m_ConstantInt(&by)))
     return 0;
   return (isa<arith::AddIOp>(op) ? 1 : -1) * by.getSExtValue();
+}
+
+void Loop::cursors(Sets &sets, const Facts &facts,
+                   llvm::function_ref<bool(Operation *, Any)> excludesFlags,
+                   MutableArrayRef<std::optional<Any>> values) const {
+  if (in.size() != 1 || back.size() != 1)
+    return;
+  auto required = [&](Operation *load) {
+    Block *body = load->getBlock();
+    Block *guard = body->getSinglePredecessor();
+    if (!guard || !dominance.dominates(header, guard) ||
+        !dominance.dominates(guard, back.front().first))
+      return false;
+    auto branch = dyn_cast<cf::CondBranchOp>(guard->getTerminator());
+    if (!branch)
+      return false;
+    auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || (cmp.getPredicate() != arith::CmpIPredicate::eq &&
+                 cmp.getPredicate() != arith::CmpIPredicate::ne))
+      return false;
+    auto arg = dyn_cast<BlockArgument>(cmp.getLhs());
+    APInt initial, test;
+    if (!arg || arg.getOwner() != header ||
+        !matchPattern(givenBy(in.front(), arg.getArgNumber()),
+                      m_ConstantInt(&initial)) ||
+        !matchPattern(cmp.getRhs(), m_ConstantInt(&test)))
+      return false;
+    bool equal = cmp.getPredicate() == arith::CmpIPredicate::eq;
+    return branch->getSuccessor((initial == test) != equal) == body;
+  };
+  for (auto [i, ptr] : llvm::enumerate(header->getArguments())) {
+    int by = step(givenBy(back.front(), i), ptr);
+    if (!by || values[i])
+      continue;
+    Any start = facts.known(givenBy(in.front(), i));
+    if (!start || !start->payload)
+      continue;
+    int stride = std::gcd(std::gcd(start->payload, by), 1 << 16);
+    if (stride == 1)
+      continue;
+    for (Operation *load : ptr.getUsers()) {
+      if (load->getOperand(0) != ptr || !excludesFlags(load, start) ||
+          !required(load))
+        continue;
+      // A sentinel can enter the header, but cannot reach the first latch.
+      int low = Least + (sets.addressesOnly(start)->low - Least) % stride;
+      values[i] = sets.join(start, sets.range(low, Most, stride, start->from));
+      break;
+    }
+  }
 }
 
 void Loop::countdown(Sets &sets, const Facts &facts,

@@ -204,6 +204,7 @@ public:
 
   void findStarts(ArrayRef<int> records);
   void findLengths();
+  void findVectors(SmallVectorImpl<int> &records);
   void findFamilies();
   /// The tables that an operation goes to, if one can be left.
   SmallVector<End, 1> of(const User &user);
@@ -372,6 +373,42 @@ int Finder::endBy(const User &user, Limit &limit, int start, Sum table,
                : widthOf(user.op) * (*most + 1));
 }
 
+/// A counted vector of pointers to contiguous, counted word arrays.
+/// Both the vector count and the individual lengths must fit in fixed memory.
+void Finder::findVectors(SmallVectorImpl<int> &records) {
+  for (const User &user : users) {
+    if (!isa<Loadw>(user.op) || user.access.open || user.own.size() != 1 ||
+        user.access.index->low != user.access.index->high ||
+        user.access.index->low)
+      continue;
+    int start = user.own.front();
+    auto count = story.constant(start, 2);
+    if (!count || *count < 2 || !story.constant(start + 2 * *count, 2))
+      continue;
+    SmallVector<int> roots;
+    int next = 0;
+    for (int i = 1; i <= *count; ++i) {
+      auto slot = story.constant(start + 2 * i, 2);
+      if (!slot)
+        break;
+      int at = uint16_t(*slot);
+      if (i > 1 && at != next)
+        break;
+      auto size = story.constant(at, 2);
+      if (!size || *size <= 0)
+        break;
+      next = at + 2 * (*size + 1);
+      if (next > start || !story.constant(next - 2, 2))
+        break;
+      roots.push_back(at);
+    }
+    if (int(roots.size()) != *count)
+      continue;
+    lengths[start] = std::max(lengths[start], start + 2 * (*count + 1));
+    records.append(roots);
+  }
+}
+
 /// Tables that start with their own length, if code uses it as one.
 void Finder::findLengths() {
   auto isLength = [](const User &user) {
@@ -477,6 +514,7 @@ Ends::Ends(const Story &story,
     : records(roots) {
   Finder finder(story, accesses);
   finder.findLengths();
+  finder.findVectors(records);
   finder.findStarts(records);
   finder.findFamilies();
   for (const User &user : finder.users)

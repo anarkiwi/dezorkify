@@ -43,6 +43,11 @@ public:
   };
   std::optional<Layout> layout() const;
 
+  /// Congruence of a cursor whose first advance requires a valid address.
+  void cursors(Sets &sets, const Facts &facts,
+               llvm::function_ref<bool(mlir::Operation *, Any)> excludesFlags,
+               llvm::MutableArrayRef<std::optional<Any>> values) const;
+
   /// Linear induction variables advanced while a separate count is positive.
   void countdown(Sets &sets, const Facts &facts,
                  llvm::MutableArrayRef<std::optional<Any>> values) const;
