@@ -8,7 +8,7 @@
 // word of the header can be anything.
 
 // A table ends where the next one starts.
-// CHECK: module attributes {z.assumes = ["LEGAL", "NEXT", "BOUNDS"],
+// CHECK: module attributes {z.assumes = ["LEGAL", "NEXT"],
 module attributes {z.version = 3 : i32, z.entry = @start,
     z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
 func.func @start() -> i16 {
@@ -18,10 +18,12 @@ func.func @start() -> i16 {
   %b = arith.constant 1010 : i16
   %c = arith.constant 1020 : i16
   %any0 = z.loadw %zero[%zero]
-  // CHECK: z.loadw{{.*}}z.assumes = ["NEXT"], z.ends = [#z.end<next 1000 to 1010, 1004 to 65536>], {{.*}}<1000>, unit
+  // CHECK: z.loadw{{.*}}z.assumes = ["NEXT"], z.ends = [#z.end<next 1000 to 1010, 1004 to 65536>], {{.*}}<1000>, #z.numbers<-32768, -32767, -32766, -32765, -32764, 0, 1, 2, 3, 4>
+  // WITHOUT: z.loadw{{.*}}z.in = [#z.numbers<1000>, unit]
+  // WITHOUT-NOT: z.ends
   %0 = z.loadw %a[%any0]
   %any1 = z.loadw %zero[%zero]
-  // CHECK: z.storeb{{.*}}z.assumes = ["BOUNDS", "NEXT"], z.ends = [#z.end<next 1010 to 1020, 1012 to 65536>], z.in = [#z.numbers<0>, #z.numbers<1010>, unit]}
+  // CHECK: z.storeb{{.*}}z.assumes = ["NEXT"], z.ends = [#z.end<next 1010 to 1020, 1012 to 65536>], z.in = [#z.numbers<0>, #z.numbers<1010>, #z.numbers<0, 1, 2, 3, 4, 5, 6, 7, 8, 9>]}
   z.storeb %zero, %b[%any1]
   // An index with a bound stays in the table by itself.
   // CHECK: z.loadw{{.*}} {z.from = [#z.numbers<1020>, unit], z.in = [#z.numbers<1020>, #z.numbers<2>]
@@ -47,7 +49,7 @@ func.func @start() -> i16 {
   cf.br ^few(%a : i16)
 ^few(%p: i16):
   %any0 = z.loadw %zero[%zero]
-  // CHECK: z.loadw{{.*}}z.ends = [#z.end<next 1000 to 1100, 1006 to 65536>], {{.*}}<1000, 1002, 1004>, unit
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<next 1000 to 1100, 1006 to 65536>], {{.*}}<1000, 1002, 1004>, #z.numbers<-32768, {{.*}}-2, -1, 0, 1, {{.*}}49, 32766, 32767>
   %0 = z.loadw %p[%any0]
   %1 = arith.addi %p, %two : i16
   %2 = arith.cmpi sle, %1, %last : i16
@@ -126,7 +128,7 @@ func.func @start(%x: i16) -> i16 {
   cf.cond_br %2, ^search, ^up(%1 : i16)
 ^search:
   %any0 = z.loadw %zero[%zero]
-  // CHECK: z.loadw{{.*}}z.ends = [#z.end<length 64 to 72, 72 to 256>], {{.*}}<64>, unit], z.out = [#z.numbers<1, 2, 3>]
+  // CHECK: z.loadw{{.*}}z.ends = [#z.end<length 64 to 72, 72 to 256>], {{.*}}<64>, #z.numbers<-32768, -32767, -32766, -32765, 0, 1, 2, 3>], z.out = [#z.numbers<1, 2, 3>]
   %3 = z.loadw %up[%any0]
   %s = arith.constant 80 : i16
   %fields = arith.constant 82 : i16
@@ -278,7 +280,7 @@ func.func @start() -> i16 {
   z.set 16, %zero
   %any = z.loadw %zero[%zero]
   %index = arith.andi %any, %mask : i16
-  // CHECK: z.storew{{.*}} {z.assumes = ["NEXT"], z.ends = [#z.end<next 200 to 210, 204 to 256>], z.in = [#z.numbers<7>, #z.numbers<200>, #z.range<0 to 255 by 1>]}
+  // CHECK: z.storew{{.*}} {z.assumes = ["NEXT"], z.ends = [#z.end<next 200 to 210, 204 to 256>], z.in = [#z.numbers<7>, #z.numbers<200>, #z.numbers<0, 1, 2, 3, 4>]}
   z.storew %seven, %a[%index]
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 7>]
   %0 = z.loadw %a[%zero]
@@ -346,7 +348,7 @@ func.func @start() -> i16 {
   %b = arith.constant 68 : i16
   %d = arith.constant 80 : i16
   %any0 = z.loadw %zero[%zero]
-  // CHECK: z.loadw{{.*}} {z.assumes = ["NEXT"], z.ends = [#z.end<next 64 to 68, 68 to 256>], z.in = [#z.numbers<64>, unit]}
+  // CHECK: z.loadw{{.*}} {z.assumes = ["NEXT"], z.ends = [#z.end<next 64 to 68, 68 to 256>], z.in = [#z.numbers<64>, #z.numbers<-32768, -32767, 0, 1>]}
   %at = z.loadw %a[%any0]
   %any1 = z.loadw %zero[%zero]
   z.storew %any1, %at[%zero]
@@ -410,7 +412,7 @@ func.func @start() -> i16 {
   %1 = z.loadw %b[%zero]
   %2 = z.loadw %c[%zero]
   %3 = z.loadw %zero[%one]
-  // CHECK: z.loadw{{.*}}z.assumes = ["NEXT"], z.ends = [#z.end<next 80 to 90, 84 to 256>]{{.*}}z.in = [#z.numbers<0, 80>, unit]
+  // CHECK: z.loadw{{.*}}z.assumes = ["NEXT"], z.ends = [#z.end<next 80 to 90, 84 to 256>]{{.*}}z.in = [#z.numbers<0, 80>, #z.numbers<-32768, -32767, -32766, -32765, -32764, -32728, -32727, -32726, -32725, -32724, 0, 1, 2, 3, 4, 40, 41, 42, 43, 44>]
   %4 = z.loadw %at[%3]
   return %zero : i16
 }
@@ -468,7 +470,7 @@ func.func @start() -> i16 {
   %branch = arith.cmpi eq, %coin, %two : i16
   cf.cond_br %branch, ^read(%zero : i16), ^table
 ^read(%base: i16):
-  // CHECK: z.loadw{{.*}}z.in = [#z.numbers<0, 1000>, unit], z.out = [#z.numbers<0>]
+  // CHECK: z.loadw{{.*}}z.in = [#z.numbers<0, 1000>, #z.numbers<-32768, {{.*}}0, 1, 2, 3, 4, 500, 501, 502, 503, 504>], z.out = [#z.numbers<0>]
   %r = z.loadw %base[%any]
   return %r : i16
 ^table:
@@ -499,5 +501,88 @@ func.func @start() -> i16 {
   %a = z.loadw %afterPointers[%zero]
   %b = z.loadw %afterValues[%zero]
   return %value : i16
+}
+}
+// -----
+
+// A pointer vector followed by counted byte records. A mismatched final
+// pointer invalidates the entire partition.
+module attributes {z.version = 3 : i32, z.entry = @start, z.dynamic_end = 64 : i32,
+  z.bytes = dense<"0x03000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006400660068006a006c006e00700072007400760078007a007c007e0080008200840086011101110111011101110111011101110111011101110111011101110111011101110111"> : tensor<136xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %table = arith.constant 64 : i16
+  %index = z.loadw %zero[%zero]
+  // CHECK: z.loadw{{.*}}#z.end<next 64 to 100
+  %base = z.loadw %table[%index]
+  %count = z.loadb %base[%zero]
+  %first = arith.addi %base, %one : i16
+  cf.br ^head(%count, %first : i16, i16)
+^head(%left: i16, %ptr: i16):
+  %value = z.loadb %ptr[%zero]
+  %advance = arith.addi %ptr, %one : i16
+  %decr = arith.subi %left, %one : i16
+  %more = arith.cmpi sgt, %decr, %zero : i16
+  cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end
+^end:
+  return %value : i16
+}
+}
+// -----
+
+module attributes {z.version = 3 : i32, z.entry = @start, z.dynamic_end = 64 : i32,
+  z.bytes = dense<"0x03000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006400660068006a006c006e00700072007400760078007a007c007e0080008200840087011101110111011101110111011101110111011101110111011101110111011101110111"> : tensor<136xi8>} {
+func.func @start() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %table = arith.constant 64 : i16
+  %index = z.loadw %zero[%zero]
+  // CHECK-NOT: #z.end<next 64 to 100
+  %base = z.loadw %table[%index]
+  %count = z.loadb %base[%zero]
+  %first = arith.addi %base, %one : i16
+  cf.br ^head(%count, %first : i16, i16)
+^head(%left: i16, %ptr: i16):
+  %value = z.loadb %ptr[%zero]
+  %advance = arith.addi %ptr, %one : i16
+  %decr = arith.subi %left, %one : i16
+  %more = arith.cmpi sgt, %decr, %zero : i16
+  cf.cond_br %more, ^head(%decr, %advance : i16, i16), ^end
+^end:
+  return %value : i16
+}
+}
+// -----
+
+// The displacement of a successful access rules out both boolean values.
+// A different displacement lets them reach the table and must preserve them.
+module attributes {z.version = 3 : i32, z.entry = @cursor,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+func.func @cursor() -> i16 {
+  %zero = arith.constant 0 : i16
+  %one = arith.constant 1 : i16
+  %four = arith.constant 4 : i16
+  %base = arith.constant 1002 : i16
+  %end = arith.constant 1022 : i16
+  %i = z.loadw %zero[%zero]
+  %offset = arith.muli %i, %four : i16
+  %at = arith.addi %base, %offset : i16
+  %next = z.loadw %end[%zero]
+  %flag = arith.cmpi ne, %next, %i : i16
+  cf.cond_br %flag, ^loop(%at : i16), ^other
+^other:
+  %empty = arith.cmpi eq, %i, %zero : i16
+  cf.cond_br %empty, ^loop(%zero : i16), ^loop(%one : i16)
+^loop(%ptr: i16):
+  // CHECK: z.loadb{{.*}}#z.end<next 1002 to 1022
+  %maybe = z.loadb %ptr[%base]
+  // CHECK-NEXT: arith.addi{{.*}}#z.numbers<4>]} : i16
+  %before = arith.addi %ptr, %four : i16
+  // CHECK-NEXT: z.loadw{{.*}}#z.end<next 1002 to 1022
+  %word = z.loadw %ptr[%zero]
+  // CHECK-NEXT: arith.addi{{.*}}z.out = [#z.range<-32766 to 32766 by 4>]
+  %after = arith.addi %ptr, %four : i16
+  return %after : i16
 }
 }

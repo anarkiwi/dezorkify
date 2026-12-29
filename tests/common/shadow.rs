@@ -1152,11 +1152,6 @@ impl<'a> Shadow<'a> {
             let known = std::slice::from_ref(known);
             self.held += hold(op, &format!("global {}", variable + 16), known, &[value]);
         }
-        if !op.fact.operands.is_empty() {
-            let frame = self.state.frames.last().unwrap();
-            let values: Vec<u16> = op.operands.iter().map_while(|&n| frame.values[n]).collect();
-            self.held += hold(op, "an operand", &op.fact.operands, &values);
-        }
         let frame = self.state.frames.last().unwrap();
         let values: Vec<u16> = op.operands.iter().map_while(|&n| frame.values[n]).collect();
         // How far the interpreter writes to a buffer, whose first byte has its room.
@@ -1220,6 +1215,11 @@ impl<'a> Shadow<'a> {
                 self.lost = Some(Lost::Broken(op.pc));
                 return;
             }
+        }
+        // Check the effective address independently before testing an index
+        // whose domain may depend on that access staying inside its table.
+        if !op.fact.operands.is_empty() {
+            self.held += hold(op, "an operand", &op.fact.operands, &values);
         }
         // Where a write is in some data, the facts have it exactly.
         let of_data =

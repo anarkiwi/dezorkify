@@ -31,6 +31,7 @@
 #include "objects.h"
 #include "roles.h"
 #include "solution.h"
+#include "tokens.h"
 #include "z.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -851,8 +852,10 @@ private:
   const std::optional<Content> &contentOf(const Span &span);
   bool hasCells(const Span &span) const;
   Any table(Operation *op, const Span &span, Any from);
-  void write(const Span &span, Any value);
-  void writeFrom(Operation *op, Any from);
+  void write(const Span &span, Any value,
+             const llvm::BitVector *allowed = nullptr);
+  void writeFrom(Operation *op, Any from,
+                 ArrayRef<std::pair<Span, Any>> fields = {});
   /// Whether to leave a write for later. An index that grows without an end is
   /// a range before that, a base can be near a watched place on its way, and
   /// what is written stays. So such writes wait until nothing else is left to
@@ -889,7 +892,10 @@ private:
   bool isWatchedAt(int address);
   Any content(Operation *op, const Span &span, Any from);
   void loseTables() { set(&Program::tableless); }
-  void fillBuffer(Operation *op, unsigned which, Any base, int part);
+  z::Dictionaries dictionaries;
+  int fillText(Operation *op, Any base);
+  void fillTokens(Operation *op, Any base, Any dictionary, bool keep,
+                  int letters);
   /// Say of an operand which addresses it comes from. One that a system
   /// operation lacks has no place for that.
   void note(SmallVectorImpl<Attribute> &all, Operation *op, unsigned which,
@@ -936,6 +942,9 @@ private:
   bool mayAssume(Operation *op, StringRef what) const;
   bool isOpen(Operation *op) const;
   bool stays(Operation *op, Any from, z::EndKind why);
+  bool excludesFlags(Operation *op, Any base);
+  Any indexWithin(Operation *op, Any base, Any index, ArrayRef<z::End> tables);
+  Any afterLoads(Operation *op, Value value, Any any);
   ArrayRef<z::End> endsOf(const z::Ends *ends, Operation *op, Any base);
 
   // Addresses.
@@ -962,6 +971,11 @@ private:
   std::optional<z::Objects> objects;
   DominanceInfo &dominance;
   std::unique_ptr<Cycles> cycles;
+  /// Matching loads and stores within a block. A load's partition lives
+  /// through this visit only, including across intervening writes.
+  DenseMap<Operation *, Operation *> copies, stores;
+  Operation *lastStore(Operation *load);
+  DenseMap<Operation *, SmallVector<std::pair<Any, Any>, 0>> fields;
   const z::Equals &equals;
   const DenseMap<Block *, z::Loop> &loops;
 
@@ -1117,6 +1131,9 @@ Analyzer::Analyzer(ModuleOp module, const Options &options,
   for (int number = 1; *objects && number <= objects->numbers(); ++number)
     for (const z::Objects::Data &data : objects->data(number))
       addresses.insert(int16_t(data.address));
+  if (limits)
+    for (int root : limits->records)
+      addresses.insert(int16_t(root));
   sets.setAddresses(std::move(addresses));
 }
 
@@ -1150,7 +1167,7 @@ void Analyzer::run() {
         here = block;
         SmallVector<Any, 2> in;
         for (Value operand : op->getOperands())
-          in.push_back(at(operand));
+          in.push_back(afterLoads(op, operand, at(operand)));
         next.emplace_back(op->getResult(0), compute(op, in));
       }
       pending.clear();
@@ -1276,8 +1293,19 @@ LogicalResult Analyzer::initialize() {
   for (func::FuncOp function : functions)
     function.walk([&](Block *block) {
       llvm::for_each(block->getArguments(), add);
-      for (Operation &op : *block)
+      for (Operation &op : *block) {
         llvm::for_each(op.getResults(), add);
+        if (!isa<z::Storeb, z::Storew>(op))
+          continue;
+        Operation *source = first(op.getOperand(0)).getDefiningOp();
+        if (source && source->getBlock() == block &&
+            (isa<z::Storeb>(op) ? isa<z::Loadb>(source)
+                                : isa<z::Loadw>(source)) &&
+            first(source->getOperand(1)) == first(op.getOperand(2))) {
+          copies[&op] = source;
+          fields.try_emplace(source);
+        }
+      }
     });
   values.resize(index.size());
   for (const auto &[block, loop] : loops)
@@ -1576,7 +1604,11 @@ void Analyzer::widen(Operation *op, MutableArrayRef<Any> in) {
       down = in[1]->high > 0;
       up = in[1]->low < 0;
     }
-    before[n] = sets.widen(before[n], in[n], limits, down, up);
+    // A loop summary already bounds the recurrence across all iterations.
+    if (stateOf(op->getOperand(n)).run)
+      before[n] = in[n];
+    else
+      before[n] = sets.widen(before[n], in[n], limits, down, up);
   }
   // The tests that hold here still do after that.
   for (unsigned n = 0; n < in.size(); ++n)
@@ -1743,6 +1775,7 @@ void Analyzer::runLoop(Block *block) {
   if (auto records = loop.records(sets, {known, compute});
       records && !told[records->first])
     told[records->first] = records->second;
+  loop.countdown(sets, {known, compute}, told);
   for (auto [argument, any] : llvm::zip(block->getArguments(), told)) {
     Known &state = stateOf(argument);
     Any before = state.value(), run = state.run.value_or(nullptr);
@@ -1826,6 +1859,74 @@ ArrayRef<z::End> Analyzer::endsOf(const z::Ends *ends, Operation *op,
   return all ? tables : ArrayRef<z::End>();
 }
 
+/// Invert the guarded effective address in the 16-bit address ring. Word
+/// indices differing by half the address space have the same image.
+Any Analyzer::indexWithin(Operation *op, Any base, Any index,
+                          ArrayRef<z::End> tables) {
+  if (base->all().empty() || !index->all().empty() ||
+      !isa<z::Loadb, z::Loadw, z::Storeb, z::Storew>(op) ||
+      llvm::all_of(
+          tables,
+          [](const auto &end) { return end.why == z::EndKind::Format; }) ||
+      !llvm::all_of(tables, [&](const auto &end) {
+        return stays(op, base->from, end.why);
+      }))
+    return index;
+  int width = isa<z::Loadw, z::Storew>(op) ? 2 : 1;
+  llvm::BitVector allowed(MemoryBytes);
+  for (int number : base->all()) {
+    int start = uint16_t(number);
+    const auto *own = tableOf(tables, start);
+    for (auto &table : own ? ArrayRef<z::End>(*own) : tables) {
+      for (int wrap = 0; wrap <= width; ++wrap) {
+        int by = wrap * MemoryBytes - start;
+        int first = std::max(0, table.start + by + width - 1) / width;
+        int limit = std::min(MemoryBytes, (table.end + by) / width);
+        if (first < limit)
+          allowed.set(first, limit);
+      }
+    }
+  }
+  if (allowed.all())
+    return index;
+  SmallVector<int> values;
+  for (unsigned n : allowed.set_bits())
+    if (index->contains(int16_t(n)))
+      values.push_back(int16_t(n));
+  // An empty projection signals a possible violation to the checker.
+  return values.empty() ? index : sets.of(values, index->from, true);
+}
+
+/// A dereference also constrains subsequent uses of the same SSA value.
+Any Analyzer::afterLoads(Operation *op, Value value, Any any) {
+  if (any && any->payload && limits)
+    for (Operation *user : value.getUsers())
+      if (user->getOperand(0) == value && excludesFlags(user, any) &&
+          dominance.properlyDominates(user, op))
+        return sets.addressesOnly(any);
+  return any;
+}
+
+/// A constant displacement from either boolean must miss every candidate table.
+bool Analyzer::excludesFlags(Operation *op, Any base) {
+  APInt index;
+  if (!base->payload || !base->from || base->from->high >= z::DataOf ||
+      !isa<z::Loadb, z::Loadw>(op) || !mayAssume(op, Next) ||
+      !matchPattern(op->getOperand(1), m_ConstantInt(&index)))
+    return false;
+  int width = isa<z::Loadw>(op) ? 2 : 1;
+  int by = width * index.getSExtValue();
+  auto tables = endsOf(limits, op, base);
+  return !tables.empty() && llvm::all_of(tables, [&](const z::End &end) {
+    auto misses = [&](int at) {
+      int address = uint16_t(at);
+      return address < end.start || address + width > end.end;
+    };
+    return misses(by) && misses(by + 1) &&
+           (end.why != z::EndKind::Format || mayAssume(op, Tables));
+  });
+}
+
 /// The parts of an access that are in the tables that its base comes from,
 /// where all of it is assumed to be. None if one of these has no known end.
 std::optional<Analyzer::Inside> Analyzer::inTables(Operation *op, Any base,
@@ -1886,17 +1987,18 @@ std::optional<Analyzer::Inside> Analyzer::inTables(Operation *op, Any base,
     }
     for (Any index : indices) {
       auto where = span(base, index, width);
+      int residue = uint16_t(at + width * index->low);
       if (data)
-        addData(*data, where, at, step, sets.of(base->low)->from);
+        addData(*data, where, residue, step, sets.of(base->low)->from);
       else if (table)
-        addTable(*table, where, at, step, origin(base, from));
+        addTable(*table, where, residue, step, origin(base, from));
       for (int address : data || table ? ArrayRef<int>() : from->few) {
         const z::End *one = tableOf(ends, uint16_t(address));
         if (address >= z::DataOf)
           for (auto &data : objects->data(address - z::DataOf))
-            addData(data, where, at, step, from);
+            addData(data, where, residue, step, from);
         else if (one)
-          addTable(*one, where, at, step, from);
+          addTable(*one, where, residue, step, from);
         else
           known = false;
       }
@@ -1915,8 +2017,16 @@ std::optional<Analyzer::Inside> Analyzer::inTables(Operation *op, Any base,
     else
       each(sets.of(number), uint16_t(number), step);
   }
-  if (others)
-    each(base, 0, 1);
+  if (others) {
+    Any cursor = base;
+    if (excludesFlags(op, base)) {
+      cursor = sets.addressesOnly(base);
+      for (const auto &end : ends)
+        left.insert(end.why);
+    }
+    int align = std::gcd(cursor->stride, index->stride ? step : MemoryBytes);
+    each(cursor, cursor->low, std::max(align, 1));
+  }
   // If nothing is left, a base that can be 0 is no address of a table then.
   if (!known || (parts.empty() && base->contains(0)) ||
       !llvm::all_of(left, [&](z::EndKind why) { return stays(op, from, why); }))
@@ -1933,6 +2043,11 @@ bool Analyzer::hasCells(const Span &span) const {
 Any Analyzer::content(Operation *op, const Span &span, Any from) {
   if (isFixed(span))
     return inFile(span);
+  // The version byte is fixed. Flags in the adjacent byte are not.
+  if (span.low == 0 && span.high == 0 && byteAt(0) == version &&
+      dynamicEnd == uint16_t(wordAt(14)) && dynamicEnd >= HeaderBytes)
+    return span.width == 1 ? sets.of(version)
+                           : sets.range(version << 8, (version << 8) + 255, 1);
   return hasCells(span) ? table(op, span, from) : nullptr;
 }
 
@@ -1956,8 +2071,44 @@ static bool variableAddress(Operation *op, unsigned which, Any base,
          !op->getOperand(which + 1).getDefiningOp<arith::ConstantOp>();
 }
 
+/// An equal-index store across a unique path with no intervening writes.
+Operation *Analyzer::lastStore(Operation *load) {
+  auto [slot, inserted] = stores.try_emplace(load, nullptr);
+  if (!inserted)
+    return slot->second;
+  Block *block = load->getBlock();
+  Operation *previous = load->getPrevNode();
+  while (true) {
+    if (!previous) {
+      Block *pred = block->getSinglePredecessor();
+      if (!pred || !dominance.properlyDominates(pred, block))
+        return nullptr;
+      block = pred;
+      previous = block->getTerminator();
+    }
+    if (isa<z::Get, z::Loadw, z::Loadb, cf::BranchOp, cf::CondBranchOp>(
+            previous) ||
+        previous->getName().getDialectNamespace() ==
+            arith::ArithDialect::getDialectNamespace()) {
+      previous = previous->getPrevNode();
+      continue;
+    }
+    if ((isa<z::Loadw>(load) ? isa<z::Storew>(previous)
+                             : isa<z::Storeb>(previous)) &&
+        first(previous->getOperand(2)) == first(load->getOperand(1)))
+      slot->second = previous;
+    return slot->second;
+  }
+}
+
 Any Analyzer::load(Operation *op, unsigned which, Any base, Any index,
                    int width) {
+  if (isa<z::Loadw, z::Loadb>(op) && base->low == base->high)
+    if (Operation *previous = lastStore(op)) {
+      Any to = at(previous->getOperand(1));
+      if (to && to->low == base->low && to->high == base->high)
+        return sets.low(at(previous->getOperand(0)), width);
+    }
   Any other = width == 2 ? sets.all : sets.range(0, UINT8_MAX, 1);
   Any made = nullptr, from = base->from;
   bool rests = false, waits = false;
@@ -2065,10 +2216,13 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
       write(address(base, index), value);
       return assign(op, *global, value, sure);
     }
-  // Without a range, `BOUNDS` says already which tables it stays in, and what
-  // is read through these is before their ends.
+  // A wrapping store with a structural boundary can use its table directly.
+  // A format boundary alone does not separate unrelated dynamic tables.
   bool limited =
-      from && (from->low >= z::DataOf || span(base, index, width).has_value());
+      from && (from->low >= z::DataOf || span(base, index, width).has_value() ||
+               llvm::any_of(endsOf(limits, op, base), [](const z::End &end) {
+                 return end.why != z::EndKind::Format;
+               }));
   if (variableAddress(op, which, base, index) && defer())
     return;
   if (auto inside = limited ? inTables(op, base, index, width) : std::nullopt) {
@@ -2112,7 +2266,15 @@ void Analyzer::store(Operation *op, unsigned which, Any base, Any index,
     if (defer())
       return;
     note(written, op, which, from);
-    writeFrom(op, own);
+    // A wrapping index retains its alignment modulo the address space.
+    if (known && one(base) && width == 2 && index->stride) {
+      int step = std::gcd(width * index->stride, MemoryBytes);
+      int low = uint16_t(base->low + width * index->low) % step;
+      int high = low + (MemoryBytes - width - low) / step * step;
+      writeFrom(op, own, {{{low, high, step, width}, value}});
+    } else {
+      writeFrom(op, own);
+    }
     // The watched places that the base comes from are its own.
     if (known)
       for (int address : own->few) {
@@ -2360,8 +2522,9 @@ Any Analyzer::table(Operation *op, const Span &span, Any from) {
 }
 
 /// Write to some cells of a span.
-void Analyzer::write(const Span &span, Any value) {
-  if (record)
+void Analyzer::write(const Span &span, Any value,
+                     const llvm::BitVector *allowed) {
+  if (record && !allowed)
     span.mark(record->blocked);
   read(cells);
   if (cells.bytes.find_first_in(span.low, span.last() + 1) < 0)
@@ -2383,6 +2546,13 @@ void Analyzer::write(const Span &span, Any value) {
           made, isHigh ? sets.high(value)
                        : sets.low(same || isLow ? value : sets.all, width));
     }
+    if (made && allowed) {
+      bool hit = false;
+      for (int at = low; at <= high && !hit; at += std::max(step, 1))
+        hit = allowed->find_first_in(at, at + width) >= 0;
+      if (!hit)
+        continue;
+    }
     if (made)
       give(cells.written[key], made);
   }
@@ -2390,7 +2560,8 @@ void Analyzer::write(const Span &span, Any value) {
 
 /// Write to any cell that is read through an address that a base comes from.
 /// All others are assumed to be apart.
-void Analyzer::writeFrom(Operation *op, Any from) {
+void Analyzer::writeFrom(Operation *op, Any from,
+                         ArrayRef<std::pair<Span, Any>> fields) {
   if (record) {
     if (!from || from->low < z::DataOf || !*objects)
       unknownMemory(true);
@@ -2418,7 +2589,7 @@ void Analyzer::writeFrom(Operation *op, Any from) {
            });
   };
   // What is written stays, so once is enough for the same cells.
-  if (!spread.insert(from).second)
+  if (fields.empty() && !spread.insert(from).second)
     return;
   llvm::BitVector bytes(MemoryBytes);
   for (auto &[key, owners] : cells.spans) {
@@ -2426,27 +2597,65 @@ void Analyzer::writeFrom(Operation *op, Any from) {
     if (shares(owners))
       Span{low, high, step, width}.mark(bytes);
   }
-  for (auto &[key, owners] : cells.spans) {
-    auto [low, high, step, width] = key;
-    bool hit = false;
-    for (int at = low; at <= high && !hit; at += std::max(step, 1))
-      hit = bytes.find_first_in(at, at + width) >= 0;
-    if (hit)
-      give(cells.written[key], sets.low(sets.all, width));
-  }
+  if (fields.empty())
+    return write({0, UINT16_MAX, 1, 1}, sets.all, &bytes);
+  for (auto [where, value] : fields)
+    write(where, value, &bytes);
 }
 
-/// Write to a buffer, whose first byte says how many parts it has room for. If
-/// that is not known, it is assumed that the buffer has the room.
-void Analyzer::fillBuffer(Operation *op, unsigned which, Any base, int part) {
-  Any any = sets.range(0, UINT8_MAX, 1);
-  Any count = load(op, which, base, sets.of(0), 1);
+/// Pre-v5 lines reserve the last byte for the terminator. Counted lines
+/// can have a prefilled prefix, even if the capacity was reduced.
+int Analyzer::fillText(Operation *op, Any base) {
+  Any size = load(op, 0, base, sets.of(0), 1);
+  if (!size)
+    return UINT8_MAX;
+  bool open = sets.with(size, nullptr) == sets.range(0, UINT8_MAX, 1) &&
+              staysApart(op, base);
+  store(op, 0, base, open ? sets.all : sets.range(1, 1 + size->high, 1), 1,
+        sets.all);
+  return version < 5 ? std::max(0, size->high - 1) : UINT8_MAX;
+}
+
+/// The parse buffer receives the token count and, per token, a dictionary
+/// address, length and offset (S 13.6). Untouched records keep prior values.
+void Analyzer::fillTokens(Operation *op, Any base, Any dictionary, bool keep,
+                          int letters) {
+  Any count = load(op, 1, base, sets.of(0), 1);
   if (!count)
     return;
-  bool open = sets.with(count, nullptr) == any && staysApart(op, base);
-  store(op, which, base,
-        open ? sets.all : sets.range(1, 1 + part * count->high, 1), 1,
-        sets.all);
+  int n = std::min(count->high, letters);
+  bool open = sets.with(count, nullptr) == sets.range(0, UINT8_MAX, 1) &&
+              staysApart(op, base);
+  if (open &&
+      (base->low != base->high || !base->from || base->from == sets.anywhere ||
+       uint16_t(base->low) + 4 * n + 1 > UINT16_MAX))
+    return store(op, 1, base, sets.all, 1, sets.all);
+  SmallVector<std::pair<Span, Any>, 4> records;
+  auto emit = [&](Any index, int width, Any value) {
+    if (open)
+      records.emplace_back(*span(base, index, width), value);
+    else
+      store(op, 1, base, index, width, value, false);
+  };
+  emit(sets.of(1), 1, sets.range(0, n, 1));
+  if (n) {
+    Any words = dictionaries.matches(sets, bytes, dynamicEnd, staticEnd,
+                                     version, dictionary);
+    if (keep)
+      words = sets.without(words, 0);
+    if (words) {
+      emit(sets.range(1, 2 * n - 1, 2), 2, words);
+      emit(sets.range(4, 4 * n, 4), 1, sets.range(1, letters, 1));
+      // A counted line can start its last token at byte 256.
+      Any offset =
+          version < 5 ? sets.range(1, letters, 1) : sets.range(0, UINT8_MAX, 1);
+      emit(sets.range(5, 4 * n + 1, 4), 1, offset);
+    }
+  }
+  if (open && !defer()) {
+    note(written, op, 1, base->from);
+    writeFrom(op, origin(base, base->from), records);
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -3030,7 +3239,7 @@ void Analyzer::branch(BranchOpInterface op) {
                     look(stray[link.from->variable]) != nullptr;
     SmallVector<Any> given;
     for (Value operand : op.getSuccessorOperands(n).getForwardedOperands())
-      given.push_back(after(at(operand), operand));
+      given.push_back(after(afterLoads(op, operand, at(operand)), operand));
     if (!possible || llvm::is_contained(given, nullptr))
       continue;
     for (auto [parameter, any] : llvm::zip_equal(to->getArguments(), given))
@@ -3094,7 +3303,7 @@ void Analyzer::system(z::Sys op) {
             operand(1)->low < 0 ? sets.all : sets.range(0, operand(1)->high, 1),
             1, sets.all);
   } else if (name == "tokenise") {
-    fillBuffer(op, 1, operand(1), 4);
+    fillTokens(op, operand(1), operand(2), !operand(3)->contains(0), UINT8_MAX);
   } else if (name == "encode_text") {
     fill(op, 3, operand(3), 6);
   } else if (name == "get_cursor") {
@@ -3131,7 +3340,7 @@ bool Analyzer::act(Operation *op) {
   // Each use of a value that cannot be is in code that cannot run.
   SmallVector<Any, 4> in;
   for (Value operand : op->getOperands())
-    in.push_back(at(operand));
+    in.push_back(afterLoads(op, operand, at(operand)));
   if (llvm::is_contained(in, nullptr))
     return false;
   if (record && isa<z::Prop, z::Setprop>(op)) {
@@ -3224,13 +3433,41 @@ bool Analyzer::act(Operation *op) {
       })
       .Case<z::Loadb, z::Loadw>([&](auto op) {
         accesses[op] = {in[0], in[1], isOpen(op)};
-        give(op.getValue(),
-             load(op, 0, in[0], in[1], isa<z::Loadw>(op) ? 2 : 1));
+        int width = isa<z::Loadw>(op) ? 2 : 1;
+        auto found = fields.find(op);
+        if (found != fields.end())
+          found->second.clear();
+        if (found == fields.end() || in[1]->few.size() < 2) {
+          give(op.getValue(), load(op, 0, in[0], in[1], width));
+          return true;
+        }
+        Any joined = nullptr;
+        for (int n : in[1]->few) {
+          Any index = sets.of(n);
+          Any value = load(op, 0, in[0], index, width);
+          found->second.emplace_back(index, value);
+          joined = sets.join(joined, value);
+        }
+        give(op.getValue(), joined);
         return true;
       })
       .Case<z::Storeb, z::Storew>([&](auto op) {
         accesses[op] = {in[1], in[2], isOpen(op)};
-        store(op, 1, in[1], in[2], isa<z::Storew>(op) ? 2 : 1, in[0]);
+        int width = isa<z::Storew>(op) ? 2 : 1;
+        if (Operation *source = copies.lookup(op)) {
+          auto &parts = fields[source];
+          // A strong update of a global requires a unique destination.
+          auto where = span(in[1], in[2], width);
+          if (!parts.empty() && where &&
+              (where->last() < globals ||
+               where->low >= globals + GlobalBytes)) {
+            for (auto [index, value] : parts)
+              if (value && in[2]->contains(index->low))
+                store(op, 1, in[1], index, width, value, false);
+            return true;
+          }
+        }
+        store(op, 1, in[1], in[2], width, in[0]);
         return true;
       })
       .Case([&](z::Scan op) {
@@ -3286,10 +3523,9 @@ bool Analyzer::act(Operation *op) {
         return true;
       })
       .Case([&](z::Line op) {
-        // A letter has a byte and a word has four (S 15 read).
-        fillBuffer(op, 0, in[0], 1);
+        int letters = fillText(op, in[0]);
         if (Any words = sets.without(in[1], 0))
-          fillBuffer(op, 1, words, 4);
+          fillTokens(op, words, sets.of(0), false, letters);
         give(op.getKey(), sets.range(0, UINT8_MAX, 1));
         give(op.getLate(), sets.truth);
         return true;
@@ -3483,12 +3719,50 @@ z::Ends Analyzer::ends() {
       return std::nullopt;
     return width == 2 ? wordAt(address) : byteAt(address);
   };
+  // A vector immediately followed by the counted blocks it indexes.
+  // Each pointer must coincide with the end of the preceding block.
+  SmallVector<int> records;
+  for (const auto &entry : loops) {
+    auto shape = entry.second.layout();
+    if (!shape)
+      continue;
+    auto *load = shape->count->getOperand(0).getDefiningOp();
+    if (!isa_and_present<z::Loadw>(load))
+      continue;
+    auto it = accesses.find(load);
+    if (it == accesses.end() || it->second.open || !it->second.base)
+      continue;
+    Any base = it->second.base;
+    int start = uint16_t(base->low);
+    if (base->low != base->high || start < dynamicEnd || start + 2 > staticEnd)
+      continue;
+    int first = uint16_t(wordAt(start));
+    if (first <= start || first > staticEnd || (first - start) % 2)
+      continue;
+    size_t before = records.size();
+    int width = isa<z::Loadb>(shape->count) ? 1 : 2;
+    int64_t next = first;
+    for (int slot = start; slot < first; slot += 2) {
+      if (next != uint16_t(wordAt(slot)) || next + width > staticEnd)
+        break;
+      int count = width == 1 ? byteAt(next) : wordAt(next);
+      if (count <= 0 || shape->first < width)
+        break;
+      int64_t end = next + shape->first + int64_t(count) * shape->stride;
+      if (end > staticEnd)
+        break;
+      records.push_back(next);
+      next = end;
+    }
+    if (records.size() - before != size_t((first - start) / 2))
+      records.resize(before);
+  }
   return z::Ends(
       {*objects,
        {bounds.begin(), bounds.end()},
        constant,
        [&](Block *block, Value value) { return testsOf(block, value); }},
-      accesses);
+      accesses, records);
 }
 
 Attribute Analyzer::fact(Any any) {
@@ -3496,7 +3770,7 @@ Attribute Analyzer::fact(Any any) {
   Attribute &made = facts[any];
   if (made)
     return made;
-  if (!any || (any->few.empty() && any->low == z::Least &&
+  if (!any || (any->all().empty() && any->low == z::Least &&
                any->high == z::Most && any->stride == 1))
     return made = UnitAttr::get(context);
   if (!any->all().empty())
@@ -3557,14 +3831,16 @@ void Analyzer::tell(const z::Ends &tables,
         told.live = goesOn && !llvm::is_contained(in, nullptr);
         goesOn = told.live && step(&op);
         if (told.live) {
-          for (Any any : in)
-            told.in.push_back(fact(any));
           for (Value value : op.getResults())
             told.out.push_back(fact(stateOf(value).any));
           auto access = accesses.find(&op);
           Any base = access == accesses.end() ? nullptr : access->second.base;
-          for (const z::End &end :
-               base ? endsOf(&tables, &op, base) : ArrayRef<z::End>()) {
+          auto ends = base ? endsOf(&tables, &op, base) : ArrayRef<z::End>();
+          if (!ends.empty() && !in.empty())
+            in.back() = indexWithin(&op, base, in.back(), ends);
+          for (Any any : in)
+            told.in.push_back(fact(any));
+          for (const z::End &end : ends) {
             stays(&op, base->from, end.why);
             within.push_back(z::EndAttr::get(context, end.why, end.start,
                                              end.end, end.least, end.most));
@@ -3897,7 +4173,7 @@ struct Analyze : Settings<PassWrapper<Analyze, OperationPass<ModuleOp>>> {
       }
       if (refine && !analyzer.isLost()) {
         auto next = analyzer.ends();
-        if (next.refines(ends)) {
+        if (next.refine(ends)) {
           ++refinements;
           previous = std::move(ends);
           ends = std::move(next);

@@ -1424,8 +1424,8 @@ func.func @start() -> i16 {
   // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<1>], z.start_address = 64 : i32}
   %0 = z.loadw %table[%zero]
   z.storew %value, %table[%one]
-  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2, 500>], z.start_address = 66 : i32}
-  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<2, 500>], z.start_address = 66 : i32}
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<500>], z.start_address = 66 : i32}
+  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<500>], z.start_address = 66 : i32}
   %1 = z.loadw %table[%one]
   %any = z.random %three
   %index = arith.subi %any, %one : i16
@@ -1437,7 +1437,7 @@ func.func @start() -> i16 {
   // CHECK: z.loadb{{.*}}z.out = [#z.numbers<2, 244>]}
   %4 = z.loadb %table[%three]
   z.storeb %value, %table[%six]
-  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<9, 244>]}
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<244>]}
   %5 = z.loadb %table[%six]
   // A word of which one byte is written.
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64>, #z.numbers<3>]}
@@ -1480,9 +1480,9 @@ func.func @start() -> i16 {
   %two = arith.constant 2 : i16
   %any = z.random %two
   %index = arith.subi %any, %one : i16
-  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64>, #z.numbers<0, 1>]}
+  // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<64>, unit], z.in = [#z.numbers<64>, #z.numbers<0, 1>], z.out = [#z.numbers<1, 2>]}
   %0 = z.loadw %table[%index]
-  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<66>, #z.numbers<0>], z.out = [#z.range<0 to 255 by 1>]}
+  // CHECK: z.loadb{{.*}}{z.from = [#z.numbers<66>, unit], z.in = [#z.numbers<66>, #z.numbers<0>], z.out = [#z.numbers<0>]}
   %1 = z.loadb %inner[%zero]
   // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<68>, unit], z.in = [#z.numbers<68>, #z.numbers<0>], z.out = [#z.numbers<3>]}
   // PROVEN: z.loadw{{.*}}{z.in = [#z.numbers<68>, #z.numbers<0>]}
@@ -1491,7 +1491,7 @@ func.func @start() -> i16 {
   cf.cond_br %test, ^both(%table : i16), ^both(%other : i16)
 ^both(%base: i16):
   // One base for two tables. Each is still apart from the other.
-  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<64, 68>, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<64, 68>, unit], z.in = [#z.numbers<64, 68>, #z.numbers<0>], z.out = [#z.numbers<1, 3>]}
   %3 = z.loadw %base[%zero]
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<2504>]}
   %4 = z.loadw %last[%zero]
@@ -1522,7 +1522,7 @@ func.func @start() -> i16 {
   %globals = arith.constant 256 : i16
   z.set 16, %seven
   z.storew %seven, %globals[%one]
-  // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<256>, unit], z.in = [#z.numbers<256>, #z.numbers<1>], z.out = [#z.numbers<0, 7>]}
+  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<256>, #z.numbers<1>], z.out = [#z.numbers<7>]}
   %0 = z.loadw %globals[%one]
   // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<256>, #z.numbers<0>]}
   %1 = z.loadw %globals[%zero]
@@ -1661,7 +1661,7 @@ func.func @start() -> i16 {
 
 // -----
 
-// A line of at most two letters, and one word. The first bytes say so.
+// A single letter, a terminator and one token record.
 // CHECK: module attributes {z.assumes = ["LEGAL"],
 // PROVEN: module attributes {z.assumes = ["LEGAL"],
 module attributes {z.version = 3 : i32, z.entry = @start,
@@ -1689,7 +1689,7 @@ func.func @start() -> i16 {
   // CHECK: z.loadb{{.*}}z.out = [#z.numbers<7>]}
   // PROVEN: z.loadb{{.*}}z.out = [#z.numbers<7>]}
   %1 = z.loadb %text[%four]
-  // CHECK: z.loadb{{.*}}{z.in = [#z.numbers<84>, #z.numbers<5>], z.out = [#z.range<0 to 255 by 1>]}
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 1>]}
   %2 = z.loadb %words[%five]
   // CHECK: z.loadb{{.*}}z.out = [#z.numbers<8>]}
   %3 = z.loadb %words[%six]
@@ -1786,7 +1786,7 @@ func.func @start() -> i16 {
   %even = arith.muli %n, %two : i16
   %odd = arith.addi %even, %one : i16
   z.storew %seven, %table[%even]
-  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 7, 771, 1285>]}
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<7>]}
   %0 = z.loadw %table[%even]
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 1028>]}
   %1 = z.loadw %table[%odd]
@@ -2410,7 +2410,7 @@ func.func @start() -> i16 {
   %moved = arith.addi %at, %offset : i16
   // CHECK: z.storew{{.*}}{z.apart = [unit, #z.numbers<65541>, unit], z.assumes = ["TABLES", "BOUNDS"]
   z.storew %value, %moved[%zero]
-  // CHECK: z.loadw{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<146>, #z.numbers<1>]}
+  // CHECK: z.loadw{{.*}}{z.assumes = ["TABLES"], z.from = [#z.numbers<65541>, unit], z.in = [#z.numbers<146>, #z.numbers<1>], z.out = [#z.numbers<772, 1000>]}
   %0 = z.loadw %at[%one]
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<40>]}
   %1 = z.loadw %table[%zero]
@@ -2421,9 +2421,9 @@ func.func @start() -> i16 {
   z.storew %value, %base[%index]
   // CHECK: z.loadw{{.*}}z.out = [#z.numbers<40>]}
   %2 = z.loadw %table[%zero]
-  // CHECK: z.loadw{{.*}}{z.in = [#z.numbers<158>, #z.numbers<0>]}
+  // CHECK: z.loadw{{.*}}{z.from = [#z.numbers<158>, unit], z.in = [#z.numbers<158>, #z.numbers<0>], z.out = [#z.numbers<50, 1000>]}
   %3 = z.loadw %next[%zero]
-  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<2>, #z.numbers<5>], z.out = [#z.numbers<9, 1000>]}
+  // CHECK: z.prop{{.*}}{z.assumes = ["TABLES"], z.in = [#z.numbers<2>, #z.numbers<5>], z.out = [#z.numbers<9>]}
   %4 = z.prop %two[%five]
   return %1 : i16
 }
@@ -3640,5 +3640,49 @@ func.func @wrapped() -> i16 {
   // CHECK: arith.addi{{.*}}z.out = [#z.range<-32768 to 32766 by 2>]
   %next = arith.addi %prev, %one : i16
   return %next : i16
+}
+}
+
+// -----
+
+// The same index copies each field to its counterpart. Independent indices
+// with the same range must admit either source field.
+module attributes {z.version = 3 : i32, z.entry = @start,
+    z.bytes = dense<[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]> : tensor<14xi8>} {
+// CHECK-LABEL: func.func @start
+// PROVEN-LABEL: func.func @start
+func.func @start() -> i16 {
+  %one = arith.constant 1 : i16
+  %two = arith.constant 2 : i16
+  %src = arith.constant 1000 : i16
+  %dst = arith.constant 1100 : i16
+  %other = arith.constant 1200 : i16
+  %a = arith.constant 257 : i16
+  %b = arith.constant 512 : i16
+  z.storew %a, %src[%one]
+  z.storew %b, %src[%two]
+  %i = z.random %two
+  %j = z.random %two
+  %word = z.loadw %src[%i]
+  z.storew %word, %dst[%i]
+  z.storew %word, %other[%j]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 257>]
+  // PROVEN: z.loadw{{.*}}z.out = [#z.numbers<0, 257>]
+  %first = z.loadw %dst[%one]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 512>]
+  %second = z.loadw %dst[%two]
+  // CHECK: z.loadw{{.*}}z.out = [#z.numbers<0, 257, 512>]
+  %either = z.loadw %other[%one]
+  %bytes = arith.constant 1300 : i16
+  %copy = arith.constant 1400 : i16
+  z.storeb %one, %bytes[%one]
+  z.storeb %two, %bytes[%two]
+  %byte = z.loadb %bytes[%i]
+  z.storeb %byte, %copy[%i]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 1>]
+  %low = z.loadb %copy[%one]
+  // CHECK: z.loadb{{.*}}z.out = [#z.numbers<0, 2>]
+  %high = z.loadb %copy[%two]
+  return %either : i16
 }
 }

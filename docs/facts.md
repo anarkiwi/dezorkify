@@ -113,6 +113,10 @@ A fact and what it needs are one value, so that no reader takes one without the 
 
 In `globals`, operations have numbers in the order of `routines`. `blocks` has those that start a block. A column is for one global, from variable 16, and has pairs of a place in `blocks` and a value, one after the other: the global has that value from this block on, up to the next pair. So in the example, the first global is 1 or 5 at the operations 0 and 2, and 0 at 4 and 6.
 
+## Index constraints
+
+For byte and word accesses, `Operation::table_indices(base)` projects the MLIR table ends onto half-open unsigned index intervals for a concrete base. Intersect them with the index operand and retain the operation's assumptions. `None` means there is no such constraint. An empty collection means there is no complete cell for that base. A word index and the same index plus 32768 address the same bytes. For example, a 100-byte table accessed from its start allows word indices in `0..50` and `32768..32818`. An index in `in` can depend on the same guard. To diagnose an overrun, check the effective address against `ends` first and repeat the analysis with `open=PC` at a failing instruction.
+
 ## Versions
 
 A reader takes files with its own major version and any minor one.

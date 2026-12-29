@@ -855,7 +855,16 @@ fn a_table_that_is_written_from_elsewhere_is_named() {
     let store = [0xe2, 0x27, oh, ol, 0, 40];
     let line = [0xe4, 0x1f, oh, ol, 0, 22];
     let code = [&find[..], &less(table), &store, &line, &read];
-    assert_eq!(opened("a line", &story, &code), [21]);
+    assert!(opened("a known size", &story, &code).is_empty());
+    // Read the release byte as an unknown size, then store it at the buffer head.
+    story[3] = 40;
+    let size = [0x10, 0, 3, 0];
+    let set_size = [0xe2, 0x1b, oh, ol, 0, 0];
+    let code = [&size[..], &set_size, &line, &read];
+    assert_eq!(
+        opened("a line", &story, &code),
+        [size.len() + set_size.len()]
+    );
 }
 
 /// A pointer that is stepped through one of some tables is at one of their entries, if they cannot
@@ -984,6 +993,8 @@ fn facts_hold_in_published_stories() {
     let words = [
         "look",
         "inventory",
+        "take",
+        "uniform",
         "take all",
         "north",
         "yes",

@@ -36,6 +36,17 @@ public:
   /// that is constants alone.
   llvm::ArrayRef<mlir::Value> roots() const { return starts; }
 
+  struct Layout {
+    mlir::Operation *count;
+    unsigned argument;
+    int first, stride;
+  };
+  std::optional<Layout> layout() const;
+
+  /// Linear induction variables advanced while a separate count is positive.
+  void countdown(Sets &sets, const Facts &facts,
+                 llvm::MutableArrayRef<std::optional<Any>> values) const;
+
   /// Addresses of records in a loop bounded by a count in fixed memory.
   std::optional<std::pair<unsigned, Any>> records(Sets &sets,
                                                   const Facts &facts) const;

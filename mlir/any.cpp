@@ -11,6 +11,8 @@ void Numbers::profile(FoldingSetNodeID &id, const Numbers &n) {
   id.AddInteger(n.high);
   id.AddInteger(n.stride);
   id.AddPointer(n.from);
+  id.AddInteger(n.payload);
+  id.AddBoolean(n.one);
   for (int number : n.all())
     id.AddInteger(number);
 }
@@ -126,8 +128,33 @@ Any Sets::join(Any a, Any b) {
     return joins[{a, b}] = of(both, from, true);
   }
   int stride = std::gcd(std::gcd(a->stride, b->stride), a->low - b->low);
-  return joins[{a, b}] = range(std::min(a->low, b->low),
-                               std::max(a->high, b->high), stride, from);
+  Any result =
+      range(std::min(a->low, b->low), std::max(a->high, b->high), stride, from);
+  if (result->all().empty() && (result->contains(0) || result->contains(1))) {
+    int residue =
+        result->low <= 1 && result->low >= 0 ? result->high : result->low;
+    int step = 0;
+    bool one = false;
+    for (Any part : {a, b}) {
+      one |= part->payload ? part->one : part->contains(1);
+      if (!part->all().empty()) {
+        for (int n : part->all())
+          if (n != 0 && n != 1)
+            step = std::gcd(step, n - residue);
+      } else {
+        int n = part->low >= 0 && part->low <= 1 ? part->high : part->low;
+        step = std::gcd(step, n - residue);
+        step = std::gcd(step, part->payload ? part->payload : part->stride);
+      }
+    }
+    if (step > stride) {
+      Numbers made = *result;
+      made.payload = step;
+      made.one = one;
+      result = unique(made);
+    }
+  }
+  return joins[{a, b}] = result;
 }
 
 Any Sets::clamp(Any a, int low, int high) {
@@ -159,6 +186,15 @@ Any Sets::meet(Any a, Any b) {
   return with(clamp(a, b->low, b->high), from);
 }
 
+Any Sets::addressesOnly(Any a) {
+  if (!a->payload)
+    return a;
+  int start = a->low;
+  if (start == 0 || start == 1)
+    start += (a->high - start) % a->payload;
+  return range(start, a->high, a->payload, a->from);
+}
+
 Any Sets::without(Any a, int number) {
   if (!a || !a->contains(number))
     return a;
@@ -166,6 +202,10 @@ Any Sets::without(Any a, int number) {
     return of(to_vector(llvm::make_filter_range(
                   a->all(), [&](int n) { return n != number; })),
               a->from, true);
+  if (!number && a->payload) {
+    Any rest = addressesOnly(a);
+    return a->one ? join(rest, of(1, a->from)) : rest;
+  }
   if (number == a->low)
     return clamp(a, a->low + 1, a->high);
   return number == a->high ? clamp(a, a->low, a->high - 1) : a;
@@ -201,6 +241,17 @@ Any Sets::widen(Any before, Any after, ArrayRef<int> limits, bool down,
   if (up && high > before->high) {
     auto next = llvm::lower_bound(limits, high);
     high = next == limits.end() ? Most : *next;
+  }
+  if (both->payload) {
+    int step = both->payload;
+    int residue = addressesOnly(both)->low;
+    int start = low + ((residue - low) % step + step) % step;
+    Any result = range(start, high, step, both->from);
+    if (both->contains(0))
+      result = join(result, of(0, nullptr));
+    if (both->one)
+      result = join(result, of(1, nullptr));
+    return result;
   }
   low += (both->low - low) % both->stride;
   return range(low, high, both->stride, both->from);

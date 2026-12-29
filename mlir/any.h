@@ -22,6 +22,9 @@ struct Numbers : llvm::FoldingSetNode {
   /// The least and the greatest number, which all others are a multiple of the
   /// stride from. The stride of one number is 0.
   int low, high, stride;
+  /// Congruence apart from the false and true sentinels.
+  int payload = 0;
+  bool one = false;
   /// All numbers in order if they are few.
   llvm::ArrayRef<int> few;
   /// All numbers in order if they are more, and known. Arithmetic takes the
@@ -69,6 +72,7 @@ public:
   Any meet(Any a, Any b);
   /// The range from one bound to the other, with the numbers of `a` in it.
   Any clamp(Any a, int low, int high);
+  Any addressesOnly(Any a);
   Any without(Any a, int number);
   /// What the low bytes of the numbers can be, one or both.
   Any low(Any a, int bytes);

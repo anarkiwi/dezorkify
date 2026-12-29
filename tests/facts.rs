@@ -527,3 +527,28 @@ fn first_address_is_separate_from_all_visits() {
     file["facts"][index]["start_address"] = json!(65535);
     assert!(read(&file).is_err());
 }
+
+#[test]
+fn table_indices_include_wrapping_aliases_and_only_whole_cells() {
+    let mut file = EXAMPLE.clone();
+    for (name, width) in [
+        ("z.loadw", 2),
+        ("z.storeb", 1),
+        ("z.storew", 2),
+        ("z.loadb", 1),
+    ] {
+        file["facts"][3]["name"] = json!(name);
+        let facts = read(&file).unwrap();
+        let access = facts.at(2113).next().unwrap();
+        assert_eq!(facts.at(2053).next().unwrap().table_indices(0), None);
+        for base in [0u16, 1536, 1537, 1599, u16::MAX] {
+            let allowed = access.table_indices(base).unwrap();
+            let indices = allowed.into_iter().flatten();
+            let expected = (0..65536u32).filter(|i| {
+                let address = (u32::from(base) + i * width) & 65535;
+                1536 <= address && address + width <= 1600
+            });
+            assert!(indices.eq(expected), "{name} at {base}");
+        }
+    }
+}
