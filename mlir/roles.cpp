@@ -206,6 +206,66 @@ public:
     return matchPattern(v, m_ConstantInt(&n)) ? int(n.getZExtValue()) : -1;
   }
 
+  /// Match a single callback property on both parser objects and on a
+  /// separate global together with its parent. Container callbacks on the
+  /// parent of a parser object belong to a different phase.
+  int actionProperty(func::FuncOp fn, const Slots &slots) {
+    std::map<std::pair<unsigned, int>, unsigned> actors;
+    std::set<int> properties;
+    unsigned objects = 0;
+    auto observe = [&](z::Prop prop) {
+      int id = literal(prop.getProperty());
+      Value receiver = prop.getObject();
+      auto parent = receiver.getDefiningOp<z::Parent>();
+      auto global =
+          (parent ? parent.getObject() : receiver).getDefiningOp<z::Get>();
+      for (unsigned i : {0u, 1u}) {
+        bool slot =
+            global && llvm::is_contained(slots[i], global.getVariable());
+        Sources sources;
+        bool formal =
+            isa<BlockArgument>(receiver) && sources.trace(receiver, 0) &&
+            sources.formal == fn.getArgument(i + 1) && !sources.parentOf;
+        if (slot || formal) {
+          if (!parent) {
+            properties.insert(id);
+            objects |= 1u << i;
+          }
+          return;
+        }
+      }
+      if (global)
+        actors[{global.getVariable(), id}] |= parent ? 2 : 1;
+    };
+    fn.walk([&](z::Prop prop) {
+      SmallVector<Value> pending{prop.getResult()};
+      DenseSet<Value> seen;
+      while (!pending.empty()) {
+        Value target = pending.pop_back_val();
+        if (!seen.insert(target).second)
+          continue;
+        for (OpOperand &use : target.getUses()) {
+          if (auto dispatch = dyn_cast<z::Dispatch>(use.getOwner());
+              dispatch && dispatch.getAddress() == target) {
+            observe(prop);
+            return;
+          }
+          if (auto call = dyn_cast<func::CallOp>(use.getOwner()))
+            if (auto callee = symbols.lookup<func::FuncOp>(call.getCallee());
+                callee && !callee.isExternal())
+              pending.push_back(callee.getArgument(use.getOperandNumber()));
+        }
+      }
+    });
+    if (objects != 3 || properties.size() != 1)
+      return 0;
+    int id = *properties.begin();
+    for (auto [key, mask] : actors)
+      if (key.second == id && mask == 3)
+        return id;
+    return 0;
+  }
+
   void cell(unsigned key, Value value) {
     auto [it, fresh] = cells.try_emplace(key, value);
     if (!fresh)
@@ -567,6 +627,10 @@ public:
                   emit("dispatch-routine-table", base, address, Routine);
                 if (bound.insert(fn).second) {
                   auto slots = objectSlots(fn);
+                  if (int property = actionProperty(fn, slots);
+                      property > 0 && property <= lastProperty)
+                    emit("dispatch-action-property", address, property,
+                         Property);
                   for (unsigned i : {0u, 1u})
                     for (unsigned dest : slots[i])
                       emit(i ? "dispatch-indirect-slot"

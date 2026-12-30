@@ -17,7 +17,7 @@ The JSON report has a `routines` array keyed by `entry` (the byte address of the
 | `forms` | Forms in the emitted body, including nested calls, expressions and control forms. Excludes the ROUTINE declaration, the false literal and delimiters inside quoted text |
 | `forms_per_instruction` | Forms divided by instructions |
 
-The `types` section includes `named_globals` keyed by raw variable number and `named_handlers` keyed by routine address. The optional `player` and `action_property` fields are numeric IDs. `comparison_contexts` counts comparison operands with a more specific role than the storage-wide demand. The literal planner records which symbols were emitted.
+The `types` section includes `named_globals` keyed by raw variable number and `named_handlers` keyed by routine address. The optional `player` and `action_property` fields are numeric IDs. `named_callbacks` counts routines named from a single owning object or room. `unresolved_callbacks` counts action fields with the wrong width, a conflicting table pointer or a nonzero value that fails to identify a callable routine. Zero words are empty slots. Shared targets can resolve without acquiring an object name. `comparison_contexts` counts comparison operands with a more specific role than the storage-wide demand. The literal planner records which symbols were emitted.
 
 The writer records dispatcher measurements in `types.dispatcher` and
 `quality.emission.dispatcher`. The `named_globals` count covers PRSA, PRSO

@@ -43,6 +43,7 @@ pub(super) struct Types {
     pub induction_bases: BTreeSet<u32>,
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
+    pub action_properties: BTreeMap<u32, BTreeSet<u16>>,
     actors: BTreeMap<u8, [BTreeSet<u16>; 4]>,
     indexes: BTreeMap<(bool, u32), BTreeSet<u32>>,
     dispatchers: BTreeMap<u8, BTreeSet<u32>>,
@@ -147,6 +148,14 @@ impl Types {
                     let action = u8::try_from(*id).map_err(|_| "invalid dispatch variable")?;
                     let value = u16::try_from(*index).map_err(|_| "invalid actor binding")?;
                     result.actors.entry(action).or_default()[slot].insert(value);
+                }
+                "dispatch-action-property" => {
+                    let property = u16::try_from(*index).map_err(|_| "invalid action property")?;
+                    result
+                        .action_properties
+                        .entry(*id)
+                        .or_default()
+                        .insert(property);
                 }
                 "dispatch-routine" => {
                     let action = u8::try_from(*id).map_err(|_| "invalid dispatch variable")?;
@@ -576,5 +585,31 @@ mod tests {
         assert_eq!(dispatch(21, 5), Some([18, 19]));
         assert_eq!(dispatch(22, 5), None);
         assert_eq!(dispatch(21, 4), None);
+    }
+
+    #[test]
+    fn action_property_requires_matching_object_and_actor_callbacks() {
+        let properties = |indirect, parent, target| {
+            let dispatch = routine(
+                64,
+                &[
+                    0x2d, 17, 1, 0x2d, 18, 2, 0x2d, 19, 3, // bind action and objects
+                    0x6f, 16, 1, 0, 0xe0, 0xbf, 0, 1, // action handler
+                    0x51, 20, 6, 0, 0xe0, 0xbf, 0, 1, // actor
+                    0xa3, 20, 0, 0x51, 0, parent, 0, 0xe0, 0xbf, 0, 1, // actor's parent
+                    0xa3, 18, 0, 0x51, 0, 5, 0, 0xe0, 0xbf, 0, 1, // container
+                    0x51, 2, 6, 0, 0xe0, 0xbf, 0, 1, // direct object argument
+                    0x51, 19, indirect, 0, 0xe0, 0x5b, 96, 1, 0, 1, // helper(1, property)
+                    0xb0,
+                ],
+            );
+            let helper = routine(192, &[0xe0, 0x6f, 120, target, 1, 0xb0]);
+            let apply = routine(240, &[0xe0, 0xbf, 1, 1, 0xb0]);
+            infer(&[dispatch, helper, apply]).action_properties
+        };
+        assert_eq!(properties(6, 6, 2), [(64, [6].into())].into());
+        assert!(properties(7, 6, 2).is_empty());
+        assert!(properties(6, 5, 2).is_empty());
+        assert!(properties(6, 6, 1).is_empty());
     }
 }
