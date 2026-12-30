@@ -1,16 +1,22 @@
 //! Original-story identities and semantic links from the ZIL writer.
 mod code;
+mod dependencies;
 mod dispatch;
+mod outcomes;
 mod paths;
 mod queue;
 mod symbolic;
 mod syntax;
+mod totals;
 pub use code::*;
+pub use dependencies::*;
 pub use dispatch::*;
+pub use outcomes::*;
 pub use paths::*;
 pub use queue::*;
 pub use symbolic::*;
 pub use syntax::*;
+pub use totals::*;
 
 use super::{Writer, planner};
 use crate::{Disassembly, Facts, Identity, Object, Routine, Story, Word};
@@ -64,6 +70,9 @@ pub struct Ir {
     pub dispatch: Dispatch,
     #[serde(skip_serializing_if = "EffectPaths::is_empty")]
     pub effect_paths: EffectPaths,
+    pub outcomes: Option<Outcomes>,
+    pub totals: Totals,
+    pub dependencies: Dependencies,
     pub routines: Vec<Body>,
     pub synthetic: Vec<Span>,
 }
@@ -161,8 +170,11 @@ pub(crate) fn from_disassembly(
         builder.perform,
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
-    let ir = Ir {
-        schema: [1, 4],
+    let mut ir = Ir {
+        schema: [1, 5],
+        outcomes: None,
+        dependencies: Dependencies::default(),
+        totals: totals::build(&builder.routines),
         effect_paths: paths::build(story.layout(), &builder, &dispatch),
         producer: env!("CARGO_PKG_VERSION"),
         revision: env!("DEZORKIFY_REVISION"),
@@ -184,6 +196,8 @@ pub(crate) fn from_disassembly(
         routines: builder.routines,
         synthetic: builder.synthetic,
     };
+    ir.dependencies = dependencies::build(&ir, story.layout());
+    ir.outcomes = Some(outcomes::build(&ir));
     Ok(Recovery { text, ir, metrics })
 }
 

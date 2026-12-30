@@ -296,7 +296,7 @@ impl Graph<'_> {
     }
 }
 
-fn relevant(ins: &Instruction) -> bool {
+pub(super) fn relevant(ins: &Instruction) -> bool {
     ins.call.is_some()
         || ins.effects.iter().any(|e| match e {
             Effect::Result { variable } => *variable >= flow::GLOBAL,
