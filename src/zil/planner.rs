@@ -25,6 +25,7 @@ pub(super) struct Dispatch {
 #[derive(Default)]
 pub(super) struct Plan {
     pub dispatcher: Dispatch,
+    pub source: Option<super::ir::SourceMap>,
     overrides: BTreeMap<String, String>,
     retain: bool,
     blocked: Vec<Value>,
@@ -55,6 +56,12 @@ impl Plan {
             overrides: overrides.clone(),
             retain,
             ..Self::default()
+        }
+    }
+
+    pub fn fold(&mut self, into: u32, from: u32) {
+        if let Some(map) = &mut self.source {
+            map.children.entry(into).or_default().push(from);
         }
     }
 

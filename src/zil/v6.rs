@@ -1,5 +1,8 @@
 //! Version 6 has separate bases for packed routines and strings.
-use super::grammar::Actions;
+use super::{
+    grammar::Actions,
+    ir::{Syntax, SyntaxAlternative, SyntaxSlot, SyntaxWord},
+};
 use crate::{Layout, Routine, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -106,6 +109,7 @@ pub(super) struct Parser {
     pub directions: BTreeSet<u8>,
     pub actions: [u32; 2],
     pub source: String,
+    pub syntax_ir: Syntax,
 }
 
 /// The new parser puts eight-byte verb descriptors before two action vectors.
@@ -162,10 +166,29 @@ pub(super) fn parser(
             .and_then(|i| word_name(&words[i]))
     };
     let mut verbs = BTreeMap::new();
+    let mut aliases = BTreeMap::<u32, Vec<SyntaxWord>>::new();
+    let mut preps = BTreeMap::<u32, Vec<SyntaxWord>>::new();
     let mut directions = BTreeSet::new();
     for word in words {
         let n = w(word.address + 6)?;
         let c = class(word);
+        if c & 1 != 0 {
+            let descriptor = if (start..first).contains(&n) {
+                Some(n)
+            } else {
+                words
+                    .binary_search_by_key(&n, |item| item.address)
+                    .ok()
+                    .filter(|&i| class(&words[i]) & 1 != 0)
+                    .and_then(|_| w(n + 6))
+            };
+            if let Some(addr) = descriptor {
+                aliases.entry(addr).or_default().push(word.into());
+            }
+        }
+        if c & (128 | 256) != 0 && n != 0 && n != word.address {
+            preps.entry(n).or_default().push(word.into());
+        }
         let value = if c & dir != 0 {
             directions.insert((n >> 8) as u8);
             (n >> 8).to_string()
@@ -203,7 +226,41 @@ pub(super) fn parser(
     }
     let mut labels = BTreeMap::new();
     let mut syntax = BTreeMap::new();
+    let mut syntax_ir = Syntax::new(actions, Some(table as u8));
+    let alternative = |verb: u32,
+                       order: u32,
+                       action: u32,
+                       slots: Vec<SyntaxSlot>,
+                       data: std::ops::Range<u32>,
+                       span| {
+        if action >= (second - first) / 2 {
+            return None;
+        }
+        let action = action as u16;
+        let arity = slots.len() as u8;
+        Some(SyntaxAlternative {
+            verb,
+            verb_offset: verb
+                + if arity == 0 {
+                    0
+                } else {
+                    2 + 2 * u32::from(arity)
+                },
+            aliases: aliases.get(&verb).cloned().unwrap_or_default(),
+            order,
+            arity,
+            slots,
+            action,
+            action_offset: data.start,
+            relocated_action: None,
+            handler: syntax_ir.actions.handler(story, action)?,
+            preaction: syntax_ir.preactions.handler(story, action)?,
+            data,
+            span,
+        })
+    };
     for addr in (start..first).step_by(8) {
+        let begin = source.len();
         write!(
             source,
             "<CONSTANT VERB-{addr:X} <TABLE (PURE) {} {}",
@@ -220,7 +277,12 @@ pub(super) fn parser(
                 if ptr < layout.dictionary || ptr + 2 + w(ptr)? * width > layout.high {
                     return None;
                 }
-                syntax.insert(ptr, width);
+                let (size, descriptors) = syntax.entry(ptr).or_insert((width, vec![]));
+                if *size != width {
+                    *size = width;
+                    descriptors.clear();
+                }
+                descriptors.push(addr);
                 for i in 0..w(ptr)? {
                     ids.insert(w(ptr + 2 + i * width)?);
                 }
@@ -238,6 +300,16 @@ pub(super) fn parser(
             }
         }
         source.push_str(">>\n");
+        if let Some(row) = alternative(
+            addr,
+            0,
+            w(addr)?,
+            vec![],
+            addr..addr + 2,
+            begin..source.len() - 1,
+        ) {
+            syntax_ir.alternatives.push(row);
+        }
     }
     let mut names = Actions::new(story, first, labels)?;
     names.directions.clone_from(&directions);
@@ -246,7 +318,9 @@ pub(super) fn parser(
     }
     let last = words.last()?;
     let mut next = last.address + 6 + last.data.len() as u32;
-    for (addr, width) in syntax {
+    for (addr, (width, descriptors)) in syntax {
+        let begin = source.len();
+        let first_row = syntax_ir.alternatives.len();
         if addr < next {
             return None;
         }
@@ -258,18 +332,50 @@ pub(super) fn parser(
             let action = w(entry)?;
             names.syntax(action as u16, ((width - 2) / 4) as u8);
             write!(source, " {action}").unwrap();
+            let mut slots = vec![];
             for off in (2..width).step_by(4) {
                 let prep = w(entry + off)?;
+                let constraints = w(entry + off + 2)?;
+                let [find, search_mask] = (constraints as u16).to_be_bytes();
+                let mut aliases = vec![];
+                if let Ok(index) = words.binary_search_by_key(&prep, |item| item.address) {
+                    aliases.push((&words[index]).into());
+                    if let Some(others) = preps.get(&prep) {
+                        aliases.extend_from_slice(others);
+                    }
+                }
+                slots.push(SyntaxSlot {
+                    preposition: (prep != 0).then_some(prep),
+                    aliases,
+                    find: (find != 0).then_some(find),
+                    search_mask,
+                    search_flags: None,
+                });
                 write!(
                     source,
                     " {} {}",
                     name(prep).unwrap_or_else(|| prep.to_string()),
-                    w(entry + off + 2)?
+                    constraints
                 )
                 .unwrap();
             }
+            for &verb in &descriptors {
+                if let Some(row) = alternative(
+                    verb,
+                    i,
+                    action,
+                    slots.clone(),
+                    entry..entry + width,
+                    begin..source.len(),
+                ) {
+                    syntax_ir.alternatives.push(row);
+                }
+            }
         }
         source.push_str(">>\n");
+        for row in &mut syntax_ir.alternatives[first_row..] {
+            row.span.end = source.len() - 1;
+        }
     }
     for a in actions {
         write!(source, "<CONSTANT T{a:X} <TABLE (PURE)").unwrap();
@@ -294,6 +400,7 @@ pub(super) fn parser(
             actions,
             source,
             directions,
+            syntax_ir,
         },
         names,
         table,
@@ -414,5 +521,22 @@ mod tests {
         );
         assert!(p.source.contains("<CONSTANT T208 <TABLE (PURE) V-A>>"));
         assert_eq!(names.handlers[&0x410], "V-A");
+        let syntax = p.syntax_ir.export(0);
+        let [row] = syntax.alternatives.as_slice() else {
+            panic!()
+        };
+        assert_eq!((row.verb, row.verb_offset), (0x200, 0x204));
+        assert_eq!(row.aliases[0].address, 0x210);
+        assert_eq!(row.data, 0x242..0x248);
+        assert_eq!((row.action, row.relocated_action), (0, None));
+        assert_eq!((row.handler.offset, row.handler.packed), (0x208, 0x104));
+        assert_eq!(row.handler.address, Some(0x410));
+        assert_eq!(row.preaction.address, None);
+        assert_eq!(row.slots[0].aliases[0].text, "b");
+        assert_eq!(row.slots[0].search_mask, 16);
+        assert_eq!(
+            &p.source[row.span.clone()],
+            "<CONSTANT SYN-240 <TABLE (PURE) 1 0 W?B 16>>"
+        );
     }
 }

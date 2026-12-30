@@ -68,7 +68,7 @@ pub use snapshot::{Mask, Snapshot};
 pub use states::Prompt;
 pub use turns::{Goal, Plan, Row, Turns, poke_all, run_turns};
 pub use zap::{Open, Unshown, Zap, ZapError, ZapOptions, zap};
-pub use zil::zil;
+pub use zil::{ir as zil_ir, ir::recover as recover_zil, zil};
 
 use layout::Memory;
 use sha2::{Digest, Sha256};

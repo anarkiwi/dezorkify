@@ -37,6 +37,10 @@ pub(crate) struct ObjectTable {
 }
 
 impl Story {
+    pub(crate) fn object_entry(&self, id: u16) -> u32 {
+        Table::new(self, self.memory()).entry(id)
+    }
+
     /// Where the objects are.
     pub(crate) fn object_table(&self, objects: &[Object]) -> Result<ObjectTable, Error> {
         let table = Table::new(self, self.memory());
