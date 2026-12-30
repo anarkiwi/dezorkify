@@ -11,12 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct EffectPaths {
     pub roots: Vec<CommandRoot>,
     pub callbacks: Vec<CallbackRoot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<super::Queue>,
     pub contexts: Vec<Context>,
 }
 
 impl EffectPaths {
     pub(super) fn is_empty(&self) -> bool {
-        self.contexts.is_empty()
+        self.contexts.is_empty() && self.queues.is_empty()
     }
 }
 
@@ -147,6 +149,16 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    fn expand(&mut self, mut i: usize) {
+        while i < self.paths.contexts.len() {
+            let ctx = &self.paths.contexts[i];
+            let body = self.bodies[&ctx.routine];
+            let arguments = ctx.arguments.clone();
+            self.paths.contexts[i].sites = self.sites(body, &arguments);
+            i += 1;
+        }
+    }
+
     fn intern(&mut self, routine: u32, args: &[Option<u16>]) -> Option<usize> {
         let body = self.bodies.get(&routine)?;
         let arguments = args[..args.len().min(body.locals.len())].to_vec();
@@ -392,13 +404,17 @@ pub(super) fn build(layout: &Layout, builder: &Builder, dispatch: &Dispatch) -> 
             }
         }
     }
-    let mut i = 0;
-    while i < g.paths.contexts.len() {
-        let ctx = &g.paths.contexts[i];
-        let body = g.bodies[&ctx.routine];
-        let arguments = ctx.arguments.clone();
-        g.paths.contexts[i].sites = g.sites(body, &arguments);
-        i += 1;
+    g.expand(0);
+    let start = g.paths.contexts.len();
+    let mut queues = super::queue::build(builder);
+    for q in &mut queues {
+        for r in &mut q.registrations {
+            if let Some(packed) = r.packed.filter(|&p| p != 0) {
+                r.context = g.intern(layout.routine(packed), &[]);
+            }
+        }
     }
+    g.paths.queues = queues;
+    g.expand(start);
     g.paths
 }

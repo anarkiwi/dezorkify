@@ -1322,3 +1322,119 @@ fn effect_calls_forget_conflicting_and_clobbered_inputs() {
     assert_eq!(report.arguments, [None, Some(7), None]);
     assert_eq!(report.sites[0].operands[1], Some(7));
 }
+
+#[test]
+fn story_queue_tracks_potential_calls_separately_from_execution() {
+    let bytes = zap::compile("queue");
+    assert_eq!(zap::play(&bytes, ""), "recurring\nrecurring\nsingle\n");
+    let story = Story::new(bytes).unwrap();
+    let ir = dezorkify::recover_zil(&story, Default::default())
+        .unwrap()
+        .ir;
+    let paths = &ir.effect_paths;
+    assert!(paths.callbacks.is_empty() && paths.roots.is_empty());
+    let [q] = paths.queues.as_slice() else {
+        panic!("{paths:?}")
+    };
+    assert_eq!((q.stride, q.limit), (6, 18));
+    assert_eq!(
+        (q.enabled.offset, q.delay.offset, q.callback_offset),
+        (0, 2, 4)
+    );
+    let [disabled, single, recurring] = q.registrations.as_slice() else {
+        panic!("{q:?}")
+    };
+    for (registration, delay, enabled) in [(disabled, 1, 0), (single, 2, 1), (recurring, 65535, 1)]
+    {
+        let context = &paths.contexts[registration.context.unwrap()];
+        assert_eq!(
+            context.routine,
+            story.layout().routine(registration.packed.unwrap())
+        );
+        let [schedule, flag] = registration.writes.as_slice() else {
+            panic!("{registration:?}")
+        };
+        assert_eq!(
+            (schedule.offset, schedule.value),
+            (q.delay.offset, Some(delay))
+        );
+        assert_eq!((flag.offset, flag.value), (q.enabled.offset, Some(enabled)));
+    }
+    assert_eq!(paths.contexts.len(), 3);
+}
+
+#[test]
+fn queue_requires_shared_records_and_keeps_unknown_targets() {
+    let recover = |src: &str| {
+        let story = Story::new(compile(src, 3)).unwrap();
+        dezorkify::recover_zil(&story, Default::default())
+            .unwrap()
+            .ir
+            .effect_paths
+    };
+    let src = include_str!("fixtures/queue.zil");
+    let (prefix, scan) = src.split_once("<ROUTINE SCAN ").unwrap();
+    let different = format!(
+        "{prefix}<ROUTINE SCAN {}",
+        scan.replace(",EVENTS", ",OTHER")
+    );
+    assert!(recover(&different).queues.is_empty());
+    let unknown = src.replace("DISABLED 1", "<RANDOM 2> 1");
+    let paths = recover(&unknown);
+    let reg = &paths.queues[0].registrations[0];
+    assert!(reg.packed.is_none() && reg.context.is_none());
+    assert_eq!(paths.contexts.len(), 2);
+}
+
+#[test]
+#[ignore = "requires pinned stories and MLIR"]
+fn thief_daemon_reaches_egg_helper_from_the_turn_queue() {
+    let story =
+        Story::new(fs::read(play::cached_from("tests/dispatch.toml", "zork1")).unwrap()).unwrap();
+    let g = dezorkify::recover_zil(&story, Default::default())
+        .unwrap()
+        .ir
+        .effect_paths;
+    let [q] = g.queues.as_slice() else {
+        panic!("{:?}", g.queues)
+    };
+    assert_eq!(q.base, dezorkify::Operand::Variable(47));
+    assert_eq!((q.initial_base, q.stride), (Some(9134), 6));
+    assert_eq!((q.scanner, q.advance, q.countdown), (22092, 22177, 22154));
+    assert_eq!((q.enabled.read, q.delay.read), (22136, 22143));
+    let [invoke] = q.invocations.as_slice() else {
+        panic!("{q:?}")
+    };
+    assert_eq!((invoke.read, invoke.pc), (22163, 22167));
+    assert!(invoke.guards.iter().any(|g| g.pc == 22159 && !g.when));
+    assert_eq!((q.lookup.routine, q.lookup.write), (22030, 22068));
+    let reg = |pc| q.registrations.iter().find(|r| r.pc == pc).unwrap();
+    let start = reg(20716);
+    assert_eq!((start.routine, start.packed), (20693, Some(33921)));
+    let via = start.via.as_ref().unwrap();
+    assert_eq!((via.routine, via.pc), (22010, 22017));
+    let delay = &start.writes[0];
+    assert_eq!((delay.pc, delay.value), (22023, Some(65535)));
+    for (pc, write, value) in [(56539, 56546, 1), (57195, 57202, 0)] {
+        let r = reg(pc);
+        assert_eq!(r.context, start.context);
+        assert!(r.via.is_none());
+        let w = &r.writes[0];
+        assert_eq!(
+            (w.offset, w.pc, w.value),
+            (q.enabled.offset, write, Some(value))
+        );
+    }
+    let daemon = &g.contexts[start.context.unwrap()];
+    assert_eq!(daemon.routine, 67842);
+    let call = daemon.sites.iter().find(|s| s.pc == 67894).unwrap();
+    let helper = &g.contexts[call.callees[0]];
+    assert_eq!(helper.routine, 55944);
+    assert_eq!(helper.arguments, [Some(82)]);
+    assert!(
+        helper
+            .sites
+            .iter()
+            .any(|s| s.pc == 55990 && s.operands == [Some(29), Some(1)])
+    );
+}

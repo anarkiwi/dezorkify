@@ -21,7 +21,7 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Minor releases permit additional fields. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
@@ -39,16 +39,28 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Following a command to a write
 
-`effect_paths` shares call chains between commands. It is omitted when there are no known command or interpreter callback contexts. Context indices are local to one sidecar. Use routine IDs and instruction PCs for comparisons across builds.
+`effect_paths` shares call chains between commands. It is omitted when there are no command roots, interpreter callbacks or recognized queues. Context indices are local to one sidecar. Use routine IDs and instruction PCs for comparisons across builds.
 
 1. Choose a command in `syntax.alternatives`. Look up its action in `effect_paths.roots` and include applicable object roots. An action root names the original action number. An object root names the required receiver object and leaves the action null. Match `stage` and `read` to the selected dispatcher's stage PC and source read PC to distinguish actor, room, direct object, container, indirect object, preaction and default handlers. A receiver is a condition on that phase, so a direct object need not also be the actor.
 2. Follow the dispatcher's entry and continuations. Keep the stage's guards and check earlier handlers for exits that consume the command. A root's `context` indexes `effect_paths.contexts`. A stage that passes the handler as an argument starts at the helper.
 3. Find each site's instruction by the context's `routine` and site's `pc`. Sites cover calls, possible clobbers and writes outside the local frame. Read the instruction's `effects` to identify the operation. The site's `operands` gives known words in encoded order, including the target of a call. Null means unknown. A context's `arguments` lists supplied local values. Remaining locals start with their routine defaults. Constant comparisons can rule out an early return or a write. At a merge, constants survive only if all incoming states agree. Calls invalidate global values. Use `origin_paths` for correlated alternatives.
 4. Follow each `callees` index as a separate possibility. For `property_call`, check the receiver at `read` and the value of `property` against the original object field before following a candidate's `context`. A dynamic property may have changed. `unresolved: true` leaves the target set open even when the original fields suggest candidates. Missing edge lists are empty. A site with `redispatch: true` can call `dispatch.perform` again. Start a fresh dispatch with that site’s arguments and retain the outer guards.
 5. Retain the guards of each call site on the chain and the guards at the final effect, scoped to their respective frames. Site order is PC order. Use the instruction successors for execution order. Recursive edges can return to an existing context. Track visited contexts on the current path when tracing simple chains.
-6. Treat `callbacks` as independent entry points. Each identifies the registering instruction by `routine` and `pc` and a possible callback `context`. The interpreter decides whether to invoke it. Ordinary game-managed event tables may require additional evidence.
+6. Treat `callbacks` as independent entry points. Each identifies the registering instruction by `routine` and `pc` and a possible callback `context`. The interpreter decides whether to invoke it. For timers run by story code, see [story-managed queues](#story-managed-queues).
 
 A chain describes a candidate effect. Replay must still check the receiver, branch conditions, intervening writes and final state. Unresolved calls and unselected dispatchers can leave writes without a chain.
+
+## Story-managed queues
+
+`effect_paths.queues` links a record lookup and registration sites to a turn scanner. Each registration can reference an existing or additional `effect_paths.contexts` entry. Queue entries do not add command roots or interpreter callbacks. The field is omitted when no queue is recognized.
+
+* `base` is an encoded operand. Read its current value in the VM. `initial_base` is the initial address when known. `start` identifies the instruction in routine `scanner` computing the first address for a scan. The scan ends at base plus `limit`. `advance` increments the cursor by `stride`. The active portion of the array can change from turn to turn.
+* All offsets, the limit and the stride are in bytes. `enabled` and `delay` give each word's offset and read PC. `countdown` is the scanner's delay write PC. Each entry in `invocations` gives a read of the packed routine at `callback_offset`, the indirect call PC and its necessary guards. A recurring branch may bypass the countdown write. Follow the actual predicates and arithmetic for the release.
+* `lookup` identifies the routine matching a callback against the stored word. `parameter` is the one-based local receiving the packed address. `read` and `write` identify the search and creation sites.
+* `registrations` includes calls that only look up or disable an entry. Each row identifies the caller's `routine` and call `pc`. For a scheduling wrapper, `via` identifies the inner lookup call. Each `writes` entry gives a routine, PC, byte offset and possible word value. Check guards on the outer call, inner call and writes. Execution order follows the instruction successors.
+* `packed` is the supplied callback word. `context` is its zero-based context index when resolved. A null word, value or context means unknown or unavailable. A known target may be disabled, expired or replaced. Verify the live record and the path into the scanner before using its effects.
+
+Recognition requires a shared cursor layout, a lookup that returns matching and newly created records, nonzero enable and delay checks, a delay update and a guarded indirect call with no arguments. A different implementation or ambiguous lookup can leave a queue unrecognized.
 
 ## Instruction semantics
 
