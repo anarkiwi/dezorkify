@@ -66,17 +66,26 @@ stringBounds(mlir::func::FuncOp function,
   };
   function.walk([&](cf::CondBranchOp branch) {
     unsigned text, routine;
-    // Strict-mode checked loads take the base and index from the arguments.
-    if (function.getNumArguments() >= 2) {
+    // Strict-mode reads guard a byte, a word or an encoded string.
+    if (function.getNumArguments() &&
+        branch.getTrueDest()->getSinglePredecessor()) {
       for (Operation &op : *branch.getTrueDest()) {
-        if (isa<Loadb, Loadw>(op) &&
-            op.getOperand(0) == function.getArgument(0) &&
-            op.getOperand(1) == function.getArgument(1)) {
-          if (auto call = comparison(branch, 0, text))
+        auto print = dyn_cast<Print>(op);
+        bool string = print && print.getKind() == PrintKind::Address &&
+                      print->getOperand(0) == function.getArgument(0);
+        bool load = isa<Loadb, Loadw>(op) && function.getNumArguments() >= 2 &&
+                    op.getOperand(0) == function.getArgument(0) &&
+                    op.getOperand(1) == function.getArgument(1);
+        if (string || load)
+          if (auto call = comparison(branch, 0, text);
+              call &&
+              (!string || call.getOperand(0) == function.getArgument(0)))
             if (auto loc = dyn_cast<FileLineColLoc>(call.getLoc());
                 loc && loc.getFilename() == "story")
-              loads.push_back({loc.getLine(), text, isa<Loadb>(op) ? 1u : 2u});
-        }
+              loads.push_back({loc.getLine(), text,
+                               string           ? 0u
+                               : isa<Loadb>(op) ? 1u
+                                                : 2u});
         if (!isPure(&op))
           break;
       }

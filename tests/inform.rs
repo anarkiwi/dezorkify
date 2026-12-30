@@ -36,7 +36,7 @@ fn parser_tables_and_dictionary_roles() {
         for bytes in [story.bytes(), &rebuilt] {
             assert_eq!(
                 zap::play(bytes, "brush with location\n"),
-                "method verb noun grammar action prep\n",
+                "method verb noun grammar action brush prep\n",
                 "{source}"
             );
         }

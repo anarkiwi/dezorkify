@@ -20,6 +20,9 @@ use std::{
     fmt::Write,
 };
 
+// ZILF elides a bare POP in statement position.
+const DISCARD_TOP: &str = "<ZERO? <POP>>";
+
 fn quote(text: &str) -> String {
     format!(
         "\"{}\"",
@@ -170,6 +173,75 @@ impl<'a> Symbols<'a> {
             0 => format!("<PUSH {value}>"),
             1..=15 => format!("<SET L{v} {value}>"),
             _ => format!("<SETG {} {value}>", self.global(v)),
+        }
+    }
+
+    /// Variable zero as a destination replaces the top word. A result
+    /// stored to zero instead pushes a new word.
+    fn named_variable(
+        &self,
+        ins: crate::Insn,
+        args: &[String],
+        pop: impl FnOnce() -> String,
+    ) -> String {
+        use Op::*;
+        let selector = ins.operands()[0];
+        let direct = selector.constant().map(|n| n as u8);
+        let mut bindings = String::new();
+        // SETG evaluates its value first. Capture a stack selector before
+        // another pop or a read-modify-write can consume it.
+        let target = match direct {
+            Some(0) => "0",
+            None if selector == Operand::Variable(0)
+                && ins.op != Load
+                && args[0].starts_with('<') =>
+            {
+                write!(bindings, "(DEST {})", args[0]).unwrap();
+                ".DEST"
+            }
+            _ => &args[0],
+        };
+        let assign = |value: &str| match direct {
+            Some(v @ 1..) => self.assign(v, value),
+            _ => format!("<SETG {target} {value}>"),
+        };
+        let read = || match direct {
+            Some(v @ 1..) => self.variable(v),
+            _ => format!("<VALUE {target}>"),
+        };
+        let expr = match ins.op {
+            Load => read(),
+            Store => assign(&args[1]),
+            Pull => assign(&pop()),
+            Inc | Dec if direct == Some(0) => {
+                let sign = if ins.op == Inc { "+" } else { "-" };
+                self.assign(0, &format!("<{sign} {} 1>", pop()))
+            }
+            _ => {
+                let (sign, cmp) = if matches!(ins.op, Inc | IncChk) {
+                    ("+", "G?")
+                } else {
+                    ("-", "L?")
+                };
+                let change = assign(&format!("<{sign} {} 1>", read()));
+                if ins.branch.is_none() {
+                    change
+                } else {
+                    let limit = match ins.operands()[1] {
+                        Operand::Variable(v) if v == 0 || direct.is_none() || direct == Some(v) => {
+                            write!(bindings, "(LIMIT {})", args[1]).unwrap();
+                            ".LIMIT"
+                        }
+                        _ => &args[1],
+                    };
+                    format!("<{cmp} {change} {limit}>")
+                }
+            }
+        };
+        if bindings.is_empty() {
+            expr
+        } else {
+            format!("<BIND ({bindings}) {expr}>")
         }
     }
 
@@ -574,7 +646,7 @@ impl Writer<'_> {
             PrintPaddr => return Ok(Form::Tell(arg().into())),
             NewLine => return Ok(Form::Tell("CR".into())),
             RetPopped => format!("<RETURN {}>", pop()),
-            Pop => "<POP>".into(),
+            Pop => DISCARD_TOP.into(),
             Pull if ins.store.is_some() => {
                 if args.is_empty() {
                     pop()
@@ -583,40 +655,8 @@ impl Writer<'_> {
                 }
             }
             Push => args.remove(0),
-            Load if ins.operands()[0].constant().is_none() => format!("<VALUE {}>", arg()),
-            Store if ins.operands()[0].constant().is_none() => {
-                format!("<SETG {} {}>", arg(), args[1])
-            }
-            Inc | Dec if matches!(ins.operands()[0], Operand::Variable(1..)) => {
-                let sign = if op == Inc { "+" } else { "-" };
-                format!("<SETG {0} <{sign} <VALUE {0}> 1>>", arg())
-            }
             Store | Pull | Inc | Dec | IncChk | DecChk | Load => {
-                let v = ins.operands()[0]
-                    .constant()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .ok_or_else(|| format!("indirect variable at {:x}", ins.pc))?;
-                let old = if v == 0 {
-                    pop()
-                } else {
-                    self.found.variable(v)
-                };
-                match op {
-                    Load if v == 0 => "<VALUE 0>".into(),
-                    Load => old,
-                    Store => self.found.assign(v, &args[1]),
-                    Pull => self.found.assign(v, &pop()),
-                    _ => {
-                        let plus = matches!(op, Inc | IncChk);
-                        let sign = if plus { "+" } else { "-" };
-                        let change = self.found.assign(v, &format!("<{sign} {old} 1>"));
-                        if ins.branch.is_some() {
-                            format!("<{} {change} {}>", if plus { "G?" } else { "L?" }, args[1])
-                        } else {
-                            change
-                        }
-                    }
-                }
+                self.found.named_variable(ins, &args, pop)
             }
             _ => {
                 let name = match op {
