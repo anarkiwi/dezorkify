@@ -21,7 +21,7 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Minor releases permit additional fields. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
@@ -36,6 +36,23 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 4. Start with the dispatcher's `entry`, then follow each stage's `continuation`. Both list possible next call PCs and exit PCs before another call. Use the instructions for branch conditions, loops and return values. Stages are stored in PC order. A source gives a candidate phase, the PC reading the target and an optional one-based argument if a helper receives the target. An empty source list preserves an unclassified call.
 5. Match action tests to `syntax.alternatives[].action`. Each row retains its verb, aliases, position within the original list, object constraints, prepositions, handler and preaction. `relocated_action` belongs to the generated build. New-parser rows can share a table declaration span. Missing syntax is null.
 6. Replay candidates on the original VM and verify the state transition. An earlier handler can consume a command without making the expected write.
+
+## Reading a guard at an effect site
+
+Match a site's guard PC to the same routine's optional `guard_expressions`. The guard's `when` gives the required predicate outcome, including inverted branches. The expression gives the opcode and operands in VM evaluation order. The list covers comparisons, bit and attribute tests, child and sibling branches, argument count tests, their supported producers and object moves. Missing expressions and null terms are unknown.
+
+| Term | Meaning |
+|---|---|
+| `{"constant":12}` | Literal VM word |
+| `{"variable":1}` | Value at routine entry. For locals use the context's supplied arguments and then header defaults. A null argument stays unknown. Globals use their raw variable numbers. |
+| `{"result":40}` | Stored result of the node at PC 40, even if that instruction also branches |
+| `{"item":52}` | Cursor in the traversal keyed by sibling PC 52, possibly zero at exhaustion |
+
+Follow result references within this frame. Use a visited set for loops. An expression's optional `alternatives` holds whole operand rows. Match each row to the instruction's `origin_paths` by `(join, incoming)` for its guards. Keep values from that edge together. For example, rows comparing 9 to 2 and 4 to 8 permit no inference about a comparison of 9 to 8.
+
+A `traversals` entry links a `get_child` PC and its `owner` term to a `get_sibling` PC whose input comes exclusively from that child read and its own previous result. `moves` lists transfers using the cursor as the object. Read the destination from the move expression. A nonzero item is evidence of enumeration. A loop may save the next sibling, move the current item and only then test its identity. Keep iteration order and tree mutations when inferring ownership.
+
+For a predicate used as a guard, `invalidated_by` names possible interfering writes and `stale_at` lists PCs where a dependency may already have changed **before** execution. This includes the predicate itself when a saved input may have changed since the read. A stale guard still records the outcome taken. Avoid treating it as a test of current memory. These lists default to empty and cover known dependencies within the routine, through the guarded region. Calls and raw table writes may affect any mutable read. Moves affect tree links, attribute and property writes can alias the same field on other objects, and raw memory reads can alias any memory write. Paths and loop iterations are combined conservatively. Check caller effects separately and replay on the VM to establish reachability.
 
 ## Following a command to a write
 

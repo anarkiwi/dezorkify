@@ -137,6 +137,41 @@ impl State {
         changed
     }
 
+    /// A missing definition on any incoming edge makes the value unknown.
+    pub(crate) fn merge_symbolic(&mut self, other: &Self) -> bool {
+        fn merge(a: &mut Origins, b: &Origins) {
+            if b.is_empty() {
+                a.clear();
+            } else if !a.is_empty() {
+                a.extend(b);
+            }
+        }
+        let old = self.clone();
+        for (&name, values) in &mut self.variables {
+            merge(values, &other.get(name));
+        }
+        for (&name, values) in &other.variables {
+            self.variables.entry(name).or_insert_with(|| {
+                let mut incoming = old.get(name);
+                merge(&mut incoming, values);
+                incoming
+            });
+        }
+        self.unknown_from = self
+            .unknown_from
+            .into_iter()
+            .chain(other.unknown_from)
+            .min();
+        if self.stack.len() != other.stack.len() {
+            self.stack.clear();
+        } else {
+            for (a, b) in self.stack.iter_mut().zip(&other.stack) {
+                merge(a, b);
+            }
+        }
+        *self != old
+    }
+
     /// Also allow what another state allows. Returns whether that changes anything.
     fn join(&mut self, other: &State) -> bool {
         let old = self.clone();

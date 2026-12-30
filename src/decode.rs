@@ -93,7 +93,7 @@ pub struct Insn {
     head: u8,
 }
 
-fn name<S: Serializer>(op: &Op, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn name<S: Serializer>(op: &Op, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(op.name())
 }
 

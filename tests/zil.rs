@@ -1391,10 +1391,32 @@ fn queue_requires_shared_records_and_keeps_unknown_targets() {
 fn thief_daemon_reaches_egg_helper_from_the_turn_queue() {
     let story =
         Story::new(fs::read(play::cached_from("tests/dispatch.toml", "zork1")).unwrap()).unwrap();
-    let g = dezorkify::recover_zil(&story, Default::default())
+    use dezorkify::zil_ir::Term::*;
+    let ir = dezorkify::recover_zil(&story, Default::default())
         .unwrap()
-        .ir
-        .effect_paths;
+        .ir;
+    let body = ir.routines.iter().find(|b| b.id == 55944).unwrap();
+    let [walk] = body.traversals.as_slice() else {
+        panic!("{:?}", body.traversals)
+    };
+    assert_eq!(
+        (walk.child, walk.sibling, walk.owner),
+        (55953, 55962, Some(Constant(164)))
+    );
+    assert_eq!(walk.moves, [55980]);
+    let expr = |pc| body.guard_expressions.iter().find(|e| e.pc == pc).unwrap();
+    let item = Some(Item(walk.sibling));
+    assert_eq!(expr(55972).operands, [item, Some(Constant(12))]);
+    assert_eq!(
+        expr(55976).operands,
+        [Some(Result(55972)), Some(Constant(0))]
+    );
+    assert_eq!(expr(55980).operands, [item, Some(Variable(1))]);
+    let egg = expr(55986);
+    assert_eq!(egg.operands, [item, Some(Constant(105))]);
+    assert!(egg.invalidated_by.contains(&55980));
+    assert!(egg.stale_at.contains(&55990));
+    let g = ir.effect_paths;
     let [q] = g.queues.as_slice() else {
         panic!("{:?}", g.queues)
     };
@@ -1437,4 +1459,65 @@ fn thief_daemon_reaches_egg_helper_from_the_turn_queue() {
             .iter()
             .any(|s| s.pc == 55990 && s.operands == [Some(29), Some(1)])
     );
+}
+
+#[test]
+#[ignore = "requires ZILF and MLIR"]
+fn symbolic_guards_preserve_stack_pairs_and_saved_globals() {
+    use dezorkify::{Op, zil_ir::Term::*};
+    let bytes = zap::compile("guards");
+    assert_eq!(zap::play(&bytes, ""), "3/0\n");
+    let ir = dezorkify::recover_zil(&Story::new(bytes).unwrap(), Default::default())
+        .unwrap()
+        .ir;
+    let b = ir
+        .routines
+        .iter()
+        .find(|b| b.instructions.iter().any(|i| i.insn.op == Op::ClearAttr))
+        .unwrap();
+    let pc = |op| {
+        b.instructions
+            .iter()
+            .find(|i| i.insn.op == op)
+            .unwrap()
+            .insn
+            .pc
+    };
+    let expr = |op| b.guard_expressions.iter().find(|e| e.pc == pc(op)).unwrap();
+    let cmp = expr(Op::Jg);
+    assert_eq!(cmp.operands, [None, None]);
+    let source = b.instructions.iter().find(|i| i.insn.pc == cmp.pc).unwrap();
+    assert_eq!(cmp.alternatives.len(), 2);
+    for arm in &cmp.alternatives {
+        let path = source
+            .origin_paths
+            .iter()
+            .find(|p| (p.join, p.incoming) == (arm.join, arm.incoming))
+            .unwrap();
+        let pair = if path
+            .guards
+            .iter()
+            .find(|g| g.pc == pc(Op::Jz))
+            .unwrap()
+            .when
+        {
+            [9, 2]
+        } else {
+            [4, 8]
+        };
+        assert_eq!(arm.operands, pair.map(|v| Some(Constant(v))));
+    }
+    let flag = expr(Op::TestAttr);
+    assert!(!flag.stale_at.contains(&pc(Op::ClearAttr)));
+    assert!(flag.invalidated_by.contains(&pc(Op::ClearAttr)));
+    assert!(flag.stale_at.contains(&pc(Op::Store)));
+    let saved = b
+        .guard_expressions
+        .iter()
+        .rfind(|n| n.op == Op::Jg)
+        .unwrap();
+    assert_eq!(saved.operands, [Some(Variable(16)), Some(Constant(1))]);
+    let call = b.instructions.iter().find(|i| i.call.is_some()).unwrap();
+    assert_eq!(saved.invalidated_by, [call.insn.pc]);
+    assert!(saved.stale_at.contains(&saved.pc));
 }

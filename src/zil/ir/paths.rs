@@ -92,7 +92,7 @@ fn constants(values: &[Origins]) -> Vec<Option<u16>> {
         .collect()
 }
 
-fn index(body: &Body, pc: u32) -> Option<usize> {
+pub(super) fn index(body: &Body, pc: u32) -> Option<usize> {
     body.instructions
         .binary_search_by_key(&pc, |i| i.insn.pc)
         .ok()
@@ -100,12 +100,16 @@ fn index(body: &Body, pc: u32) -> Option<usize> {
 
 /// Solve before emitting edges. A later predecessor may invalidate a
 /// tentative target, argument or branch outcome.
-fn states(body: &Body, arguments: &[Option<u16>]) -> Vec<Option<State>> {
+pub(super) fn states(
+    body: &Body,
+    initial: State,
+    merge: fn(&mut State, &State) -> bool,
+) -> Vec<Option<State>> {
     let mut before = vec![None; body.instructions.len()];
     let Some(entry) = index(body, body.entry) else {
         return before;
     };
-    before[entry] = Some(State::arguments(&body.locals, arguments));
+    before[entry] = Some(initial);
     let mut work = BTreeSet::from([entry]);
     while let Some(i) = work.pop_first() {
         let ins = &body.instructions[i];
@@ -127,7 +131,7 @@ fn states(body: &Body, arguments: &[Option<u16>]) -> Vec<Option<State>> {
                 continue;
             };
             if let Some(known) = &mut before[next] {
-                if !known.meet(&after) {
+                if !merge(known, &after) {
                     continue;
                 }
             } else {
@@ -259,7 +263,7 @@ impl Graph<'_> {
     }
 
     fn sites(&mut self, body: &Body, arguments: &[Option<u16>]) -> Vec<EffectSite> {
-        let before = states(body, arguments);
+        let before = states(body, State::arguments(&body.locals, arguments), State::meet);
         let mut sites = vec![];
         for (ins, state) in body.instructions.iter().zip(&before) {
             if !relevant(ins) {

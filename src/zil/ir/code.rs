@@ -445,6 +445,75 @@ mod tests {
         instructions(&found.routines[0], &facts, story.layout())
     }
 
+    fn symbolic(bytes: &[u8]) -> super::super::Body {
+        use super::super::{Body, symbolic};
+        let mut body = Body {
+            id: 64,
+            entry: 64,
+            name: String::new(),
+            locals: vec![],
+            span: 0..0,
+            forms: vec![],
+            instructions: recover(bytes),
+            guard_expressions: vec![],
+            traversals: vec![],
+        };
+        symbolic::build(&mut body);
+        body
+    }
+
+    #[test]
+    fn cursor_requires_a_child_seed_and_a_sibling_backedge() {
+        use super::super::Term;
+        let mut bytes = [
+            0x92, 1, 16, 0xc2, // get_child 1 -> G0
+            0xa0, 16, 0xc1, // jz G0 rtrue
+            0xa1, 16, 16, 0xc2, // get_sibling G0 -> G0
+            0x8c, 0xff, 0xf8, // jump 68
+        ];
+        let body = symbolic(&bytes);
+        assert_eq!(body.traversals.len(), 1);
+        assert_eq!(body.traversals[0].owner, Some(Term::Constant(1)));
+        assert_eq!(body.guard_expressions[1].operands, [Some(Term::Item(71))]);
+        bytes[0] = 0x91;
+        assert!(symbolic(&bytes).traversals.is_empty());
+        bytes[0] = 0x92;
+        bytes[9] = 17;
+        assert!(symbolic(&bytes).traversals.is_empty());
+    }
+
+    #[test]
+    fn clobbered_arm_cannot_supply_a_global_at_the_join() {
+        use super::super::Term;
+        let body = symbolic(&[
+            0xa0, 18, 0xc7, // jz G2 to 72
+            0xe0, 0x5f, 64, 7, 19, // call 128(7) -> G3
+            0xa0, 17, 0xc0, // jz G1 rfalse
+            0xb0,
+        ]);
+        let test = &body.guard_expressions[1];
+        assert_eq!(test.operands, [None]);
+        let [direct, call] = test.alternatives.as_slice() else {
+            panic!("{test:?}")
+        };
+        assert_eq!(direct.operands, [Some(Term::Variable(17))]);
+        assert_eq!(call.operands, [None]);
+    }
+
+    #[test]
+    fn property_guard_survives_other_fields_until_a_possible_alias() {
+        let body = symbolic(&[
+            0x11, 2, 7, 0, // get_prop 2 7 -> stack
+            0xa0, 0, 0xc0, // jz stack rfalse
+            0xe3, 0x57, 2, 8, 1, // put_prop 2 8 1
+            0xe3, 0x57, 2, 7, 1, // put_prop 2 7 1
+            0xb0,
+        ]);
+        let test = &body.guard_expressions[1];
+        assert_eq!(test.invalidated_by, [76]);
+        assert_eq!(test.stale_at, [81]);
+    }
+
     fn guard(pc: u32, when: bool) -> Guard {
         Guard { pc, when }
     }
