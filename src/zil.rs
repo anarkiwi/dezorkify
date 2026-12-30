@@ -228,7 +228,7 @@ impl<'a> Symbols<'a> {
                     change
                 } else {
                     let limit = match ins.operands()[1] {
-                        Operand::Variable(v) if v == 0 || direct.is_none() || direct == Some(v) => {
+                        Operand::Variable(v) if direct.is_none() || direct == Some(v) => {
                             write!(bindings, "(LIMIT {})", args[1]).unwrap();
                             ".LIMIT"
                         }
@@ -757,6 +757,20 @@ impl Writer<'_> {
             if targets.contains(&ins.pc) || next != ins.pc {
                 tell = None;
                 expressions.clear();
+            }
+            if ins.op == Op::Pop
+                && let Some((pc, (i, call, _))) = expressions.pop_last()
+                && r.code[i].insn.next == ins.pc
+                && r.code[i].insn.routine().is_some()
+            {
+                // V3 and V4 calls always return a word.
+                forms[i] = format!("<ZERO? {call}>");
+                plan.fold(pc, ins.pc);
+                plan.discard(pc);
+                forms.push(String::new());
+                expressions.clear();
+                next = ins.next;
+                continue;
             }
             next = ins.next;
             let mut stack = Vec::new();

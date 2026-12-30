@@ -602,7 +602,11 @@ fn praxix_indirect_variables() {
 fn indirect_pull_reads_the_selector_before_popping_the_value() {
     for version in [3, 4, 5, 8] {
         let call = if version == 3 { "call" } else { "call_vs" };
-        let discard = if version <= 4 { "push 6\npop" } else { "" };
+        let discard = if version <= 4 {
+            format!("push 6\npop\n{call} @effect -> sp\npop")
+        } else {
+            String::new()
+        };
         let bytes = world::World {
             version,
             code: format!(
@@ -625,6 +629,9 @@ fn indirect_pull_reads_the_selector_before_popping_the_value() {
                 jz l2 ?rfalse
                 pull sp
                 print_num l1
+                rtrue
+                effect(0)
+                print_num 3
                 rtrue"
             ),
             texts: vec![],
@@ -633,7 +640,11 @@ fn indirect_pull_reads_the_selector_before_popping_the_value() {
         }
         .story();
         for game in [&bytes, &rebuild(&bytes, version)] {
-            assert_eq!(zap::play(game, ""), "4875", "version {version}");
+            assert_eq!(
+                zap::play(game, ""),
+                if version <= 4 { "34875" } else { "4875" },
+                "version {version}"
+            );
         }
     }
 }
@@ -665,6 +676,9 @@ fn indirect_adjustments_consume_operands_before_updating_the_target() {
             push 0
             store sp sp
             print_num sp
+            push 7
+            inc_chk 2 sp ?~rfalse
+            print_num l2
             rtrue"
             .into(),
         texts: vec![],
@@ -673,7 +687,7 @@ fn indirect_adjustments_consume_operands_before_updating_the_target() {
     }
     .story();
     for game in [&bytes, &rebuild(&bytes, 5)] {
-        assert_eq!(zap::play(game, ""), "1041872");
+        assert_eq!(zap::play(game, ""), "10418728");
     }
 }
 
