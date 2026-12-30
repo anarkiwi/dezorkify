@@ -552,10 +552,9 @@ fn globals(
     story: &Story,
     found: &super::Symbols<'_>,
     objects: &[Object],
-    limit: Option<u32>,
-    required: u32,
+    used: u32,
+    map: &mut super::ir::DataMap,
 ) -> Result<(), Error> {
-    let used = used(found, limit, required);
     let bounds = &found.tables;
     let dictionary: BTreeMap<_, _> = story
         .dictionary()?
@@ -631,7 +630,9 @@ fn globals(
             symbol(story, found, n).unwrap_or_else(|| n.to_string())
         };
         let value = evidence.word(story, found, layout.globals + 2 * i as u32, value);
+        let start = out.len();
         writeln!(out, "<GLOBAL {} {value}>", found.global((i + 16) as u8)).unwrap();
+        map.global(i as u8, start..out.len() - 1);
     }
     for &from in bounds {
         let pure = from >= layout.high;
@@ -816,6 +817,7 @@ pub(super) fn emit(
     found: &super::Symbols<'_>,
     words: &[Word],
     limit: Option<u32>,
+    map: &mut super::ir::DataMap,
 ) -> Result<String, Error> {
     let objects = story.objects()?;
     let dictionary: BTreeMap<_, _> = words
@@ -863,11 +865,15 @@ pub(super) fn emit(
     }
     out.push_str("<ORDER-OBJECTS? DEFINED>\n<ORDER-TREE? REVERSE-DEFINED>\n<ORDER-FLAGS? LAST");
     for id in (1..flags).rev() {
+        let start = out.len() + 1;
         write!(out, " FLAG{id}").unwrap();
+        map.flag(id, start..out.len());
     }
     out.push_str(">\n");
     if !objects.iter().any(|o| o.attributes.contains(&0)) {
+        let start = out.len();
         out.push_str("<CONSTANT FLAG0 0>\n");
+        map.flag(0, start..out.len() - 1);
     }
     let mut exits = BTreeMap::new();
     let mut required = 0;
@@ -920,8 +926,17 @@ pub(super) fn emit(
     if soft_globals(found, limit, required) {
         out.push_str("<FUNNY-GLOBALS?>\n");
     }
-    globals(evidence, &mut out, story, found, &objects, limit, required)?;
+    globals(
+        evidence,
+        &mut out,
+        story,
+        found,
+        &objects,
+        used(found, limit, required),
+        map,
+    )?;
     for id in (1..=properties).rev() {
+        let start = out.len();
         let n = story
             .memory()
             .word(story.layout().objects + 2 * (id as u32 - 1))?;
@@ -931,6 +946,7 @@ pub(super) fn emit(
             bytes[id] = true;
             writeln!(out, "<CONSTANT P?PROP{id} {id}>").unwrap();
             if directions[id] && n == 0 {
+                map.default_word(id as u8, start..out.len() - 1);
                 continue;
             }
             directions[id] = false;
@@ -955,8 +971,10 @@ pub(super) fn emit(
             write!(out, " ({name} \"MANY\" B:FIX = \"MANY\" <BYTE .B>)").unwrap();
         }
         out.push_str(">\n");
+        map.default_word(id as u8, start..out.len() - 1);
     }
     for o in &objects {
+        let start = out.len();
         let room = o.parent != 0 && o.properties.iter().any(|p| directions[usize::from(p.id)]);
         let kind = if room { "ROOM" } else { "OBJECT" };
         write!(out, "<{kind} {}", object_name(o, found.actions.player)).unwrap();
@@ -978,6 +996,7 @@ pub(super) fn emit(
             out.push(')');
         }
         for p in &o.properties {
+            let property = out.len() + 3;
             write!(out, "\n  ({}", names[usize::from(p.id)]).unwrap();
             if p.id == 3 && p.data.len() == 2 && individual_tables.contains(&number(&p.data)) {
                 write!(out, " IF-PROPS-{}", number(&p.data)).unwrap();
@@ -1045,8 +1064,13 @@ pub(super) fn emit(
                 }
             }
             out.push(')');
+            map.property(o.id, p.address, property..out.len());
         }
         out.push_str(">\n");
+        map.object(o.id, start..out.len() - 1);
+    }
+    if map.enabled() {
+        map.names = names;
     }
     Ok(out)
 }

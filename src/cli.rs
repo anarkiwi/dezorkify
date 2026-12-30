@@ -61,6 +61,9 @@ enum Command {
         /// Write per-routine quality measures and distributions as JSON.
         #[arg(long, value_name = "FILE")]
         metrics: Option<PathBuf>,
+        /// Write the versioned recovery IR with original IDs and ZIL byte spans.
+        #[arg(long, value_name = "FILE")]
+        ir: Option<PathBuf>,
         /// Compare normalized routines with the rebuilt story.
         #[arg(long, value_name = "FILE", requires = "metrics")]
         built: Option<PathBuf>,
@@ -174,12 +177,55 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
             experimental_inform,
             code,
             metrics,
+            ir,
             built,
         } => {
             let start = std::time::Instant::now();
             let (story, found) = code.find()?;
-            let (text, mut report) = crate::zil::write(&story, &found, *experimental_inform)?;
+            let (text, mut report, sidecar) = if ir.is_some() {
+                let result = crate::zil_ir::from_disassembly(
+                    &story,
+                    &found,
+                    crate::zil_ir::Options {
+                        sweep: !code.no_sweep,
+                        routines: code.routine.clone(),
+                        experimental_inform: *experimental_inform,
+                    },
+                )?;
+                (result.text, result.metrics, Some(result.ir))
+            } else {
+                let (text, report) = crate::zil::write(&story, &found, *experimental_inform)?;
+                (text, report, None)
+            };
             let elapsed = start.elapsed();
+            if let (Some(path), Some(sidecar)) = (ir, sidecar) {
+                let destination = |p: &PathBuf| -> io::Result<PathBuf> {
+                    if p.exists() {
+                        return p.canonicalize();
+                    }
+                    let mut file = std::env::current_dir()?.join(p);
+                    let name = file.file_name().ok_or(ErrorKind::InvalidInput)?.to_owned();
+                    file.pop();
+                    Ok(file.canonicalize()?.join(name))
+                };
+                let output = destination(path)?;
+                for other in [Some(&code.story), built.as_ref(), metrics.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if output == destination(other)? {
+                        return Err("choose a distinct IR output file".into());
+                    }
+                }
+                let mut temp = tempfile::NamedTempFile::new_in(
+                    output.parent().ok_or("invalid IR output path")?,
+                )?;
+                let mut file = BufWriter::new(&mut temp);
+                serde_json::to_writer(&mut file, &sidecar)?;
+                file.flush()?;
+                drop(file);
+                temp.persist(output)?;
+            }
             if let Some(path) = built {
                 report["comparison"] = crate::zil::metrics::compare(&story, &found, &open(path)?)?;
             }

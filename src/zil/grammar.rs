@@ -1,5 +1,9 @@
 //! Old parser tables shared by Infocom and ZILF.
-use super::{data, routine_symbol};
+use super::{
+    data,
+    ir::{Syntax, SyntaxAlternative, SyntaxSlot, SyntaxWord},
+    routine_symbol,
+};
 use crate::{Insn, Op, Operand, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +26,7 @@ pub(super) struct Grammar {
     addresses: [u32; 4],
     action_offset: u16,
     pub syntax: String,
+    pub syntax_ir: Syntax,
     dispatch: Vec<u8>,
 }
 
@@ -174,12 +179,14 @@ impl Grammar {
     }
 }
 
+const COMPACT_WIDTHS: [usize; 3] = [2, 4, 7];
+
 fn compact_lines(mut bytes: &[u8], count: u32) -> Option<Vec<[u8; 8]>> {
     let prep = |n: u8| if n & 63 == 0 { 0 } else { n | 192 };
     let mut lines = Vec::new();
     for _ in 0..count {
         let n = *bytes.first()? >> 6;
-        let length = *[2, 4, 7].get(usize::from(n))?;
+        let length = *COMPACT_WIDTHS.get(usize::from(n))?;
         let (row, rest) = bytes.split_at_checked(length)?;
         let mut line = [n, prep(row[0]), 0, 0, 0, 0, 0, row[1]];
         if n > 0 {
@@ -197,13 +204,17 @@ fn compact_lines(mut bytes: &[u8], count: u32) -> Option<Vec<[u8; 8]>> {
     bytes.is_empty().then_some(lines)
 }
 
-fn names(words: &[Word], bit: u8) -> BTreeMap<u8, String> {
+fn names(words: &[Word], bit: u8) -> BTreeMap<u8, (String, Vec<SyntaxWord>)> {
     let mut names = BTreeMap::new();
     for w in words {
         if let Some(n) = data::role(w, bit)
             && data::word_name(w).is_some()
         {
-            names.entry(n).or_insert_with(|| data::atom(w));
+            names
+                .entry(n)
+                .or_insert_with(|| (data::atom(w), vec![]))
+                .1
+                .push(w.into());
         }
     }
     names
@@ -309,7 +320,13 @@ pub(super) fn find(
                 let slot = if data[0] & 3 == 0 { 1 } else { 2 };
                 data[slot] = id;
             }
-            preps.entry(id).or_insert_with(|| data::atom(&words[index]));
+            let aliases = &mut preps
+                .entry(id)
+                .or_insert_with(|| (data::atom(&words[index]), vec![]))
+                .1;
+            if !aliases.iter().any(|word| word.address == address) {
+                aliases.push((&words[index]).into());
+            }
         }
     }
     // A zero search mask is distinct from the compiler's default scope.
@@ -337,21 +354,24 @@ pub(super) fn find(
     if packed {
         syntax.push_str("<SETG COMPACT-SYNTAXES? T>\n");
     }
+    let action_offset = if packed { 1 } else { 7 };
+    let mut syntax_ir = Syntax::new([actions, before], base.map(|n| (n + 17) as u8));
     let mut rows = Vec::new();
     let mut labels = BTreeMap::new();
     let mut old = Vec::new();
     let mut null_action = false;
     // ZILF prepends lines and numbers actions by first appearance.
     // Parsers also compare verb IDs directly against numeric literals.
-    for (&number, verb) in verbs.iter().rev() {
-        let at = word(table + 2 * (255 - u32::from(number)))?;
+    for (&number, (verb, aliases)) in verbs.iter().rev() {
+        let verb_offset = table + 2 * (255 - u32::from(number));
+        let at = word(verb_offset)?;
         if at < layout.static_base || at >= limit {
             return None;
         }
         let count = u32::from(memory.byte(at).ok()?);
+        let mut end = at + 1 + count * 8;
         let lines = if packed {
-            let next = table + 2 * (256 - u32::from(number));
-            let end = lines_end(next)?;
+            end = lines_end(verb_offset + 2)?;
             compact_lines(memory.slice(at + 1, end.checked_sub(at + 1)?).ok()?, count)?
         } else {
             memory
@@ -364,7 +384,7 @@ pub(super) fn find(
         // A verb with a single action identifies it independently of its objects.
         let unique = lines.windows(2).all(|pair| pair[0][7] == pair[1][7])
             && verb.bytes().all(|b| b.is_ascii_alphanumeric());
-        for line in lines.into_iter().rev() {
+        for (order, line) in lines.into_iter().enumerate().rev() {
             let action = line[7];
             if line[0] > 2 || actions + 2 * u32::from(action) >= before {
                 return None;
@@ -376,40 +396,65 @@ pub(super) fn find(
             if unique && !label.1 {
                 *label = (verb.as_str(), true);
             }
-            rows.push((verb, line));
+            let width = if packed {
+                COMPACT_WIDTHS[usize::from(line[0])] as u32
+            } else {
+                8
+            };
+            let data = end - width..end;
+            end -= width;
+            rows.push((verb, aliases, number, verb_offset, order, data, line));
         }
     }
     let mut names = Actions::new(story, actions, labels)?;
     names.directions = words.iter().filter_map(|w| data::role(w, 16)).collect();
-    for (verb, line) in rows {
+    let mut new = vec![0; ((before - actions) / 2) as usize];
+    for (i, &n) in old.iter().enumerate() {
+        new[usize::from(n)] = i as u8;
+    }
+    for (verb, aliases, number, verb_offset, order, data, line) in rows {
+        let start = syntax.len();
+        let mut slots = Vec::with_capacity(usize::from(line[0]));
         names.syntax(line[7].into(), line[0]);
         write!(syntax, "<SYNTAX {verb}").unwrap();
         for i in 0..usize::from(line[0]) {
             let (prep, flag, mask) = (line[1 + i], line[3 + i], line[5 + i]);
-            if prep != 0 {
-                write!(syntax, " {}", preps.get(&prep)?).unwrap();
-            }
+            let words = if prep != 0 {
+                let (name, words) = preps.get(&prep)?;
+                write!(syntax, " {name}").unwrap();
+                words.clone()
+            } else {
+                vec![]
+            };
             syntax.push_str(" OBJECT");
             if flag != 0 {
                 write!(syntax, " (FIND FLAG{flag})").unwrap();
             }
-            if mask != 0 {
+            let options: Vec<_> = SEARCH
+                .iter()
+                .filter_map(|&(bit, name)| (mask & bit != 0).then_some(name))
+                .collect();
+            if !options.is_empty() {
                 syntax.push_str(" (");
-                let options: Vec<_> = SEARCH
-                    .iter()
-                    .filter_map(|&(bit, name)| (mask & bit != 0).then_some(name))
-                    .collect();
                 syntax.push_str(&options.join(" "));
                 syntax.push(')');
             }
+            slots.push(SyntaxSlot {
+                preposition: (prep != 0).then_some(u32::from(prep)),
+                aliases: words,
+                find: (flag != 0).then_some(flag),
+                search_mask: mask,
+                search_flags: Some(options),
+            });
         }
         syntax.push_str(" =");
-        let action = line[7];
-        let offset = 2 * u32::from(action);
-        for start in [actions, before] {
-            let n = memory.word(start + offset).ok()?;
+        let action = u16::from(line[7]);
+        let handler = syntax_ir.actions.handler(story, action)?;
+        let preaction = syntax_ir.preactions.handler(story, action)?;
+        for entry in [handler, preaction] {
+            let n = entry.packed;
             if n == 0 {
-                if start == before {
+                if entry.offset == preaction.offset {
                     syntax.push_str(" <>");
                 } else {
                     null_action = true;
@@ -427,20 +472,31 @@ pub(super) fn find(
         }
         // Several actions may share the same implementation.
         writeln!(syntax, " ACT{action}>").unwrap();
+        syntax_ir.alternatives.push(SyntaxAlternative {
+            verb: u32::from(number),
+            verb_offset,
+            aliases: aliases.clone(),
+            order: order as u32,
+            arity: line[0],
+            slots,
+            action,
+            action_offset: data.start + u32::from(action_offset),
+            relocated_action: Some(u16::from(new[usize::from(action)])),
+            handler,
+            preaction,
+            data,
+            span: start..syntax.len() - 1,
+        });
     }
     if null_action {
         syntax.push_str("<ROUTINE NULL-ACTION () <RFALSE>>\n");
     }
-    let action = base.map_or((false, actions), |n| (true, n + 17));
+    let action = syntax_ir.actions.key();
     let globals = found.types.dispatch.get(&action);
     let mut dispatch = Vec::new();
     if old.iter().enumerate().any(|(i, &n)| i != usize::from(n)) {
         if let Some(globals) = globals {
             dispatch.extend(globals.iter().copied());
-        }
-        let mut new = vec![0; ((before - actions) / 2) as usize];
-        for (i, &n) in old.iter().enumerate() {
-            new[usize::from(n)] = i as u8;
         }
         for (name, values) in [("ACTION-TO-ID", old), ("ID-TO-ACTION", new)] {
             write!(syntax, "<CONSTANT {name} <TABLE (PURE BYTE)").unwrap();
@@ -454,8 +510,9 @@ pub(super) fn find(
     Some(Grammar {
         base,
         addresses: [prep, actions, before, table],
-        action_offset: if packed { 1 } else { 7 },
+        action_offset,
         syntax,
+        syntax_ir,
         dispatch,
     })
 }
@@ -477,6 +534,74 @@ mod tests {
         actions.syntax(6, 1);
         assert!(actions.object_slot(15, 31, Some(6), 1));
         assert!(!actions.object_slot(15, 31, Some(6), 2));
+    }
+
+    #[test]
+    fn compact_syntax_preserves_original_order_aliases_and_dispatch() {
+        let mut bytes = vec![0; 0x306];
+        bytes[0] = 3;
+        for (at, value) in [
+            (4, 0x300u16),
+            (6, 0x300),
+            (8, 0x21a),
+            (12, 0x40),
+            (14, 0x200),
+            (0x40, 0x214),
+            (0x42, 0x20c),
+            (0x44, 0x210),
+            (0x46, 0x200),
+            (0x200, 0x202),
+            (0x20e, 0x181),
+            (0x212, 0x182),
+            (0x214, 1),
+            (0x216, 0x22c),
+            (0x218, 193),
+        ] {
+            bytes[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes[0x202..0x20c].copy_from_slice(&[2, 0, 0, 128, 1, 22, 128, 1, 29, 6]);
+        bytes[0x300..].copy_from_slice(&[0xba, 0, 0, 0xb0, 0, 0xb1]);
+        let story = crate::Story::new(bytes).unwrap();
+        let found = crate::disassemble(&story, &[0x302, 0x304], false);
+        let facts = crate::mlir::recover(&story, &found).unwrap();
+        let mut symbols = crate::zil::Symbols::new(&story, &found).unwrap();
+        let word = |address, text: &str, data: [u8; 3]| crate::Word {
+            address,
+            text: text.into(),
+            data: data.into(),
+        };
+        let mut words = [
+            word(0x21e, "link", [65, 255, 0]),
+            word(0x225, "plug", [65, 255, 0]),
+            word(0x22c, "with", [8, 193, 0]),
+        ];
+        let grammar = super::find(&story, &mut symbols, &mut words, &facts).unwrap();
+        let prefix = "Ω";
+        let text = format!("{prefix}{}", grammar.syntax);
+        let ir = grammar.syntax_ir.export(prefix.len());
+        assert_eq!(ir.actions.key(), (true, 17));
+        assert_eq!(ir.preactions.key(), (true, 18));
+        let [empty, pair] = ir.alternatives.as_slice() else {
+            panic!()
+        };
+        assert_eq!((empty.action, empty.relocated_action), (0, Some(1)));
+        assert_eq!(empty.handler.address, None);
+        assert_eq!(empty.data, 0x203..0x205);
+        assert_eq!((pair.verb, pair.order, pair.arity), (255, 1, 2));
+        assert_eq!((pair.action, pair.relocated_action), (1, Some(0)));
+        assert_eq!(pair.data, 0x205..0x20c);
+        assert_eq!(pair.aliases[1].text, "plug");
+        assert_eq!(pair.slots[0].find, Some(22));
+        assert_eq!(pair.slots[1].aliases[0].address, 0x22c);
+        assert_eq!(pair.slots[1].search_mask, 6);
+        assert_eq!(pair.action_offset, 0x206);
+        assert_eq!(pair.handler.offset, 0x20e);
+        assert_eq!(pair.handler.address, Some(0x302));
+        assert_eq!(pair.preaction.address, Some(0x304));
+        assert_eq!(
+            &text[pair.span.clone()],
+            "<SYNTAX LINK OBJECT (FIND FLAG22) (HELD) WITH OBJECT (FIND FLAG29) (MANY HAVE) = V-LINK-1 R304 ACT1>"
+        );
     }
 
     #[test]

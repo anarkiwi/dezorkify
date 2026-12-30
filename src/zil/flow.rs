@@ -213,13 +213,13 @@ enum Step {
 
 enum Stmt<'a> {
     Form(String),
-    Return(&'a str),
+    Source(u32, &'a str),
     Again(usize),
     Loop(usize, &'static str, usize, Option<usize>),
     Join(usize, usize),
     Cond {
         pc: u32,
-        tests: Vec<(bool, String)>,
+        tests: Vec<(bool, String, Option<u32>)>,
         invert: bool,
         yes: usize,
         no: Option<usize>,
@@ -231,9 +231,11 @@ enum Stmt<'a> {
 struct Tree<'a> {
     blocks: Vec<Vec<Stmt<'a>>>,
     idiomatic: bool,
+    trace: bool,
 }
 
 enum Line {
+    Origin(u32),
     Block(usize),
     Join(usize, bool),
     Open(String),
@@ -265,7 +267,7 @@ fn predicate(mut form: &str, mut negative: bool, idiomatic: bool) -> (&str, Opti
 }
 
 fn condition(
-    tests: Vec<(bool, String)>,
+    tests: Vec<(bool, String, Option<u32>)>,
     invert: bool,
     idiomatic: bool,
     conjunction: bool,
@@ -276,7 +278,7 @@ fn condition(
     if group {
         out.push_str(if invert { "<AND" } else { "<OR" });
     }
-    for (when, form) in tests {
+    for (when, form, _) in tests {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -524,10 +526,10 @@ impl<'a> Tree<'a> {
                         no,
                     } => {
                         let count = tests.len();
-                        let negated = tests.iter().filter(|(when, _)| when == invert).count();
+                        let negated = tests.iter().filter(|(when, _, _)| when == invert).count();
                         let forms = tests
                             .iter()
-                            .filter(|(when, form)| {
+                            .filter(|(when, form, _)| {
                                 predicate(form, when == invert, self.idiomatic).1.is_some()
                             })
                             .count();
@@ -577,6 +579,10 @@ impl<'a> Tree<'a> {
         {
             let conjunction = no.is_none()
                 && matches!(self.blocks[yes].as_slice(), [Stmt::Cond { no: None, .. }]);
+            let first = lines.len() == start;
+            if self.trace {
+                lines.extend(tests.iter().filter_map(|t| t.2.map(Line::Origin)));
+            }
             let mut test = condition(tests, invert, self.idiomatic, conjunction);
             if no.is_none() {
                 // With no fallback both failed tests have the same continuation.
@@ -591,6 +597,9 @@ impl<'a> Tree<'a> {
                     else {
                         unreachable!()
                     };
+                    if self.trace {
+                        lines.extend(tests.iter().filter_map(|t| t.2.map(Line::Origin)));
+                    }
                     chain.push(' ');
                     chain.push_str(&condition(tests, invert, self.idiomatic, true));
                     yes = inner;
@@ -600,7 +609,7 @@ impl<'a> Tree<'a> {
                     m.cognitive += 1;
                 }
             }
-            lines.push(if lines.len() == start {
+            lines.push(if first {
                 Line::Open(format!("<COND ({test}"))
             } else {
                 Line::Arm(format!(") ({test}"))
@@ -641,10 +650,17 @@ impl<'a> Tree<'a> {
         for stmt in std::mem::take(&mut self.blocks[id]).into_iter().rev() {
             match stmt {
                 Stmt::Form(text) => lines.push(Line::Form(text)),
-                Stmt::Return(text) if exit => {
-                    lines.push(Line::Form(format!("{} .DONE>", &text[..text.len() - 1])))
+                Stmt::Source(pc, text) => {
+                    let text = if exit && text.starts_with("<RETURN ") && text.ends_with('>') {
+                        format!("{} .DONE>", &text[..text.len() - 1])
+                    } else {
+                        text.into()
+                    };
+                    lines.push(Line::Form(text));
+                    if self.trace {
+                        lines.push(Line::Origin(pc));
+                    }
                 }
-                Stmt::Return(text) => lines.push(Line::Form(text.into())),
                 Stmt::Again(i) => lines.push(Line::Form(format!("<AGAIN .LOOP-{i}>"))),
                 Stmt::Join(i, body) if g.nodes[i].named => {
                     lines.push(Line::Join(i, false));
@@ -702,6 +718,7 @@ pub(super) fn measure(
     let mut steps = vec![Step::Tree(0, g.order.len())];
     let mut tree = Tree {
         idiomatic: terminal_ladders,
+        trace: plan.source.is_some(),
         ..Default::default()
     };
     let mut exits = Vec::new();
@@ -764,7 +781,7 @@ pub(super) fn measure(
                 let yes = tree.block();
                 tree.blocks[block].push(Stmt::Cond {
                     pc: insn.pc,
-                    tests: vec![(true, format!("<EQUAL? {selector} {}>", id as i16))],
+                    tests: vec![(true, format!("<EQUAL? {selector} {}>", id as i16), None)],
                     invert: false,
                     yes,
                     no: None,
@@ -791,12 +808,14 @@ pub(super) fn measure(
                 Target::Return(false) => Step::Form("<RFALSE>".into()),
                 Target::Address(_) if targets.len() == 1 => {
                     steps.push(g.branch(i, targets[0], next));
-                    steps.push(Step::Form(form.clone()));
+                    if !form.is_empty() {
+                        tree.blocks[block].push(Stmt::Source(insn.pc, form));
+                    }
                     continue;
                 }
                 Target::Address(_) => g.branch(i, targets[1], next),
             };
-            let mut tests = vec![(b.when, form.clone())];
+            let mut tests = vec![(b.when, form.clone(), Some(insn.pc))];
             let mut last = i;
             let mut fall = g.edges[i][0];
             // Tests with a common exit short-circuit in evaluation order.
@@ -815,7 +834,7 @@ pub(super) fn measure(
                 {
                     break;
                 }
-                tests.push((branch.when, forms[at].clone()));
+                tests.push((branch.when, forms[at].clone(), Some(r.code[at].insn.pc)));
                 last = fall;
                 fall = g.edges[last][0];
             }
@@ -859,9 +878,9 @@ pub(super) fn measure(
             }
             if form.starts_with("<RETURN ") && form.ends_with('>') {
                 exit = true;
-                tree.blocks[block].push(Stmt::Return(form));
-            } else {
-                steps.push(Step::Form(form.clone()));
+            }
+            if !form.is_empty() {
+                tree.blocks[block].push(Stmt::Source(insn.pc, form));
             }
         }
     }
@@ -878,7 +897,12 @@ pub(super) fn measure(
         output.push_str("<PROG DONE ()");
     }
     let mut lines = vec![Line::Block(0)];
+    let mut origins = Vec::new();
     while let Some(line) = lines.pop() {
+        if let Line::Origin(pc) = line {
+            origins.push(pc);
+            continue;
+        }
         if let Line::Block(id) = line {
             tree.expand(id, &mut lines, &g, exit, &mut m);
             continue;
@@ -917,6 +941,12 @@ pub(super) fn measure(
         // Bound whitespace for deeply nested conditionals.
         let indent = indent.min(32);
         output.push_str(&"  ".repeat(indent));
+        if let Some(map) = &mut plan.source {
+            let (Line::Open(s) | Line::Arm(s) | Line::Form(s)) = &line else {
+                unreachable!()
+            };
+            map.line(output.len(), s, std::mem::take(&mut origins));
+        }
         match line {
             Line::Open(s) => {
                 m.leaf(&s);
@@ -1017,7 +1047,7 @@ mod tests {
                     };
                     vec![Stmt::Cond {
                         pc: id as u32,
-                        tests: vec![(true, format!("<TEST-{id}>"))],
+                        tests: vec![(true, format!("<TEST-{id}>"), None)],
                         invert,
                         yes,
                         no: Some(no),
@@ -1027,6 +1057,7 @@ mod tests {
             Tree {
                 blocks,
                 idiomatic: true,
+                trace: false,
             }
         };
         let score = |mut tree: Tree<'_>| {
@@ -1078,7 +1109,11 @@ mod tests {
             (true, "<NOT <G? .L1 0>>"),
             (false, "<ZERO? 0>"),
         ];
-        let terms = || tests.map(|(when, expr)| (when, expr.to_owned())).to_vec();
+        let terms = || {
+            tests
+                .map(|(when, expr)| (when, expr.to_owned(), None))
+                .to_vec()
+        };
         assert_eq!(
             condition(terms(), true, true, false),
             "<AND ,PRSO <SET L1 <POP>> <G? .L1 0> <ZERO? 0>>"

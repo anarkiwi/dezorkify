@@ -4,6 +4,7 @@ mod evidence;
 mod flow;
 mod grammar;
 mod inform;
+pub mod ir;
 mod lalr;
 pub(crate) mod metrics;
 pub(crate) mod packing;
@@ -674,6 +675,9 @@ impl Writer<'_> {
             let mut pure = !site.ordered;
             let reads = site.pops;
             if let Some(&[condition, a, b]) = selects.get(&ins.pc) {
+                for i in [condition, a, b] {
+                    plan.fold(ins.pc, r.code[i].insn.pc);
+                }
                 let [test, yes, no] = [condition, a, b].map(|i| std::mem::take(&mut forms[i]));
                 stack.push(format!("<COND ({test} {yes}) (T {no})>"));
                 plan.stack_inputs(1, 1);
@@ -695,6 +699,7 @@ impl Writer<'_> {
                     plan.stack_inputs(reads, reads);
                     for pc in sources {
                         let (i, value, safe) = expressions.remove(pc).unwrap();
+                        plan.fold(ins.pc, *pc);
                         forms[i].clear();
                         stack.push(value);
                         pure &= safe;
@@ -717,6 +722,7 @@ impl Writer<'_> {
                                 break;
                             }
                             first = i;
+                            plan.fold(ins.pc, *pc);
                             forms[i].clear();
                             stack.push(expressions.remove(pc).unwrap().1);
                         }
@@ -776,6 +782,7 @@ impl Writer<'_> {
                     if index == forms.len() {
                         forms.push("<TELL".into());
                     } else {
+                        plan.fold(r.code[index].insn.pc, ins.pc);
                         forms[index].pop();
                         forms.push(String::new());
                     }
@@ -905,18 +912,22 @@ pub fn zil(story: &Story, found: &Disassembly) -> Result<String, String> {
     Ok(write(story, found, false)?.0)
 }
 
-pub(crate) fn write(
-    story: &Story,
-    found: &Disassembly,
-    experimental_inform: bool,
-) -> Result<(String, serde_json::Value), String> {
+fn analyze(story: &Story, found: &Disassembly) -> Result<crate::Facts, String> {
     if !matches!(found.version, 3..=6 | 8) {
         return Err(format!("unsupported ZIL version {}", found.version));
     }
     if story.sha256() != found.sha256 {
         return Err("disassembly belongs to another story".into());
     }
-    let facts = crate::mlir::recover(story, found)?;
+    crate::mlir::recover(story, found)
+}
+
+pub(crate) fn write(
+    story: &Story,
+    found: &Disassembly,
+    experimental_inform: bool,
+) -> Result<(String, serde_json::Value), String> {
+    let facts = analyze(story, found)?;
     emit(
         story,
         found,
@@ -936,6 +947,26 @@ pub(crate) fn emit(
     overrides: &BTreeMap<u32, String>,
     expressions: &BTreeMap<String, String>,
     retain: bool,
+) -> Result<(String, serde_json::Value), String> {
+    render(
+        story,
+        found,
+        experimental_inform,
+        facts,
+        overrides,
+        planner::Plan::new(expressions, retain),
+        None,
+    )
+}
+
+fn render(
+    story: &Story,
+    found: &Disassembly,
+    experimental_inform: bool,
+    facts: &crate::Facts,
+    overrides: &BTreeMap<u32, String>,
+    mut plan: planner::Plan,
+    mut capture: Option<&mut ir::Builder>,
 ) -> Result<(String, serde_json::Value), String> {
     let mut rows = Vec::new();
     let mut evidence = evidence::Evidence::new(facts, found, overrides)?;
@@ -1009,6 +1040,7 @@ pub(crate) fn emit(
         out.push_str("<SETG DO-FUNNY-RETURN? <>>\n");
     }
     writer.pool.declare(&mut out);
+    let mut data_map = ir::DataMap::new(capture.is_some().then_some(out.len()));
     out.push_str(
         &data::emit(
             &mut evidence,
@@ -1016,13 +1048,17 @@ pub(crate) fn emit(
             &symbols,
             &dictionary,
             writer.grammar.as_ref().and_then(|g| g.base),
+            &mut data_map,
         )
         .map_err(|e| e.to_string())?,
     );
+    if let Some(builder) = &mut capture {
+        builder.declarations(story, &writer, &tree, data_map, out.len());
+        plan.source = Some(ir::SourceMap::default());
+    }
     if let Some(g) = &writer.grammar {
         out.push_str(&g.syntax);
     }
-    let mut plan = planner::Plan::new(expressions, retain);
     let mut shared = 0;
     let lines: BTreeMap<_, _> = symbols
         .code
@@ -1039,6 +1075,7 @@ pub(crate) fn emit(
             .ok_or("missing MLIR source frame")?;
         let (slots, called) = plan.signature(r, &facts.arities, &evidence.arity, frame.checked);
         let callable = entry && called;
+        let wrapper = out.len() + 1;
         if callable {
             writeln!(
                 out,
@@ -1053,6 +1090,10 @@ pub(crate) fn emit(
         } else {
             symbols.routine_name(r.address.unwrap_or(r.entry))
         };
+        let start = out.len() + 1;
+        if callable && let Some(builder) = &mut capture {
+            builder.synthetic.push(wrapper..out.len() - 1);
+        }
         write!(out, "\n<ROUTINE {name} (").unwrap();
         if slots != 0 {
             out.push_str("\"OPT\"");
@@ -1117,12 +1158,24 @@ pub(crate) fn emit(
         rows.push(row);
         out.push_str(")\n");
         if entry && !callable {
+            let reorder = out.len();
             out.push_str(&data::reorder(&tree, symbols.actions.player));
+            if reorder != out.len()
+                && let Some(builder) = &mut capture
+            {
+                builder.synthetic.push(reorder..out.len());
+            }
         }
+        let base = out.len();
         for line in body.lines() {
             writeln!(out, "  {line}").unwrap();
         }
         out.push_str(">\n");
+        if let Some(builder) = &mut capture {
+            let map = std::mem::take(plan.source.as_mut().unwrap());
+            let forms = map.finish(r, base, &body);
+            builder.routine(r, facts, story.layout(), name, start..out.len() - 1, forms);
+        }
     }
     let mut report = metrics::report(&rows);
     let mut counts = BTreeMap::<_, usize>::new();

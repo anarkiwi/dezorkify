@@ -742,3 +742,139 @@ fn parser_object_arguments_keep_distinct_globals() {
     assert!(source.contains("<SETG PRSI .L3>"));
     assert_eq!(zap::play(&compile(&source, 3), ""), "coin to box");
 }
+
+#[test]
+fn recovery_links_syntax_dispatch_and_guarded_writes() {
+    use dezorkify::{
+        Operand, recover_zil,
+        zil_ir::{Effect, Phase},
+    };
+    use sha2::{Digest, Sha256};
+
+    let bytes = compile(
+        r#"<VERSION 3>
+<GLOBAL CURRENT 0>
+<GLOBAL DIRECT 0>
+<GLOBAL INDIRECT 0>
+<SYNTAX UNLOCK OBJECT = UNLOCK-IT>
+<SYNTAX LOCK OBJECT = LOCK-IT>
+<OBJECT DOOR (DESC "door") (ACTION INTERRUPT) (FLAGS OPENBIT)>
+<ROUTINE GO () <PERFORM 0 ,DOOR 0> <QUIT>>
+<ROUTINE PERFORM (N A B)
+  <SETG CURRENT .N>
+  <SETG DIRECT .A>
+  <SETG INDIRECT .B>
+  <COND (<APPLY <GETP .A ,P?ACTION>> <RTRUE>)>
+  <APPLY <GET ,ACTIONS .N>>>
+<ROUTINE INTERRUPT () <CHANGE ,DOOR>>
+<ROUTINE CHANGE (OBJ)
+  <COND (<EQUAL? ,CURRENT 0> <FSET .OBJ ,OPENBIT>)
+        (T <FCLEAR .OBJ ,OPENBIT>)>
+  <RTRUE>>
+<ROUTINE UNLOCK-IT () <TELL "default unlock">>
+<ROUTINE LOCK-IT () <TELL "default lock">>"#,
+        3,
+    );
+    let story = Story::new(bytes).unwrap();
+    let result = recover_zil(&story, Default::default()).unwrap();
+    let ir = &result.ir;
+    let text = &result.text;
+    assert_eq!(*text, zil(&story, &disassemble(&story, &[], true)).unwrap());
+    assert_eq!(ir.story.sha256, story.sha256());
+    assert_eq!(
+        ir.zil_sha256,
+        Sha256::digest(text)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let syntax = ir.syntax.as_ref().unwrap();
+    assert_eq!(syntax.alternatives.len(), 2);
+    for row in &syntax.alternatives {
+        assert!(text[row.span.clone()].starts_with("<SYNTAX "));
+        assert_eq!(story.bytes()[row.action_offset as usize] as u16, row.action);
+    }
+    let d = ir
+        .dispatch
+        .candidates
+        .iter()
+        .find(|c| Some(c.routine) == ir.dispatch.perform)
+        .unwrap();
+    let stage = |phase| {
+        d.stages
+            .iter()
+            .find(|s| s.sources.iter().any(|h| h.phase == phase))
+            .unwrap()
+    };
+    let direct = stage(Phase::Direct);
+    assert_eq!(d.entry.stages, [direct.pc]);
+    assert!(!direct.continuation.exits.is_empty());
+    assert_eq!(direct.continuation.stages, [stage(Phase::Default).pc]);
+    let door = ir.objects.iter().find(|o| o.object.name == "door").unwrap();
+    assert!(text[door.span.clone()].contains(&door.symbol));
+    let field = door
+        .fields
+        .iter()
+        .find(|f| Some(u16::from(f.property)) == direct.sources[0].property)
+        .unwrap();
+    let property = ir
+        .properties
+        .iter()
+        .find(|p| p.id == field.property)
+        .unwrap();
+    assert!(text[property.span.clone().unwrap()].contains(&property.name));
+    assert_eq!(
+        property.offset,
+        Some(story.layout().objects + 2 * (u32::from(field.property) - 1))
+    );
+    let routine = |id| ir.routines.iter().find(|r| r.id == id).unwrap();
+    let handler = routine(field.candidate_routine.unwrap());
+    let call = handler
+        .instructions
+        .iter()
+        .find_map(|i| i.call.as_ref())
+        .unwrap();
+    assert_eq!(call.arguments[0].constant(), Some(door.object.id));
+    let helper = routine(call.targets.as_ref().unwrap()[0]);
+    let mut writes = vec![];
+    for ins in &helper.instructions {
+        if let [Effect::Attribute { object, value, .. }] = ins.effects.as_slice() {
+            assert_eq!(*object, Operand::Variable(1));
+            let form = helper
+                .forms
+                .iter()
+                .find(|f| f.origins.contains(&(ins.insn.pc..ins.insn.next)))
+                .unwrap();
+            assert!(text[form.span.clone()].contains(if *value { "FSET" } else { "FCLEAR" }));
+            writes.push((*value, ins.guards[0]));
+        }
+    }
+    assert_eq!(writes.len(), 2);
+    assert_ne!(writes[0].0, writes[1].0);
+    assert_eq!(writes[0].1.pc, writes[1].1.pc);
+    assert_ne!(writes[0].1.when, writes[1].1.when);
+    assert!(
+        ir.routines
+            .iter()
+            .flat_map(|r| &r.forms)
+            .any(|f| f.origins.len() > 1)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    fs::write(&input, story.bytes()).unwrap();
+    let run = |path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+            .current_dir(dir.path())
+            .args(["zil", "input", "--ir", path, "--metrics", "metrics.json"])
+            .output()
+            .unwrap()
+    };
+    let output = run("ir.json");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, text.as_bytes());
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("ir.json")).unwrap()).unwrap();
+    assert_eq!(json, serde_json::to_value(ir).unwrap());
+    assert!(!run("./input").status.success());
+    assert_eq!(fs::read(input).unwrap(), story.bytes());
+}
