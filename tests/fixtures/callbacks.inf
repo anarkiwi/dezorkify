@@ -1,0 +1,18 @@
+Property visit;
+Object Sign "Sign"
+    with name 'sign',
+         visit Callback,
+         inspect Callback;
+Array buf -> 84;
+Array parse -> 40;
+[ Padding; @print "xxx"; Sign.name(); ];
+[ Callback; print "called "; ];
+[ Main key;
+    Sign.visit();
+    Sign.inspect();
+    buf->0 = 75;
+    parse->0 = 8;
+    @aread buf parse -> key;
+    if (parse-->1 == (Sign.&name)-->0) print "word^";
+    @quit;
+];

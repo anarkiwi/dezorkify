@@ -3,6 +3,7 @@
 #include "roles.h"
 #include "basis.h"
 #include "equal.h"
+#include "idioms.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
@@ -334,7 +335,6 @@ public:
         for (unsigned i : {0u, 1u})
           if (literal(op->getOperand(i)) >= 0) {
             Value subject = op->getOperand(1 - i), arg = op->getOperand(i);
-            copies[subject].push_back(arg);
             comparisons.emplace_back(subject, arg);
           }
         return;
@@ -403,12 +403,159 @@ public:
     }
   }
 
+  static Operation *previousWrite(Operation *start, Operation *stop = nullptr) {
+    Operation *op = start;
+    do {
+      if (auto prev = op->getPrevNode())
+        op = prev;
+      else if (auto pred = op->getBlock()->getSinglePredecessor())
+        op = pred->getTerminator();
+      else
+        return nullptr;
+    } while (op != start && op != stop && !z::writes(*op));
+    return op;
+  }
+
+  /// A temporary global is transparent only up to its reaching store.
+  static Value stored(Value value) {
+    auto read = value.getDefiningOp<z::Get>();
+    if (!read)
+      return value;
+    auto set = dyn_cast_or_null<z::Set>(previousWrite(read));
+    return set && set.getVariable() == read.getVariable() ? set.getValue()
+                                                          : Value{};
+  }
+
+  unsigned routineEdge(Block *pred, Block *block, z::Loadw load) {
+    auto branch = dyn_cast<cf::CondBranchOp>(pred->getTerminator());
+    if (!branch || branch.getTrueDest() == branch.getFalseDest())
+      return 0;
+    auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+    auto match = branch.getTrueDest() == block ? arith::CmpIPredicate::eq
+                                               : arith::CmpIPredicate::ne;
+    if (!cmp || cmp.getPredicate() != match || literal(cmp.getRhs()) != 2)
+      return 0;
+    Value result = stored(cmp.getLhs());
+    auto call = result ? result.getDefiningOp<func::CallOp>() : nullptr;
+    if (!call || !call.getNumOperands())
+      return 0;
+    auto word = call.getOperand(0).getDefiningOp<z::Loadw>();
+    if (!word || word.getBase() != load.getBase() ||
+        word.getIndex() != load.getIndex() || previousWrite(call, word) != word)
+      return 0;
+    Operation *last = previousWrite(branch);
+    if (auto set = dyn_cast_or_null<z::Set>(last);
+        set && set.getValue() == result)
+      last = previousWrite(set);
+    if (last != call)
+      return 0;
+    auto fn = symbols.lookup<func::FuncOp>(call.getCallee());
+    if (!fn || fn.isExternal())
+      return 0;
+    SmallVector<std::array<unsigned, 3>> loads;
+    auto sites = z::stringBounds(fn, loads, fn.getArgument(0));
+    return sites.size() == 1 ? sites.front()[0] : 0;
+  }
+
+  /// Find a routine-class edge on every path to the indexed call.
+  unsigned routineGuard(z::Loadw load) {
+    SmallVector<Block *> pending{load->getBlock()};
+    DenseSet<Block *> seen;
+    unsigned guard = 0;
+    while (!pending.empty()) {
+      Block *block = pending.pop_back_val();
+      if (!seen.insert(block).second)
+        continue;
+      for (Operation &op : *block) {
+        if (&op == load)
+          break;
+        if (!isa<z::Set>(op) && z::writes(op))
+          return 0;
+      }
+      if (block->hasNoPredecessors())
+        return 0;
+      for (Block *pred : block->getPredecessors()) {
+        unsigned pc = routineEdge(pred, block, load);
+        if (!pc)
+          pending.push_back(pred);
+        else if (guard && guard != pc)
+          return 0;
+        else
+          guard = pc;
+      }
+    }
+    return guard;
+  }
+
+  /// Bind a returned property address to the actual selector at its call
+  /// site. A lookup helper can also serve unrelated reads and writes.
+  Value propertySelector(Value base) {
+    SmallVector<std::pair<Value, Operation *>> pending{{base, nullptr}};
+    DenseSet<std::pair<Value, Operation *>> seen;
+    Value selector;
+    while (!pending.empty()) {
+      auto [value, caller] = pending.pop_back_val();
+      value = stored(value);
+      if (!value || !seen.insert({value, caller}).second)
+        continue;
+      if (auto address = value.getDefiningOp<z::Propaddr>()) {
+        auto arg = dyn_cast<BlockArgument>(address->getOperand(1));
+        if (!arg || !arg.getOwner()->isEntryBlock())
+          return {};
+        Value actual = caller ? caller->getOperand(arg.getArgNumber()) : arg;
+        if (selector && selector != actual)
+          return {};
+        selector = actual;
+      } else if (auto arg = dyn_cast<BlockArgument>(value)) {
+        if (!arg.getOwner()->isEntryBlock())
+          for (Value incoming : copies.lookup(value))
+            pending.emplace_back(incoming, caller);
+      } else if (!caller && value.getDefiningOp<func::CallOp>()) {
+        for (Value result : copies.lookup(value))
+          pending.emplace_back(result, value.getDefiningOp());
+      }
+    }
+    return selector;
+  }
+
+  void guardedMethods(ModuleOp module, z::Roles &out) {
+    DenseSet<std::pair<Value, Value>> matched;
+    module.walk([&](z::Dispatch dispatch) {
+      auto load = dispatch.getAddress().getDefiningOp<z::Loadw>();
+      if (!load || matched.count({load.getBase(), load.getIndex()}))
+        return;
+      unsigned pc = routineGuard(load);
+      if (!pc)
+        return;
+      matched.insert({load.getBase(), load.getIndex()});
+      Value selector = propertySelector(load.getBase());
+      if (!selector)
+        return;
+      SmallVector<Value> pending{selector};
+      DenseSet<Value> seen;
+      while (!pending.empty()) {
+        Value value = pending.pop_back_val();
+        if (!seen.insert(value).second)
+          continue;
+        if (int id = literal(value); id > 0)
+          out.types[{"guarded-method", pc, id}] = Routine;
+        else if (isa<BlockArgument>(value) ||
+                 value.getDefiningOp<arith::SelectOp>())
+          llvm::append_range(pending, copies.lookup(value));
+      }
+    });
+  }
+
   /// Scalar, byte-element and word-element demands share the same SSA edges.
   void recover(ModuleOp module, const z::Solution &solution,
                const z::Equals &equals, z::Roles &out) {
     module.walk([&](Operation *op) { visit(op, solution); });
     for (auto fn : module.getOps<func::FuncOp>())
       frame(fn);
+    // Only values passed to the selector count as calls to a method.
+    guardedMethods(module, out);
+    for (auto [subject, arg] : comparisons)
+      copies[subject].push_back(arg);
     // Keep demands on the same SSA value or memory version separate from
     // demands on the storage location across all versions.
     solve();

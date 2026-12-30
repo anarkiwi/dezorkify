@@ -15,7 +15,8 @@ namespace z {
 /// it against both packed bases with the same unsigned comparison function.
 inline llvm::SmallVector<std::array<unsigned, 3>>
 stringBounds(mlir::func::FuncOp function,
-             llvm::SmallVectorImpl<std::array<unsigned, 3>> &loads) {
+             llvm::SmallVectorImpl<std::array<unsigned, 3>> &loads,
+             mlir::Value subject = {}) {
   using namespace mlir;
   llvm::SmallVector<std::array<unsigned, 3>> sites;
 
@@ -81,7 +82,7 @@ stringBounds(mlir::func::FuncOp function,
       }
     }
     auto first = comparison(branch, 3, text);
-    if (!first)
+    if (!first || (subject && first.getOperand(0) != subject))
       return;
     Block *block = branch.getTrueDest();
     while (block->getSinglePredecessor()) {

@@ -1,5 +1,5 @@
 //! Inform places the grammar at the start of static memory, before the dictionary.
-use super::{Symbols, routine_symbol};
+use super::{Symbols, routine_symbol, types::Kind};
 use crate::{Insn, Op, Operand, Story, Word};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +25,31 @@ pub(super) struct Parser {
 }
 
 impl Parser {
+    pub fn property_word(
+        &self,
+        story: &Story,
+        found: &Symbols<'_>,
+        property: u16,
+        word: u16,
+    ) -> Option<String> {
+        let name = self.names.get(&u32::from(word))?;
+        // Inform reserves property 1 (name) for dictionary entries.
+        if property == 1 {
+            return Some(name.clone());
+        }
+        let types = &found.types;
+        if types
+            .guarded_methods
+            .get(&property)
+            .is_some_and(|sites| !sites.is_disjoint(&found.string_bounds))
+            && matches!(types.properties.get(&property), None | Some(Kind::Routine))
+            && let Some(routine) = routine_symbol(story, found, word)
+        {
+            return Some(routine);
+        }
+        Some(name.clone())
+    }
+
     pub fn find(
         story: &Story,
         found: &Symbols<'_>,

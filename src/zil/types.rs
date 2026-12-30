@@ -58,6 +58,7 @@ pub(super) struct Types {
     pub globals: Vec<Kind>,
     pub properties: BTreeMap<u16, Kind>,
     pub vectors: BTreeMap<(u16, bool), Kind>,
+    pub guarded_methods: BTreeMap<u16, BTreeSet<u32>>,
     pub methods: BTreeSet<u16>,
     pub indexed: BTreeSet<u16>,
     pub text_tables: BTreeSet<u8>,
@@ -226,6 +227,14 @@ impl Types {
                         .insert(key.map_err(|_| "invalid vector property")?);
                 }
                 "dynamic" => result.dynamic_address = true,
+                "guarded-method" if kind == Kind::Routine => {
+                    let property = u16::try_from(*index).map_err(|_| "invalid method selector")?;
+                    result
+                        .guarded_methods
+                        .entry(property)
+                        .or_default()
+                        .insert(*id);
+                }
                 "method" => {
                     result.methods.insert(key.map_err(|_| "invalid method")?);
                 }
@@ -341,6 +350,61 @@ mod tests {
         assert_eq!(infer(&code).methods, [27].into());
         code[1] = routine(128, &[0x4f, 3, 0, 0, 0xe0, 0xbf, 0, 1, 0xb0]);
         assert!(infer(&code).methods.is_empty());
+    }
+
+    #[test]
+    fn guarded_method_requires_the_classified_word_on_the_routine_edge() {
+        let methods = |class, index, write: &[u8]| {
+            let caller = routine(
+                64,
+                &[
+                    0xe0, 0x57, 84, 9, 11, 3, // lookup(9, 11)
+                    0xe0, 0x57, 48, 9, 27, 0, 0xb0, // forward(9, 27)
+                ],
+            );
+            let forward = routine(
+                96,
+                &[
+                    0x41, 2, 42, 0xc0, // je L2 42 ?rfalse
+                    0xe0, 0x6b, 64, 1, 2, 0, 0xb8, // dispatch(L1, L2)
+                ],
+            );
+            let lookup = routine(168, &[0x72, 1, 2, 0, 0xb8]);
+            let dispatch = routine(
+                128,
+                &[
+                    [
+                        0xe0, 0x6b, 84, 1, 2, 3, // lookup(L1, L2) -> L3
+                        0x6f, 3, 1, 0, // loadw L3 L1 -> sp
+                        0xe0, 0x6f, 96, 0, 16, // classify -> G0
+                        0x41, 16, class, 0x40, // je G0 class else rfalse
+                    ]
+                    .as_slice(),
+                    write,
+                    &[
+                        0x6f, 3, index, 0, // loadw L3 index -> sp
+                        0xe0, 0xbf, 0, 1, 0xb0, // call sp -> L1
+                    ],
+                ]
+                .concat(),
+            );
+            let classify = routine(
+                192,
+                &[
+                    0xe0, 0x67, 120, 1, 200, 0, // compare L1 to packed text base
+                    0x42, 0, 0, 0xc4, 0x9b, 3, // return 3 if at or above
+                    0xe0, 0x67, 120, 1, 32, 0, // compare L1 to packed code base
+                    0x42, 0, 0, 0xc4, 0x9b, 2, 0xb1,
+                ],
+            );
+            let compare = routine(240, &[0x75, 1, 2, 0, 0xb8]);
+            infer(&[caller, forward, dispatch, lookup, classify, compare]).guarded_methods
+        };
+        assert_eq!(methods(2, 1, &[]), [(27, [193].into())].into());
+        assert!(methods(3, 1, &[]).is_empty());
+        assert!(methods(2, 2, &[]).is_empty());
+        let store = [0xe1, 0xa7, 3, 1, 0]; // storew L3 L1 0
+        assert!(methods(2, 1, &store).is_empty());
     }
 
     #[test]

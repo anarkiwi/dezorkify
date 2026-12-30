@@ -76,3 +76,44 @@ fn rulebook_dispatch_with_overlapping_global() {
         assert_eq!(zap::play(input, ""), "awake rest awake rest awake ");
     }
 }
+
+#[test]
+#[ignore = "requires Inform 6, ZILF and ZAPF"]
+fn dictionary_word_aliases_common_and_individual_callbacks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let compile = |extra: usize| {
+        let fixture = include_str!("fixtures/callbacks.inf").replace("xxx", &"x".repeat(3 + extra));
+        fs::write(dir.join("callbacks.inf"), fixture).unwrap();
+        zap::tool(
+            "inform6",
+            &["-~S", "-w", "-v5", "callbacks.inf", "callbacks.z5"],
+            dir,
+        );
+        Story::new(fs::read(dir.join("callbacks.z5")).unwrap()).unwrap()
+    };
+    let addresses = |story: &Story| {
+        let objects = story.objects().unwrap();
+        let sign = objects.iter().find(|o| o.name == "Sign").unwrap();
+        let property = |id| {
+            let p = sign.properties.iter().find(|p| p.id == id).unwrap();
+            u16::from_be_bytes(p.data.as_slice().try_into().unwrap())
+        };
+        let individual = usize::from(property(3));
+        let data = &story.bytes()[individual + 3..individual + 5];
+        assert_eq!(u16::from_be_bytes(data.try_into().unwrap()), property(4));
+        (property(1), property(4))
+    };
+    let (word, callback) = addresses(&compile(0));
+    // A V5 packed address advances by one for every two words of inline Z-text.
+    let story = compile(usize::from(word - callback) * 6);
+    assert_eq!(addresses(&story), (word, word));
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains(&format!("(PROP1 IFW-{word}-SIGN)")));
+    fs::write(dir.join("game.zil"), source).unwrap();
+    zap::tool("zilf", &["game.zil"], dir);
+    let rebuilt = fs::read(dir.join("game.z5")).unwrap();
+    for bytes in [story.bytes(), &rebuilt] {
+        assert_eq!(zap::play(bytes, "sign\n"), "called called word\n");
+    }
+}
