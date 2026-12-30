@@ -150,7 +150,7 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let ir = Ir {
-        schema: [1, 0],
+        schema: [1, 1],
         producer: env!("CARGO_PKG_VERSION"),
         revision: env!("DEZORKIFY_REVISION"),
         version: found.version,

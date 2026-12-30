@@ -21,7 +21,7 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.0 permits additional fields in minor releases. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
@@ -44,3 +44,20 @@ Evaluate `operands` once in order. Calls and effects refer to those operands. `o
 A branch takes `to` when its predicate equals `when` and falls through to `next` otherwise. An immediate return appears in the branch target. `successors` lists instruction PCs. `join` lists incoming PCs at merges. Each guard gives a necessary predicate result on entry paths, including the polarity of fallthrough. These conditions alone do not guarantee reachability.
 
 Null call targets indicate unresolved calls. An empty target list means no call. Callback targets are marked separately. Calls and interpreter operations can invalidate reaching values. Preserve `may_clobber` when reasoning across them. Optional operation ordinals link to [facts](facts.md) at the same routine and PC. Empty effect, join, guard and return-origin lists are omitted in JSON.
+
+## Correlated operands
+
+For instructions with `origin_paths`, read each row as a unit. The pair `(incoming, join)` identifies the edge into the merge within the routine. Each row's `origins` has one producer or null for each encoded operand, in evaluation order. A variable refers to the value available at the split, which may follow an earlier call. Null means the analysis cannot identify a producer on that arm. Keep nulls unknown, including when the flat `origins` field has candidates.
+
+For example, these two rows describe two possible object and destination pairs for a move. Pairing object 2 with variable 16 would combine different paths.
+
+```json
+[
+  {"join":83,"incoming":74,"guards":[{"pc":64,"when":true}],"origins":[{"constant":2},{"constant":9}]},
+  {"join":83,"incoming":80,"guards":[{"pc":64,"when":false}],"origins":[{"constant":4},{"variable":16}]}
+]
+```
+
+Combine the instruction's guards with the selected row's guards. The latter include the necessary predicates for reaching its predecessor and any predicate on the incoming edge. Jumps can separate the defining instructions from this edge.
+
+The analysis follows arms with unique predecessors from the merge's immediate dominator and carries the rows along a single continuation, including unconditional jumps. It omits rows at loop headers, for arms with internal merges and where all rows agree. Stack words that predate the split are unknown. Calls can invalidate globals, and writes through unknown variable numbers can also invalidate locals and stack words. If the field is absent, the flat candidate sets alone cannot establish which combinations are possible.
