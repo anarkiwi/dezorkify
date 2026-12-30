@@ -1,5 +1,6 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
 mod benchmark;
+mod cache;
 mod coverage;
 pub(super) mod quality;
 mod relax;
@@ -7,6 +8,7 @@ pub(super) mod source;
 mod tune;
 use super::{hexadecimal, open, play};
 use crate::{Disassembly, Object, Story, disassemble, zil};
+use cache::hex;
 use clap::Args;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -62,6 +64,9 @@ pub struct Options {
     /// Recover from binaries without compiling or comparing original sources.
     #[arg(long)]
     stories_only: bool,
+    /// Compile every build without reading or writing the ZILF cache.
+    #[arg(long)]
+    no_zilf_cache: bool,
     /// Try Inform dispatch inference and text packing.
     #[arg(long)]
     experimental_inform: bool,
@@ -94,10 +99,6 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>> {
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort();
     Ok(paths)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fingerprint(dir: &Path) -> Result<String> {
@@ -418,6 +419,7 @@ impl Game<'_> {
             }
             _ => return Err("invalid story serial".into()),
         };
+        let mut publish = None;
         if arm == "relaxed" {
             let count = relax::assemble(&dir, release, serial)?;
             if count == 0 {
@@ -426,24 +428,44 @@ impl Game<'_> {
             }
             report["expanded_branches"] = json!(count);
         } else {
-            let log = fs::File::create(dir.join("build.log"))?;
-            let status = Command::new("timeout")
-                .args(["-k", "10", "300", "zilf", &root])
-                .arg(format!("--asm-options=-r,{release},-s,{serial}"))
-                .current_dir(&dir)
-                .stderr(log.try_clone()?)
-                .stdout(log)
-                .status()?;
-            if !status.success() {
-                let log = fs::read(dir.join("build.log"))?;
-                report["diagnostics"] = json!(benchmark::errors(&String::from_utf8_lossy(&log)));
-                if arm == "recovered"
-                    && !relax::overflows(&String::from_utf8_lossy(&log)).is_empty()
-                {
-                    report["branch_overflow"] = json!(true);
+            let flags = format!("--asm-options=-r,{release},-s,{serial}");
+            let args = [root.as_str(), flags.as_str()];
+            let cache = if self.options.no_zilf_cache {
+                None
+            } else {
+                cache::Entry::open(&dir, &args, |name| {
+                    source.is_some() || name == root || name == "recovered_freq.zap"
+                })
+            };
+            if cache
+                .as_ref()
+                .map(|c| c.restore(&dir))
+                .transpose()?
+                .unwrap_or(false)
+            {
+                eprintln!("{} {arm}: ZILF cache hit", self.path.display());
+            } else {
+                publish = cache;
+                let log = fs::File::create(dir.join("build.log"))?;
+                let status = Command::new("timeout")
+                    .args(["-k", "10", "300", "zilf"])
+                    .args(args)
+                    .current_dir(&dir)
+                    .stderr(log.try_clone()?)
+                    .stdout(log)
+                    .status()?;
+                if !status.success() {
+                    let log = fs::read(dir.join("build.log"))?;
+                    report["diagnostics"] =
+                        json!(benchmark::errors(&String::from_utf8_lossy(&log)));
+                    if arm == "recovered"
+                        && !relax::overflows(&String::from_utf8_lossy(&log)).is_empty()
+                    {
+                        report["branch_overflow"] = json!(true);
+                    }
+                    report["error"] = json!(format!("ZILF {status}"));
+                    return Ok(report);
                 }
-                report["error"] = json!(format!("ZILF {status}"));
-                return Ok(report);
             }
         }
         let file = dir.join(root).with_extension(format!("z{}", header[0]));
@@ -454,6 +476,11 @@ impl Game<'_> {
             }
             result => result?,
         };
+        if let Some(cache) = publish
+            && let Err(e) = cache.save(&dir)
+        {
+            eprintln!("ZILF cache write failed: {e}");
+        }
         report["built"] = json!(true);
         report["bytes"] = json!(built.bytes().len());
         match self

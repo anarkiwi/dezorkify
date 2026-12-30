@@ -36,9 +36,11 @@ fn replay_and_gate() {
     fs::write(dir.join("corpus/light.txt"), zap::LAMP).unwrap();
     fs::create_dir(game.join("scripts")).unwrap();
     fs::write(game.join("scripts/look.txt"), "look\nquit\n").unwrap();
+    let cache = dir.join("build-cache");
     let run = |name: &str, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_dezorkify"))
             .current_dir(dir)
+            .env("DEZORKIFY_ZILF_CACHE", &cache)
             .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
             .args(["roundtrip", "corpus", name, "--seeds", "1,2"])
             .args(args)
@@ -92,6 +94,12 @@ fn replay_and_gate() {
     );
     let first = run("first", &[]);
     assert!(first.status.success(), "{first:?}");
+    let hits = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stderr)
+            .matches("ZILF cache hit")
+            .count()
+    };
+    assert_eq!(hits(&first), 0);
     let mut baseline = report("first");
     assert_eq!(baseline["summary"]["recovered"]["object_state_passed"], 4);
     let lamp = &mut baseline["games"]["lamp"];
@@ -135,6 +143,11 @@ fn replay_and_gate() {
     .unwrap();
     let changed = run("changed", &["--baseline", "first/expected.json"]);
     assert!(!changed.status.success());
+    assert_eq!(hits(&changed), 2);
+    for file in ["build.log", "recovered.zap", "recovered.z3"] {
+        let bytes = |run: &str| fs::read(dir.join(run).join("lamp/recovered").join(file)).unwrap();
+        assert_eq!(bytes("first"), bytes("changed"));
+    }
     let result = report("changed");
     assert_eq!(
         result["games"]["lamp"]["recovered"]["quality"]["changes"],
@@ -150,6 +163,31 @@ fn replay_and_gate() {
     let incompatible = run("new-input", &["--baseline", "first/report.json"]);
     assert!(!incompatible.status.success());
     assert!(String::from_utf8_lossy(&incompatible.stderr).contains("incompatible baseline"));
+
+    let cached_story = fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().path().join("build/outputs/recovered.z3"))
+        .find(|p| p.is_file())
+        .unwrap();
+    fs::write(&cached_story, b"damaged").unwrap();
+    let repaired = run("repaired", &[]);
+    assert!(repaired.status.success(), "{repaired:?}");
+    assert_eq!(hits(&repaired), 1);
+    assert_eq!(
+        fs::read(&cached_story).unwrap(),
+        fs::read(dir.join("first/lamp/recovered/recovered.z3")).unwrap()
+    );
+    fs::write(game.join("assisted/extra.zil"), ";new input").unwrap();
+    let edited = run("edited", &[]);
+    assert!(edited.status.success(), "{edited:?}");
+    assert_eq!(hits(&edited), 1);
+    let uncached = run("uncached", &["--no-zilf-cache", "--stories-only"]);
+    assert!(uncached.status.success(), "{uncached:?}");
+    assert_eq!(hits(&uncached), 0);
+    assert_eq!(
+        report("edited")["games"]["lamp"]["recovered"]["runs"],
+        report("uncached")["games"]["lamp"]["recovered"]["runs"]
+    );
 }
 
 #[test]
@@ -207,6 +245,13 @@ fn binaries_without_sources() {
     assert_eq!(limited["games"]["lamp"]["recovered"]["built"], true);
     assert_eq!(limited["summary"]["recovered"]["passed"], 0);
     assert_eq!(limited["summary"]["recovered"]["object_state_passed"], 0);
+
+    let mut changed = bytes;
+    changed[18..24].copy_from_slice(b"930711");
+    fs::write(corpus.join("lamp/input.z3"), changed).unwrap();
+    run("serial", &[]);
+    let rebuilt = fs::read(dir.join("serial/lamp/recovered/recovered.z3")).unwrap();
+    assert_eq!(&rebuilt[18..24], b"930711");
 }
 
 #[test]
