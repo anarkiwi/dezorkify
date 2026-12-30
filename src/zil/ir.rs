@@ -2,10 +2,12 @@
 mod code;
 mod dispatch;
 mod paths;
+mod queue;
 mod syntax;
 pub use code::*;
 pub use dispatch::*;
 pub use paths::*;
+pub use queue::*;
 pub use syntax::*;
 
 use super::{Writer, planner};
@@ -154,7 +156,7 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let ir = Ir {
-        schema: [1, 2],
+        schema: [1, 3],
         effect_paths: paths::build(story.layout(), &builder, &dispatch),
         producer: env!("CARGO_PKG_VERSION"),
         revision: env!("DEZORKIFY_REVISION"),
