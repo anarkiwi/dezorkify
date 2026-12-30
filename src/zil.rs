@@ -1117,6 +1117,23 @@ fn render(
             .collect()
     };
     let tree = story.objects().map_err(|e| e.to_string())?;
+    if symbols.inform.is_some() {
+        for p in tree.iter().flat_map(|o| &o.properties) {
+            if let Some(sites) = symbols.types.guarded_selectors.get(&u16::from(p.id))
+                && let [hi, lo] = p.data.as_slice()
+            {
+                let selector = u16::from_be_bytes([*hi, *lo]);
+                if (2..=63).contains(&selector) {
+                    symbols
+                        .types
+                        .guarded_methods
+                        .entry(selector)
+                        .or_default()
+                        .extend(sites);
+                }
+            }
+        }
+    }
     let tables = data::tables(
         story,
         &symbols,

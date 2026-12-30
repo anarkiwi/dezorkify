@@ -58,6 +58,7 @@ pub(super) struct Types {
     pub globals: Vec<Kind>,
     pub properties: BTreeMap<u16, Kind>,
     pub vectors: BTreeMap<(u16, bool), Kind>,
+    pub guarded_selectors: BTreeMap<u16, BTreeSet<u32>>,
     pub guarded_methods: BTreeMap<u16, BTreeSet<u32>>,
     pub methods: BTreeSet<u16>,
     pub indexed: BTreeSet<u16>,
@@ -227,6 +228,15 @@ impl Types {
                         .insert(key.map_err(|_| "invalid vector property")?);
                 }
                 "dynamic" => result.dynamic_address = true,
+                "guarded-selector" if kind == Kind::Property => {
+                    let property =
+                        u16::try_from(*index).map_err(|_| "invalid selector property")?;
+                    result
+                        .guarded_selectors
+                        .entry(property)
+                        .or_default()
+                        .insert(*id);
+                }
                 "guarded-method" if kind == Kind::Routine => {
                     let property = u16::try_from(*index).map_err(|_| "invalid method selector")?;
                     result
