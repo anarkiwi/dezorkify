@@ -4,10 +4,12 @@
 #include "basis.h"
 #include "equal.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/AnalysisManager.h"
 #include "solution.h"
 #include "z.h"
+#include <set>
 
 using namespace mlir;
 
@@ -31,6 +33,121 @@ enum Role : unsigned {
   ReadWord = 1u << 28,
   Address = Routine | Text | Table
 };
+
+using Slots = std::array<SmallVector<unsigned, 1>, 2>;
+
+/// Follow only branch operands. An object slot must forward exactly one
+/// formal, even when a branch bypasses several substitutions at once.
+struct Sources {
+  BlockArgument formal;
+  std::set<unsigned> globals;
+  std::set<Operation *> calls;
+  Value parentOf;
+  bool simple = true;
+
+  bool trace(Value root, unsigned slot) {
+    SmallVector<Value> pending{root};
+    DenseSet<Value> seen;
+    while (!pending.empty()) {
+      Value v = pending.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (auto read = v.getDefiningOp<z::Get>()) {
+        if (read.getVariable() != slot)
+          globals.insert(read.getVariable());
+        continue;
+      }
+      if (auto call = v.getDefiningOp<func::CallOp>()) {
+        calls.insert(call);
+        continue;
+      }
+      if (auto parent = v.getDefiningOp<z::Parent>()) {
+        if (parentOf && parentOf != parent->getOperand(0))
+          return false;
+        parentOf = parent->getOperand(0);
+        continue;
+      }
+      auto arg = dyn_cast<BlockArgument>(v);
+      if (!arg)
+        return false;
+      Block *block = arg.getOwner();
+      if (block->isEntryBlock()) {
+        if (formal && formal != arg)
+          return false;
+        formal = arg;
+        continue;
+      }
+      unsigned edges = 0;
+      for (auto edge = block->pred_begin(); edge != block->pred_end(); ++edge) {
+        auto branch = dyn_cast<BranchOpInterface>((*edge)->getTerminator());
+        if (!branch)
+          return false;
+        auto incoming = branch.getSuccessorOperands(
+            edge.getSuccessorIndex())[arg.getArgNumber()];
+        if (!incoming)
+          return false;
+        pending.push_back(incoming);
+        ++edges;
+      }
+      simple &= v == root && edges == 2;
+    }
+    return bool(formal);
+  }
+};
+
+static bool actionIndex(func::FuncOp fn, Value index, unsigned action) {
+  Sources sources;
+  return sources.trace(index, action) && sources.formal == fn.getArgument(0) &&
+         sources.globals.empty() && sources.calls.empty() && !sources.parentOf;
+}
+
+static Slots objectSlots(func::FuncOp fn) {
+  Slots slots;
+  struct Binding {
+    z::Set store;
+    Sources sources;
+  };
+  std::array<SmallVector<Binding, 1>, 2> candidates;
+  DenseMap<unsigned, SmallVector<z::Set, 1>> restores;
+  DominanceInfo dominance;
+  fn.walk([&](z::Set set) {
+    if (auto read = set.getValue().getDefiningOp<z::Get>();
+        read && read.getVariable() == set.getVariable())
+      restores[set.getVariable()].push_back(set);
+  });
+  fn.walk([&](z::Set set) {
+    Value value = set.getValue();
+    if (!isa<BlockArgument>(value) || set.getVariable() < 16)
+      return;
+    Sources sources;
+    if (!sources.trace(value, set.getVariable()) ||
+        (sources.formal != fn.getArgument(1) &&
+         sources.formal != fn.getArgument(2)))
+      return;
+    unsigned slot = sources.formal.getArgNumber() - 1;
+    if (value == sources.formal) {
+      slots[slot].push_back(set.getVariable());
+      return;
+    }
+    // A single shared pronoun has one global alternative. More general
+    // substitutions need a saved value spanning the binding and its restore.
+    if (!(sources.simple && sources.globals.size() == 1) &&
+        !llvm::any_of(restores[set.getVariable()], [&](z::Set restore) {
+          return dominance.dominates(restore.getValue().getDefiningOp(), set) &&
+                 dominance.dominates(set, restore);
+        }))
+      return;
+    candidates[slot].push_back({set, std::move(sources)});
+  });
+  for (auto &[direct, a] : candidates[0])
+    for (auto &[indirect, b] : candidates[1])
+      if (a.globals == b.globals && a.calls == b.calls && !a.parentOf &&
+          (!b.parentOf || b.parentOf == direct.getValue())) {
+        slots[0].push_back(direct.getVariable());
+        slots[1].push_back(indirect.getVariable());
+      }
+  return slots;
+}
 
 /// A use can require any subset of the roles. Copy edges include parameter
 /// passing and returns, so a new requirement in a recursive component visits
@@ -314,28 +431,6 @@ public:
       else if (int object = literal(set.getValue()); object > 0)
         assignments.insert({set.getVariable(), unsigned(object)});
     });
-    // Both object slots can replace a pronoun with the same global.
-    // Restrict these merges to the two incoming values of each slot.
-    using Slots = std::array<SmallVector<unsigned, 1>, 2>;
-    DenseMap<Operation *, std::map<unsigned, Slots>> substitutions;
-    for (auto &[value, destinations] : saved) {
-      auto join = dyn_cast<BlockArgument>(value);
-      if (!join || join.getOwner()->isEntryBlock())
-        continue;
-      auto fn = dyn_cast<func::FuncOp>(join.getOwner()->getParentOp());
-      auto incoming = copies.find(value);
-      if (!fn || fn.getNumArguments() < 3 || incoming == copies.end() ||
-          incoming->second.size() != 2)
-        continue;
-      for (unsigned i : {0u, 1u}) {
-        auto read = incoming->second[i].getDefiningOp<z::Get>();
-        if (!read)
-          continue;
-        for (unsigned j : {1u, 2u})
-          if (incoming->second[1 - i] == fn.getArgument(j))
-            substitutions[fn][read.getVariable()][j - 1].append(destinations);
-      }
-    }
     // A room change moves the actor and saves the same destination. The
     // destination global receives the room's property callback.
     std::multimap<int, std::pair<unsigned, unsigned>> moves;
@@ -353,6 +448,7 @@ public:
           moves.emplace(key.second,
                         std::make_pair(unsigned(object), key.first));
     });
+    DenseSet<Operation *> bound;
     DenseMap<unsigned, unsigned> properties;
     DenseSet<Value> readers;
     auto elements = [&](Value base, Value result) {
@@ -442,7 +538,7 @@ public:
             // A dispatcher binds its action and object arguments to globals.
             auto fn = load->getParentOfType<func::FuncOp>();
             if (fn && fn.getNumArguments() >= 3 &&
-                load.getIndex() == fn.getArgument(0)) {
+                actionIndex(fn, load.getIndex(), id)) {
               // The actor and its parent share an action property. Require
               // the moving object to be a possible value of that actor.
               for (auto [key, mask] : callbacks[fn]) {
@@ -460,15 +556,23 @@ public:
                   }
                 }
               }
-              for (unsigned i : {1u, 2u}) {
-                auto destinations = saved.lookup(fn.getArgument(i));
-                for (auto &[global, slots] : substitutions[fn])
-                  if (!slots[0].empty() && !slots[1].empty())
-                    destinations.append(slots[i - 1]);
-                for (unsigned dest : destinations)
-                  if (dest != id && dest >= 16)
-                    emit(i == 1 ? "dispatch-direct" : "dispatch-indirect", id,
-                         dest, Object);
+              if (auto at = fn->getAttrOfType<IntegerAttr>("z.address");
+                  at && (global || base >= 0) && id >= 16) {
+                auto address = at.getInt();
+                emit("dispatch-routine", id, address, Routine);
+                if (global)
+                  emit("dispatch-routine-global", global.getVariable(), address,
+                       Routine);
+                else
+                  emit("dispatch-routine-table", base, address, Routine);
+                if (bound.insert(fn).second) {
+                  auto slots = objectSlots(fn);
+                  for (unsigned i : {0u, 1u})
+                    for (unsigned dest : slots[i])
+                      emit(i ? "dispatch-indirect-slot"
+                             : "dispatch-direct-slot",
+                           address, dest, Object);
+                }
               }
             }
             if (global)

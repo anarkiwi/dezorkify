@@ -239,6 +239,11 @@ pub(super) fn parser(
         }
         source.push_str(">>\n");
     }
+    let mut names = Actions::new(story, first, labels)?;
+    names.directions.clone_from(&directions);
+    for addr in (start..first).step_by(8) {
+        names.syntax(w(addr)? as u16, 0);
+    }
     let last = words.last()?;
     let mut next = last.address + 6 + last.data.len() as u32;
     for (addr, width) in syntax {
@@ -250,7 +255,9 @@ pub(super) fn parser(
         write!(source, "<CONSTANT SYN-{addr:X} <TABLE (PURE) {count}").unwrap();
         for i in 0..count {
             let entry = addr + 2 + i * width;
-            write!(source, " {}", w(entry)?).unwrap();
+            let action = w(entry)?;
+            names.syntax(action as u16, ((width - 2) / 4) as u8);
+            write!(source, " {action}").unwrap();
             for off in (2..width).step_by(4) {
                 let prep = w(entry + off)?;
                 write!(
@@ -264,7 +271,6 @@ pub(super) fn parser(
         }
         source.push_str(">>\n");
     }
-    let names = Actions::new(story, first, labels)?;
     for a in actions {
         write!(source, "<CONSTANT T{a:X} <TABLE (PURE)").unwrap();
         for i in (a..a + second - first).step_by(2) {
