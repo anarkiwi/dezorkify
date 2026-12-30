@@ -209,7 +209,8 @@ public:
   /// Match a single callback property on both parser objects and on a
   /// separate global together with its parent. Container callbacks on the
   /// parent of a parser object belong to a different phase.
-  int actionProperty(func::FuncOp fn, const Slots &slots) {
+  int actionProperty(func::FuncOp fn, const Slots &slots,
+                     SmallVectorImpl<unsigned> &receivers) {
     std::map<std::pair<unsigned, int>, unsigned> actors;
     std::set<int> properties;
     unsigned objects = 0;
@@ -262,8 +263,8 @@ public:
     int id = *properties.begin();
     for (auto [key, mask] : actors)
       if (key.second == id && mask == 3)
-        return id;
-    return 0;
+        receivers.push_back(key.first);
+    return receivers.empty() ? 0 : id;
   }
 
   void cell(unsigned key, Value value) {
@@ -627,10 +628,14 @@ public:
                   emit("dispatch-routine-table", base, address, Routine);
                 if (bound.insert(fn).second) {
                   auto slots = objectSlots(fn);
-                  if (int property = actionProperty(fn, slots);
-                      property > 0 && property <= lastProperty)
+                  SmallVector<unsigned, 1> receivers;
+                  if (int property = actionProperty(fn, slots, receivers);
+                      property > 0 && property <= lastProperty) {
                     emit("dispatch-action-property", address, property,
                          Property);
+                    for (unsigned actor : receivers)
+                      emit("dispatch-actor-slot", address, actor, Object);
+                  }
                   for (unsigned i : {0u, 1u})
                     for (unsigned dest : slots[i])
                       emit(i ? "dispatch-indirect-slot"

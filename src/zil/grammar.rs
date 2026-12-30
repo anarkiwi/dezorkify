@@ -84,6 +84,7 @@ impl Actions {
             .filter(|vars| vars.len() == 1)
             .and_then(|vars| vars.first().copied())
             .filter(|&v| v >= 16);
+        let mut winner = None;
         if let Some(v) = action_global {
             found.global_names.insert(v, "PRSA");
             if let Some(at) = found.types.dispatcher(table, v)
@@ -101,7 +102,7 @@ impl Actions {
                 && !found.global_names.contains_key(&actor)
                 && !found.global_names.contains_key(&room)
             {
-                found.global_names.insert(actor, "WINNER");
+                winner = Some(actor);
                 found.global_names.insert(room, "HERE");
                 self.player = Some(player);
                 self.property = Some(property);
@@ -121,6 +122,20 @@ impl Actions {
         self.property = self
             .property
             .filter(|&id| (1..=last).contains(&id) && !self.directions.contains(&(id as u8)));
+        if let Some(at) = self.perform
+            && let Some(actors) = found.types.actor_slots.get(&at)
+        {
+            winner = actors.first().copied().filter(|&actor| {
+                self.property.is_some()
+                    && actors.len() == 1
+                    && actor >= 16
+                    && winner.is_none_or(|other| actor == other)
+                    && !found.global_names.contains_key(&actor)
+            });
+        }
+        if let Some(actor) = winner {
+            found.global_names.insert(actor, "WINNER");
+        }
         self.global = action_global;
         found.actions = self;
     }

@@ -44,6 +44,7 @@ pub(super) struct Types {
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
     pub action_properties: BTreeMap<u32, BTreeSet<u16>>,
+    pub actor_slots: BTreeMap<u32, BTreeSet<u8>>,
     actors: BTreeMap<u8, [BTreeSet<u16>; 4]>,
     indexes: BTreeMap<(bool, u32), BTreeSet<u32>>,
     dispatchers: BTreeMap<u8, BTreeSet<u32>>,
@@ -148,6 +149,10 @@ impl Types {
                     let action = u8::try_from(*id).map_err(|_| "invalid dispatch variable")?;
                     let value = u16::try_from(*index).map_err(|_| "invalid actor binding")?;
                     result.actors.entry(action).or_default()[slot].insert(value);
+                }
+                "dispatch-actor-slot" => {
+                    let actor = u8::try_from(*index).map_err(|_| "invalid actor variable")?;
+                    result.actor_slots.entry(*id).or_default().insert(actor);
                 }
                 "dispatch-action-property" => {
                     let property = u16::try_from(*index).map_err(|_| "invalid action property")?;
@@ -605,11 +610,18 @@ mod tests {
             );
             let helper = routine(192, &[0xe0, 0x6f, 120, target, 1, 0xb0]);
             let apply = routine(240, &[0xe0, 0xbf, 1, 1, 0xb0]);
-            infer(&[dispatch, helper, apply]).action_properties
+            infer(&[dispatch, helper, apply])
         };
-        assert_eq!(properties(6, 6, 2), [(64, [6].into())].into());
-        assert!(properties(7, 6, 2).is_empty());
-        assert!(properties(6, 5, 2).is_empty());
-        assert!(properties(6, 6, 1).is_empty());
+        let roles = properties(6, 6, 2);
+        assert_eq!(roles.action_properties, [(64, [6].into())].into());
+        assert_eq!(roles.actor_slots, [(64, [20].into())].into());
+        for roles in [
+            properties(7, 6, 2),
+            properties(6, 5, 2),
+            properties(6, 6, 1),
+        ] {
+            assert!(roles.action_properties.is_empty());
+            assert!(roles.actor_slots.is_empty());
+        }
     }
 }
