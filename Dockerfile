@@ -14,6 +14,17 @@ RUN curl -fsSL --retry 3 -o zilf.tar.gz \
     && echo "7a758d76c164209e7e58101f4fb358a789b78b38f08a9be41db58f8fa8561d79  zilf.tar.gz" | sha256sum -c \
     && tar xzf zilf.tar.gz --strip-components=1 zilf-1.10.0-linux-x64/bin
 
+FROM zilf AS zil-fixtures
+ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 PATH=/zilf/bin:$PATH
+WORKDIR /opt/zil-fixtures
+COPY tests/fixtures/*.zil ./
+RUN --network=none set -e; set -- *.zil; n=0; start=$(date +%s); \
+    for f do \
+        n=$((n+1)); echo "[$n/$#] $f (+$(($(date +%s)-start))s)"; \
+        zilf "$f" --asm-options=-s,000000; \
+        test -s "${f%.zil}.z3"; \
+    done; rm -f *.zap
+
 FROM rust:slim-trixie AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends frotz inform6-compiler python3-venv && rm -rf /var/lib/apt/lists/*
 RUN rustup component add clippy llvm-tools-preview rustfmt && cargo install --locked cargo-llvm-cov
@@ -59,8 +70,11 @@ FROM manifests AS dependencies
 ENV CARGO_PROFILE_RELEASE_LTO=off
 RUN cargo clippy --locked --workspace --all-targets && cargo llvm-cov --release --locked --no-report
 
-FROM sources AS mlir
+FROM manifests AS mlir
 COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
+ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
+COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
+COPY . .
 RUN cargo clippy --locked --features mlir --test mlir -- -D warnings
 RUN cargo test --release --locked --features mlir --test mlir -- --include-ignored
 
@@ -89,6 +103,8 @@ COPY --from=measure /timing/report.json /archive.json
 
 FROM dependencies AS test
 COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
+ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
+COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
 COPY . .
 # Cargo goes by the time of a file, and those of the empty sources are later.
 RUN find . -name target -prune -o -name '*.rs' -exec touch {} + && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings

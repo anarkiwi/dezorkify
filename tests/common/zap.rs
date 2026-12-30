@@ -1,5 +1,7 @@
 //! Stories that go to ZAP and back through ZILF and ZAPF.
 #![allow(dead_code)]
+#[path = "../../src/cli/roundtrip/cache.rs"]
+mod cache;
 use dezorkify::{Config, Input, Machine, Op, Operand, Program, Routine, Stop, Story, Target};
 use std::{
     collections::BTreeMap,
@@ -11,8 +13,22 @@ pub const LAMP: &str = include_str!("../fixtures/lamp.in");
 
 /// Run a program of ZILF, which has to succeed.
 pub fn tool(name: &str, arguments: &[&str], dir: &Path) -> String {
+    let mut args = arguments.to_vec();
+    let cache = if name == "zilf" && args.len() == 1 && std::fs::read_dir(dir).unwrap().count() == 1
+    {
+        args.push("--asm-options=-s,000000");
+        cache::Entry::open(dir, &args, |_| true)
+    } else {
+        None
+    };
+    let log_path = dir.join("build.log");
+    if let Some(c) = &cache
+        && c.restore(dir).unwrap()
+    {
+        return std::fs::read_to_string(log_path).unwrap();
+    }
     let run = Command::new(name)
-        .args(arguments)
+        .args(args)
         .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
         .current_dir(dir)
         .output();
@@ -20,14 +36,24 @@ pub fn tool(name: &str, arguments: &[&str], dir: &Path) -> String {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let log = text(&run.stdout) + &text(&run.stderr);
     assert!(run.status.success() && !log.contains("error"), "{log}");
+    if let Some(c) = cache {
+        std::fs::write(log_path, &log).unwrap();
+        c.save(dir).unwrap();
+    }
     log
 }
 
 /// Compile a game of `tests/fixtures`.
 pub fn compile(name: &str) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
     let source = format!("{name}.zil");
     let from = Path::new("tests/fixtures").join(&source);
+    if let Some(root) = std::env::var_os("DEZORKIFY_ZIL_FIXTURES") {
+        let root = Path::new(&root);
+        if std::fs::read(root.join(&source)).ok() == Some(std::fs::read(&from).unwrap()) {
+            return std::fs::read(root.join(format!("{name}.z3"))).unwrap();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
     std::fs::copy(from, dir.path().join(&source)).unwrap();
     tool("zilf", &[&source], dir.path());
     let assembly = format!("{name}.zap");

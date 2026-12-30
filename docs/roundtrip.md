@@ -21,6 +21,16 @@ Source controls are provisional. A repository can contain source and a story fro
 
 Each run needs a new output directory outside the corpus. Workers process independent games. The default is one worker. Each ZILF invocation has a five-minute timeout. Use the same version of ZILF, input files, seeds and per-prompt budget for both runs.
 
+## Reusing ZILF builds
+
+Roundtrips cache successful builds under `.cache/zilf` in the working directory. Set `DEZORKIFY_ZILF_CACHE` to a private directory outside the corpus to share builds across worktrees or mounted containers. Set it to an empty string or use `--no-zilf-cache` to skip both lookup and storage. Remove the cache when idle to reclaim space. It can contain original story material.
+
+The key covers the ZILF and ZAPF executable contents, arguments (including release and serial), and compiler input names and contents. Controls include every file copied from the source directory. Recovery includes the generated ZIL and any supplied frequency table. Keep includes within that set. Disable caching for compile-time code that reads external files, environment settings or the clock.
+
+A hit restores verified build outputs and the compiler log into the new run directory. The CLI prints `ZILF cache hit` for that build. Decompilation, comparison and VM replay still run with the requested settings. Failed compilations and branch relaxation always run fresh. Quality-only runs skip the build cache.
+
+The test and MLIR Docker targets share a separate layer of fixed ZIL fixtures with serial `000000`. The layer depends on the pinned compiler and fixture sources. Local tests reuse the build cache for isolated ZIL inputs.
+
 ## Read the results
 
 `report.json` contains a corpus fingerprint, settings, per-game results, summary scores and regressions. For example, to inspect the first parser difference for Zork I, read `games.zork1.recovered.runs["commands:1"]` and compare the indicated stops in `zork1/archive/commands:1.jsonl` and `zork1/recovered/commands:1.jsonl`. Stop zero is startup. Stop one follows the first input line, which may answer a key prompt.
