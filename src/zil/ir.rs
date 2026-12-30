@@ -1,9 +1,11 @@
 //! Original-story identities and semantic links from the ZIL writer.
 mod code;
 mod dispatch;
+mod paths;
 mod syntax;
 pub use code::*;
 pub use dispatch::*;
+pub use paths::*;
 pub use syntax::*;
 
 use super::{Writer, planner};
@@ -56,6 +58,8 @@ pub struct Ir {
     pub exits: crate::idioms::Exits,
     pub syntax: Option<Syntax>,
     pub dispatch: Dispatch,
+    #[serde(skip_serializing_if = "EffectPaths::is_empty")]
+    pub effect_paths: EffectPaths,
     pub routines: Vec<Body>,
     pub synthetic: Vec<Span>,
 }
@@ -150,7 +154,8 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let ir = Ir {
-        schema: [1, 1],
+        schema: [1, 2],
+        effect_paths: paths::build(story.layout(), &builder, &dispatch),
         producer: env!("CARGO_PKG_VERSION"),
         revision: env!("DEZORKIFY_REVISION"),
         version: found.version,

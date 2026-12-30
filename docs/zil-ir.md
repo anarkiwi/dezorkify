@@ -21,7 +21,7 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Minor releases permit additional fields. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
@@ -36,6 +36,19 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 4. Start with the dispatcher's `entry`, then follow each stage's `continuation`. Both list possible next call PCs and exit PCs before another call. Use the instructions for branch conditions, loops and return values. Stages are stored in PC order. A source gives a candidate phase, the PC reading the target and an optional one-based argument if a helper receives the target. An empty source list preserves an unclassified call.
 5. Match action tests to `syntax.alternatives[].action`. Each row retains its verb, aliases, position within the original list, object constraints, prepositions, handler and preaction. `relocated_action` belongs to the generated build. New-parser rows can share a table declaration span. Missing syntax is null.
 6. Replay candidates on the original VM and verify the state transition. An earlier handler can consume a command without making the expected write.
+
+## Following a command to a write
+
+`effect_paths` shares call chains between commands. It is omitted when there are no known command or interpreter callback contexts. Context indices are local to one sidecar. Use routine IDs and instruction PCs for comparisons across builds.
+
+1. Choose a command in `syntax.alternatives`. Look up its action in `effect_paths.roots` and include applicable object roots. An action root names the original action number. An object root names the required receiver object and leaves the action null. Match `stage` and `read` to the selected dispatcher's stage PC and source read PC to distinguish actor, room, direct object, container, indirect object, preaction and default handlers. A receiver is a condition on that phase, so a direct object need not also be the actor.
+2. Follow the dispatcher's entry and continuations. Keep the stage's guards and check earlier handlers for exits that consume the command. A root's `context` indexes `effect_paths.contexts`. A stage that passes the handler as an argument starts at the helper.
+3. Find each site's instruction by the context's `routine` and site's `pc`. Sites cover calls, possible clobbers and writes outside the local frame. Read the instruction's `effects` to identify the operation. The site's `operands` gives known words in encoded order, including the target of a call. Null means unknown. A context's `arguments` lists supplied local values. Remaining locals start with their routine defaults. Constant comparisons can rule out an early return or a write. At a merge, constants survive only if all incoming states agree. Calls invalidate global values. Use `origin_paths` for correlated alternatives.
+4. Follow each `callees` index as a separate possibility. For `property_call`, check the receiver at `read` and the value of `property` against the original object field before following a candidate's `context`. A dynamic property may have changed. `unresolved: true` leaves the target set open even when the original fields suggest candidates. Missing edge lists are empty. A site with `redispatch: true` can call `dispatch.perform` again. Start a fresh dispatch with that site’s arguments and retain the outer guards.
+5. Retain the guards of each call site on the chain and the guards at the final effect, scoped to their respective frames. Site order is PC order. Use the instruction successors for execution order. Recursive edges can return to an existing context. Track visited contexts on the current path when tracing simple chains.
+6. Treat `callbacks` as independent entry points. Each identifies the registering instruction by `routine` and `pc` and a possible callback `context`. The interpreter decides whether to invoke it. Ordinary game-managed event tables may require additional evidence.
+
+A chain describes a candidate effect. Replay must still check the receiver, branch conditions, intervening writes and final state. Unresolved calls and unselected dispatchers can leave writes without a chain.
 
 ## Instruction semantics
 

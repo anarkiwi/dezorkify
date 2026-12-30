@@ -988,8 +988,13 @@ fn recovery_links_syntax_dispatch_and_guarded_writes() {
   <COND (<EQUAL? ,CURRENT 0> <FSET .OBJ ,OPENBIT>)
         (T <FCLEAR .OBJ ,OPENBIT>)>
   <RTRUE>>
-<ROUTINE UNLOCK-IT () <TELL "default unlock">>
-<ROUTINE LOCK-IT () <TELL "default lock">>"#,
+<ROUTINE UNLOCK-IT () <CHECK-IT 0>>
+<ROUTINE LOCK-IT () <CHECK-IT 1> <PERFORM 0 ,DOOR 0>>
+<ROUTINE CHECK-IT (ALLOW)
+  <COND (<ZERO? .ALLOW> <RFALSE>)>
+  <FSET ,DOOR ,OPENBIT>
+  <COND (<EQUAL? <RANDOM 2> 1> <CHECK-IT .ALLOW>)>
+  <RTRUE>>"#,
         3,
     );
     let story = Story::new(bytes).unwrap();
@@ -1053,10 +1058,29 @@ fn recovery_links_syntax_dispatch_and_guarded_writes() {
         .unwrap();
     assert_eq!(call.arguments[0].constant(), Some(door.object.id));
     let helper = routine(call.targets.as_ref().unwrap()[0]);
+    let paths = &ir.effect_paths;
+    let root = paths
+        .roots
+        .iter()
+        .find(|r| r.stage == direct.pc && r.receiver == Some(door.object.id))
+        .unwrap();
+    let interrupt = &paths.contexts[root.context];
+    assert_eq!(interrupt.routine, handler.id);
+    let invoke = interrupt
+        .sites
+        .iter()
+        .find(|s| !s.callees.is_empty())
+        .unwrap();
+    assert_eq!(invoke.operands[1], Some(door.object.id));
+    let change = &paths.contexts[invoke.callees[0]];
+    assert_eq!(change.routine, helper.id);
     let mut writes = vec![];
     for ins in &helper.instructions {
         if let [Effect::Attribute { object, value, .. }] = ins.effects.as_slice() {
             assert_eq!(*object, Operand::Variable(1));
+            let site = change.sites.iter().find(|s| s.pc == ins.insn.pc).unwrap();
+            assert_eq!(site.operands[0], Some(door.object.id));
+            assert_eq!(site.guards, ins.guards);
             let form = helper
                 .forms
                 .iter()
@@ -1070,6 +1094,46 @@ fn recovery_links_syntax_dispatch_and_guarded_writes() {
     assert_ne!(writes[0].0, writes[1].0);
     assert_eq!(writes[0].1.pc, writes[1].1.pc);
     assert_ne!(writes[0].1.when, writes[1].1.when);
+    let default = stage(Phase::Default);
+    for row in &syntax.alternatives {
+        let root = paths
+            .roots
+            .iter()
+            .find(|r| r.stage == default.pc && r.action == Some(row.action))
+            .unwrap();
+        let handler = &paths.contexts[root.context];
+        assert_eq!(Some(handler.routine), row.handler.address);
+        let invoke = handler
+            .sites
+            .iter()
+            .find(|s| !s.callees.is_empty())
+            .unwrap();
+        let check_id = invoke.callees[0];
+        let check = &paths.contexts[check_id];
+        let write = routine(check.routine)
+            .instructions
+            .iter()
+            .find(|i| {
+                matches!(
+                    i.effects.as_slice(),
+                    [Effect::Attribute { value: true, .. }]
+                )
+            })
+            .unwrap();
+        let allowed = row.aliases.iter().any(|word| word.text == "lock");
+        let nested = handler.sites.iter().find(|s| s.redispatch);
+        assert_eq!(nested.is_some(), allowed);
+        if let Some(site) = nested {
+            assert!(site.callees.is_empty());
+            assert_eq!(site.operands[1..], [Some(0), Some(door.object.id), Some(0)]);
+        }
+        assert_eq!(invoke.operands[1], Some(u16::from(allowed)));
+        assert_eq!(check.sites.iter().any(|s| s.pc == write.insn.pc), allowed);
+        assert_eq!(
+            check.sites.iter().any(|s| s.callees.contains(&check_id)),
+            allowed
+        );
+    }
     assert!(
         ir.routines
             .iter()
@@ -1140,4 +1204,121 @@ fn dispatch_uses_active_slots_and_reaches_both_handler_tables() {
             );
         }
     }
+}
+
+#[test]
+fn property_call_distinguishes_dispatch_from_a_guarded_event() {
+    let source = r#"<VERSION 3>
+<GLOBAL CURRENT 0>
+<GLOBAL DIRECT 0>
+<GLOBAL INDIRECT 0>
+<GLOBAL DONE 0>
+<SYNTAX FIX OBJECT = FIX-IT>
+<OBJECT LOCK (DESC "lock") (ACTION CHECK-LOCK)>
+<OBJECT KEY (DESC "key") (ACTION CHECK-KEY)>
+<ROUTINE GO () <PERFORM 0 ,LOCK ,KEY> <QUIT>>
+<ROUTINE PERFORM (N A B)
+  <SETG CURRENT .N> <SETG DIRECT .A> <SETG INDIRECT .B>
+  <COND (<APPLY <GETP .A ,P?ACTION>> <RTRUE>)>
+  <APPLY <GET ,ACTIONS .N>>>
+<ROUTINE FIX-IT () <NOTIFY ,DIRECT 2>>
+<ROUTINE NOTIFY (OBJ EVENT) <APPLY <GETP .OBJ ,P?ACTION> .EVENT>>
+<ROUTINE CHECK-LOCK ("OPT" EVENT)
+  <COND (<EQUAL? .EVENT 2> <SETG DONE 1>)>
+  <RFALSE>>
+<ROUTINE CHECK-KEY () <RFALSE>>"#;
+    let story = Story::new(compile(source, 3)).unwrap();
+    let ir = dezorkify::recover_zil(&story, Default::default())
+        .unwrap()
+        .ir;
+    let lock = ir
+        .objects
+        .iter()
+        .find(|e| e.object.name == "lock")
+        .unwrap()
+        .object
+        .id;
+    let g = &ir.effect_paths;
+    let direct = &g.contexts[g
+        .roots
+        .iter()
+        .find(|r| r.receiver == Some(lock))
+        .unwrap()
+        .context];
+    let fix = &g.contexts[g.roots.iter().find(|r| r.action.is_some()).unwrap().context];
+    let notify = &g.contexts[fix.sites[0].callees[0]];
+    assert_eq!(notify.arguments, [None, Some(2)]);
+    let site = &notify.sites[0];
+    assert!(!site.unresolved);
+    let property = site.property_call.as_ref().unwrap();
+    assert_eq!(property.candidates.len(), 1);
+    let event = &g.contexts[property
+        .candidates
+        .iter()
+        .find(|c| c.receiver == lock)
+        .unwrap()
+        .context];
+    assert_eq!(direct.routine, event.routine);
+    assert!(direct.sites.is_empty());
+    assert_eq!(event.arguments, [Some(2)]);
+    assert_eq!(event.sites.len(), 1);
+    assert_eq!(event.sites[0].guards.len(), 1);
+    assert_eq!(event.sites[0].operands[1], Some(1));
+}
+
+#[test]
+fn timer_effect_has_a_callback_root() {
+    let story = Story::new(play::compile("keys", 5)).unwrap();
+    let ir = dezorkify::recover_zil(&story, Default::default())
+        .unwrap()
+        .ir;
+    let g = &ir.effect_paths;
+    let root = g
+        .callbacks
+        .iter()
+        .find(|c| {
+            ir.routines
+                .iter()
+                .find(|b| b.id == c.routine)
+                .unwrap()
+                .instructions
+                .iter()
+                .any(|i| i.insn.pc == c.pc && i.insn.op == dezorkify::Op::ReadChar)
+        })
+        .unwrap();
+    assert!(g.roots.is_empty());
+    let tick = &g.contexts[root.context];
+    assert!(tick.sites.iter().any(|s| s.operands == [Some(17)]));
+}
+
+#[test]
+fn effect_calls_forget_conflicting_and_clobbered_inputs() {
+    let story = Story::new(compile(
+        r#"<VERSION 5>
+<GLOBAL SAVED 0>
+<GLOBAL TICKS 0>
+<ROUTINE GO () <INPUT 1 1 ,TIMER> <QUIT>>
+<ROUTINE TIMER ("AUX" X Y)
+  <SETG SAVED 3>
+  <COND (<EQUAL? ,TICKS 1> <SET X 2> <SET Y 7>)
+        (T <SET X 4> <SET Y 7>)>
+  <UPDATE>
+  <REPORT .X .Y ,SAVED>>
+<ROUTINE UPDATE () <COND (<ZERO? ,TICKS> <SETG SAVED 5>) (T <SETG SAVED 6>)>>
+<ROUTINE REPORT (A B C) <SETG TICKS .B> <RTRUE>>"#,
+        5,
+    ))
+    .unwrap();
+    let ir = dezorkify::recover_zil(&story, Default::default())
+        .unwrap()
+        .ir;
+    let g = &ir.effect_paths;
+    let timer = &g.contexts[g.callbacks[0].context];
+    assert_eq!(
+        timer.sites.iter().filter(|s| !s.callees.is_empty()).count(),
+        2
+    );
+    let report = &g.contexts[timer.sites.last().unwrap().callees[0]];
+    assert_eq!(report.arguments, [None, Some(7), None]);
+    assert_eq!(report.sites[0].operands[1], Some(7));
 }
