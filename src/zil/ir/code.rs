@@ -21,17 +21,28 @@ pub enum Producer {
     Cell(u32),
 }
 
-fn producers(values: &flow::Origins) -> Vec<Producer> {
+fn producer(origin: flow::Origin) -> Producer {
     use flow::Origin::*;
-    values
-        .iter()
-        .map(|&origin| match origin {
-            Constant(n) => Producer::Constant(n),
-            Variable(n) => Producer::Variable(n),
-            Result(pc) => Producer::Result(pc),
-            Cell(at) => Producer::Cell(at),
-        })
-        .collect()
+    match origin {
+        Constant(n) => Producer::Constant(n),
+        Variable(n) => Producer::Variable(n),
+        Result(pc) => Producer::Result(pc),
+        Cell(at) => Producer::Cell(at),
+    }
+}
+
+fn producers(values: &flow::Origins) -> Vec<Producer> {
+    values.iter().copied().map(producer).collect()
+}
+
+/// Operand origins along one incoming edge. Null members are unknown.
+/// The edge (incoming, join) identifies the entire row of operands.
+#[derive(Clone, Debug, Serialize)]
+pub struct OriginPath {
+    pub join: u32,
+    pub incoming: u32,
+    pub guards: Vec<Guard>,
+    pub origins: Vec<Option<Producer>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -103,6 +114,8 @@ pub struct Instruction {
     pub guards: Vec<Guard>,
     /// One candidate set per operand, in evaluation order.
     pub origins: Vec<Vec<Producer>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub origin_paths: Vec<OriginPath>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<Call>,
     /// Unconditional return, including an implicit pop of variable zero.
@@ -172,6 +185,7 @@ fn instruction(
         join: vec![],
         guards: vec![],
         origins,
+        origin_paths: vec![],
         call,
         returns,
         return_origins: flow
@@ -280,7 +294,7 @@ fn guards(code: &mut [Instruction], graph: &[Vec<u32>]) {
             incoming[index(to)].push(from);
         }
     }
-    for (child, parent) in tree {
+    for &(child, parent) in &tree {
         let insn = &code[parent].insn;
         let mut guards = code[parent].guards.clone();
         if let Some(branch) = insn.branch {
@@ -300,13 +314,98 @@ fn guards(code: &mut [Instruction], graph: &[Vec<u32>]) {
         }
         code[child].guards = guards;
     }
-    for (i, mut predecessors) in incoming.into_iter().enumerate() {
+    for (i, predecessors) in incoming.iter_mut().enumerate() {
         if predecessors.len() > 1 || (!predecessors.is_empty() && code[i].insn.pc == graph[0][0]) {
             predecessors.sort_unstable();
             code[i].join = predecessors
-                .into_iter()
-                .map(|from| code[from].insn.pc)
+                .iter()
+                .map(|&from| code[from].insn.pc)
                 .collect();
+        }
+    }
+    for (join, fork) in tree {
+        let subtree = first[join]..first[join] + size[join];
+        if incoming[join].len() > 1 && incoming[join].iter().all(|&i| !subtree.contains(&first[i]))
+        {
+            paths(code, &incoming, join, fork);
+        }
+    }
+}
+
+fn step(state: &mut flow::State, line: &Instruction) -> Vec<flow::Origins> {
+    let clobber = line.effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::MayClobber | Effect::Table { value: Some(_), .. }
+        )
+    });
+    state.step(&line.insn, clobber)
+}
+
+/// Replay each arm from the immediate dominator to the merge. A prior
+/// merge inside an arm would require more than one path per incoming edge.
+fn paths(code: &mut [Instruction], incoming: &[Vec<usize>], join: usize, fork: usize) {
+    let mut arms = vec![];
+    for &from in &incoming[join] {
+        let mut arm = vec![];
+        let mut at = from;
+        while at != fork {
+            let [prev] = incoming[at][..] else { return };
+            arm.push(at);
+            at = prev;
+        }
+        let mut state = flow::State::default();
+        for &i in arm.iter().rev() {
+            step(&mut state, &code[i]);
+        }
+        let insn = code[from].insn;
+        let mut guards = code[from].guards.clone();
+        let dest = code[join].insn.pc;
+        if let Some(b) = insn.branch
+            && b.to != Target::Address(insn.next)
+        {
+            guards.push(Guard {
+                pc: insn.pc,
+                when: b.when == (b.to == Target::Address(dest)),
+            });
+        }
+        arms.push((
+            state,
+            OriginPath {
+                join: dest,
+                incoming: insn.pc,
+                guards,
+                origins: vec![],
+            },
+        ));
+    }
+    let mut at = join;
+    while arms.iter().skip(1).any(|(state, _)| state != &arms[0].0) {
+        let line = &code[at];
+        for (state, path) in &mut arms {
+            path.origins = step(state, line)
+                .into_iter()
+                .zip(&line.origins)
+                .map(|(set, flat)| {
+                    let mut values = set.into_iter();
+                    let origin = producer(values.next()?);
+                    (values.next().is_none() && flat.contains(&origin)).then_some(origin)
+                })
+                .collect();
+        }
+        if arms
+            .iter()
+            .skip(1)
+            .any(|(_, path)| path.origins != arms[0].1.origins)
+        {
+            code[at].origin_paths = arms.iter().map(|(_, path)| path.clone()).collect();
+        }
+        let [next] = code[at].successors[..] else {
+            break;
+        };
+        at = code.binary_search_by_key(&next, |i| i.insn.pc).unwrap();
+        if !code[at].join.is_empty() {
+            break;
         }
     }
 }
@@ -390,12 +489,108 @@ mod tests {
             0x0d, 20, 3, 0xb1,
         ]);
         assert_eq!(code[1].join, [64, 69]);
+        assert!(code[1].origin_paths.is_empty());
         assert_eq!(code[1].guards, [guard(64, false)]);
         assert_eq!(
             code[4].guards,
             [guard(64, false), guard(69, false), guard(73, false)]
         );
         assert_eq!(code[5].guards, [guard(64, false), guard(69, false)]);
+    }
+
+    #[test]
+    fn diamond_keeps_stack_pairs_in_pop_order_across_jumps() {
+        use Producer::{Constant, Variable};
+        let code = recover(&[
+            0x41, 16, 5, 0x4b, // unless G0 is 5, jump to 77
+            0xe8, 0x7f, 9, 0xe8, 0x7f, 2, // push 9, 2
+            0x8c, 0, 8, // jump to 83
+            0xe8, 0xbf, 16, 0xe8, 0x7f, 4, // push G0, 4
+            0x8c, 0, 2, // join and jump
+            0x6e, 0, 0, 0xb0, // insert_obj stack stack
+        ]);
+        let line = &code[7];
+        assert!(line.guards.is_empty());
+        assert_eq!(
+            line.origins,
+            [
+                vec![Constant(2), Constant(4)],
+                vec![Constant(9), Variable(16)]
+            ]
+        );
+        let [yes, no] = &line.origin_paths[..] else {
+            panic!("{line:?}")
+        };
+        assert_eq!(
+            (yes.join, yes.incoming, no.join, no.incoming),
+            (83, 74, 83, 80)
+        );
+        assert_eq!(yes.guards, [guard(64, true)]);
+        assert_eq!(no.guards, [guard(64, false)]);
+        assert_eq!(yes.origins, [Some(Constant(2)), Some(Constant(9))]);
+        assert_eq!(no.origins, [Some(Constant(4)), Some(Variable(16))]);
+    }
+
+    #[test]
+    fn conditional_parent_has_one_guard_per_push_after_a_call() {
+        let code = recover(&[
+            0xe0, 0x5f, 64, 1, 18, // call 128(1) -> G2
+            0x41, 16, 5, 0x48, // unless G0 is 5, jump to 79
+            0xe8, 0x7f, 9, // push 9
+            0x8c, 0, 5, // jump to 82
+            0xe8, 0xbf, 16, // push G0
+            0x2e, 2, 0, 0xb0, // insert_obj 2 stack
+        ]);
+        let [yes, no] = &code[5].origin_paths[..] else {
+            panic!("{code:?}")
+        };
+        assert_eq!(yes.guards, [guard(69, true)]);
+        assert_eq!(no.guards, [guard(69, false)]);
+        assert_eq!(yes.origins[1], Some(Producer::Constant(9)));
+        assert_eq!(no.origins[1], Some(Producer::Variable(16)));
+    }
+
+    #[test]
+    fn call_clobbers_the_global_but_produces_a_stack_value() {
+        use Producer::{Constant, Result, Variable};
+        let code = recover(&[
+            0xa0, 18, 0xcd, // jz G2 to 78
+            0x0d, 17, 3, // store G1 3
+            0xe0, 0x5f, 64, 7, 0, // call 128(7) -> stack
+            0x8c, 0, 5, // jump to 81
+            0xe8, 0x7f, 8, // push 8
+            0x6e, 0, 17, 0xb0, // insert_obj stack G1
+        ]);
+        let line = &code[5];
+        let [call, literal] = &line.origin_paths[..] else {
+            panic!("{line:?}")
+        };
+        assert_eq!(call.origins, [Some(Result(70)), None]);
+        assert_eq!(literal.origins, [Some(Constant(8)), Some(Variable(17))]);
+        let json = serde_json::to_value(&code).unwrap();
+        assert!(json[0].get("origin_paths").is_none());
+        assert_eq!(
+            json[5]["origin_paths"][0]["origins"],
+            serde_json::json!([{"result":70},null])
+        );
+    }
+
+    #[test]
+    fn direct_branch_to_join_and_indirect_write() {
+        let code = recover(&[
+            0xa0, 18, 0xc8, // jz G2 to 73
+            0x0d, 17, 3, // store G1 3
+            0x4d, 19, 7, // store (G3) 7
+            0x4e, 17, 1, 0xb0, // insert_obj G1 1
+        ]);
+        let [direct, write] = &code[3].origin_paths[..] else {
+            panic!("{code:?}")
+        };
+        assert_eq!(direct.guards, [guard(64, true)]);
+        assert_eq!(write.guards, [guard(64, false)]);
+        assert_eq!(direct.origins[0], Some(Producer::Variable(17)));
+        assert_eq!(write.origins[0], None);
+        assert_eq!(write.origins[1], Some(Producer::Constant(1)));
     }
 
     #[test]

@@ -23,8 +23,9 @@ pub type Origins = BTreeSet<Origin>;
 /// The values and the past of all runs that come to an instruction.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
-    /// Those that are not here still hold `Origin::Variable`.
+    /// Absent variables still hold `Origin::Variable` unless invalidated.
     variables: BTreeMap<u8, Origins>,
+    unknown_from: Option<u8>,
     stack: Vec<Origins>,
     /// The branches that all runs have taken in the same way, without those that are decided.
     pub taken: BTreeSet<(u32, bool)>,
@@ -42,8 +43,11 @@ impl State {
     }
 
     pub fn get(&self, variable: u8) -> Origins {
-        let known = self.variables.get(&variable).cloned();
-        known.unwrap_or_else(|| Origins::from([Origin::Variable(variable)]))
+        match self.variables.get(&variable) {
+            Some(known) => known.clone(),
+            None if self.unknown_from.is_some_and(|first| variable >= first) => Origins::new(),
+            None => Origins::from([Origin::Variable(variable)]),
+        }
     }
 
     fn set(&mut self, variable: u8, origins: Origins) {
@@ -74,6 +78,29 @@ impl State {
         let operands = self.operands(insn);
         apply(insn, &operands, &mut self);
         (operands, self)
+    }
+
+    /// Follow a single path, forgetting aliases instead of accumulating candidates.
+    pub fn step(&mut self, insn: &Insn, clobber: bool) -> Vec<Origins> {
+        let operands = self.operands(insn);
+        let indirect = (matches!(
+            insn.op,
+            Op::Store | Op::Inc | Op::IncChk | Op::Dec | Op::DecChk
+        ) || (insn.op == Op::Pull && insn.store.is_none()))
+            && insn.operands()[0].constant().is_none();
+        if indirect {
+            self.variables.clear();
+            self.unknown_from = Some(0);
+            self.stack.clear();
+        } else if clobber {
+            self.variables.retain(|&n, _| n < GLOBAL);
+            self.unknown_from.get_or_insert(GLOBAL);
+        }
+        if insn.op == Op::PopStack && operands.len() == 1 {
+            self.stack.clear();
+        }
+        apply(insn, &operands, self);
+        operands
     }
 
     /// Also allow what another state allows. Returns whether that changes anything.
