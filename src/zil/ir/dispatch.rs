@@ -295,6 +295,7 @@ pub(super) fn build(
             entry: Continuation::default(),
             stages: Vec::new(),
         };
+        dispatcher.actor.extend(slots("dispatch-actor-slot"));
         dispatcher.stages(body, syntax);
         candidates.push(dispatcher);
     }

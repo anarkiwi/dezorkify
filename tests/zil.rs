@@ -743,14 +743,14 @@ fn parser_object_arguments_keep_distinct_globals() {
     assert_eq!(zap::play(&compile(&source, 3), ""), "coin to box");
 }
 
-#[test]
-fn action_fields_name_only_unshared_callbacks_without_a_player_binding() {
-    let bytes = compile(
+fn actor_dispatch(extra: &str) -> dezorkify::zil_ir::Recovery {
+    let source = format!(
         r#"<VERSION 3>
 <GLOBAL CURRENT 0>
 <GLOBAL DIRECT 0>
 <GLOBAL INDIRECT 0>
-<GLOBAL ACTOR PERSON>
+<GLOBAL ACTOR 0>
+<GLOBAL ALT-ACTOR PERSON>
 <SYNTAX OFFER OBJECT TO OBJECT = GIVE>
 <OBJECT HALL (ACTION COMMON-F)>
 <OBJECT PERSON (IN HALL) (ACTION COMMON-F)>
@@ -759,26 +759,62 @@ fn action_fields_name_only_unshared_callbacks_without_a_player_binding() {
 <OBJECT OTHER (ACTION GIVE)>
 <OBJECT EMPTY (ACTION 0)>
 <OBJECT INVALID (ACTION 1)>
-<ROUTINE GO () <PERFORM 0 ,COIN ,BOX> <QUIT>>
+<ROUTINE GO () <SETG ACTOR ,PERSON> <PERFORM 0 ,COIN ,BOX> <QUIT>>
 <ROUTINE PERFORM (N A B)
   <SETG CURRENT .N>
   <SETG DIRECT .A>
   <SETG INDIRECT .B>
   <APPLY <GETP ,ACTOR ,P?ACTION>>
   <APPLY <GETP <LOC ,ACTOR> ,P?ACTION>>
+  {extra}
   <APPLY <GETP .A ,P?ACTION>>
   <APPLY <GETP .B ,P?ACTION>>
   <APPLY <GET ,ACTIONS .N>>>
 <ROUTINE COMMON-F () <TELL "common ">>
 <ROUTINE COIN-F () <TELL "coin ">>
 <ROUTINE BOX-F () <TELL "box ">>
-<ROUTINE GIVE () <TELL "give">>"#,
-        3,
+<ROUTINE GIVE () <TELL "give">>"#
     );
-    let story = Story::new(bytes).unwrap();
-    let result = dezorkify::recover_zil(&story, Default::default()).unwrap();
+    let story = Story::new(compile(&source, 3)).unwrap();
+    dezorkify::recover_zil(&story, Default::default()).unwrap()
+}
+
+#[test]
+fn ambiguous_actors_preserve_the_action_property() {
+    let result = actor_dispatch(
+        "<APPLY <GETP ,ALT-ACTOR ,P?ACTION>> <APPLY <GETP <LOC ,ALT-ACTOR> ,P?ACTION>>",
+    );
+    assert!(!result.text.contains("WINNER"));
+    assert!(result.text.contains("(ACTION V-OFFER)"));
+    let dispatch = &result.ir.dispatch.candidates[0];
+    assert_eq!(dispatch.actor.len(), 2);
+    for &actor in &dispatch.actor {
+        let global = &result.ir.globals[usize::from(actor - 16)];
+        assert_eq!(global.name, format!("G{}", global.slot));
+    }
+}
+
+#[test]
+fn action_fields_name_only_unshared_callbacks_without_a_player_binding() {
+    let result = actor_dispatch("");
     let types = &result.metrics["types"];
     assert!(types["player"].is_null());
+    assert!(!result.text.contains("<GLOBAL HERE "));
+    let winner = result
+        .ir
+        .globals
+        .iter()
+        .find(|g| g.name == "WINNER")
+        .unwrap();
+    assert_eq!(result.ir.dispatch.candidates[0].actor, [winner.variable]);
+    assert_eq!(
+        types["named_globals"][winner.variable.to_string()],
+        "WINNER"
+    );
+    assert!(result.text[winner.span.clone().unwrap()].starts_with("<GLOBAL WINNER "));
+    assert!(result.text.contains("<SETG WINNER "));
+    assert!(result.text.contains("<GETP ,WINNER ,P?ACTION>"));
+    assert!(result.text.contains("<GETP <LOC ,WINNER> ,P?ACTION>"));
     assert_eq!(types["named_callbacks"], 2);
     assert_eq!(types["unresolved_callbacks"], 1);
     let property = result
