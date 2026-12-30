@@ -23,10 +23,10 @@ ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
 ENV PATH=/venv/bin:/opt/zilf/bin:$PATH
 WORKDIR /src
 COPY pyproject.toml ./
-COPY tests/stories.toml tests/
+COPY tests/stories.toml tests/dispatch.toml tests/
 RUN python3 -m venv /venv && python3 -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
 print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" >/requirements.txt \
-    && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml
+    && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml && fixturecache fetch tests/dispatch.toml
 
 FROM tools AS llvm-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \

@@ -1095,3 +1095,49 @@ fn recovery_links_syntax_dispatch_and_guarded_writes() {
     assert!(!run("./input").status.success());
     assert_eq!(fs::read(input).unwrap(), story.bytes());
 }
+
+#[test]
+#[ignore = "requires pinned stories and MLIR"]
+fn dispatch_uses_active_slots_and_reaches_both_handler_tables() {
+    use dezorkify::zil_ir::Phase;
+    for (id, routine, action, direct, indirect, actor) in [
+        ("deadline", 0x5182, 193, 191, 192, 184),
+        ("suspect", 0x6df8, 242, 240, 241, 234),
+        ("zork3", 0x4cba, 188, 186, 187, 179),
+    ] {
+        let story =
+            Story::new(fs::read(play::cached_from("tests/dispatch.toml", id)).unwrap()).unwrap();
+        let ir = dezorkify::recover_zil(&story, Default::default())
+            .unwrap()
+            .ir;
+        assert_eq!(ir.dispatch.perform, Some(routine), "{id}");
+        let candidate = ir
+            .dispatch
+            .candidates
+            .iter()
+            .find(|c| c.routine == routine)
+            .unwrap();
+        assert_eq!(candidate.action, [action]);
+        assert_eq!(candidate.direct, [direct]);
+        assert_eq!(candidate.indirect, [indirect]);
+        assert_eq!(candidate.actor, [actor]);
+        assert!(candidate.room.is_empty());
+        for phase in [
+            Phase::Actor,
+            Phase::Room,
+            Phase::Preaction,
+            Phase::Direct,
+            Phase::Indirect,
+            Phase::Default,
+        ] {
+            assert!(
+                candidate
+                    .stages
+                    .iter()
+                    .flat_map(|s| &s.sources)
+                    .any(|h| h.phase == phase),
+                "{id} {phase:?}"
+            );
+        }
+    }
+}

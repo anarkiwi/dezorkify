@@ -42,7 +42,7 @@ using Slots = std::array<SmallVector<unsigned, 1>, 2>;
 struct Sources {
   BlockArgument formal;
   std::set<unsigned> globals;
-  std::set<Operation *> calls;
+  std::set<Operation *> substitutions;
   Value parentOf;
   bool simple = true;
 
@@ -58,8 +58,9 @@ struct Sources {
           globals.insert(read.getVariable());
         continue;
       }
-      if (auto call = v.getDefiningOp<func::CallOp>()) {
-        calls.insert(call);
+      if (auto *def = v.getDefiningOp();
+          isa_and_nonnull<func::CallOp, z::Loadw>(def)) {
+        substitutions.insert(def);
         continue;
       }
       if (auto parent = v.getDefiningOp<z::Parent>()) {
@@ -99,7 +100,17 @@ struct Sources {
 static bool actionIndex(func::FuncOp fn, Value index, unsigned action) {
   Sources sources;
   return sources.trace(index, action) && sources.formal == fn.getArgument(0) &&
-         sources.globals.empty() && sources.calls.empty() && !sources.parentOf;
+         sources.globals.empty() && sources.substitutions.empty() &&
+         !sources.parentOf;
+}
+
+// A saved global is active at a use if the binding dominates the use
+// and the saved value is restored after the binding.
+static bool scopedBinding(z::Set set, z::Set restore, DominanceInfo &dom) {
+  auto read = restore.getValue().getDefiningOp<z::Get>();
+  return read && read.getVariable() == set.getVariable() &&
+         restore.getVariable() == set.getVariable() &&
+         dom.dominates(read.getOperation(), set) && dom.dominates(set, restore);
 }
 
 static Slots objectSlots(func::FuncOp fn) {
@@ -134,16 +145,15 @@ static Slots objectSlots(func::FuncOp fn) {
     // substitutions need a saved value spanning the binding and its restore.
     if (!(sources.simple && sources.globals.size() == 1) &&
         !llvm::any_of(restores[set.getVariable()], [&](z::Set restore) {
-          return dominance.dominates(restore.getValue().getDefiningOp(), set) &&
-                 dominance.dominates(set, restore);
+          return scopedBinding(set, restore, dominance);
         }))
       return;
     candidates[slot].push_back({set, std::move(sources)});
   });
   for (auto &[direct, a] : candidates[0])
     for (auto &[indirect, b] : candidates[1])
-      if (a.globals == b.globals && a.calls == b.calls && !a.parentOf &&
-          (!b.parentOf || b.parentOf == direct.getValue())) {
+      if (a.globals == b.globals && a.substitutions == b.substitutions &&
+          !a.parentOf && (!b.parentOf || b.parentOf == direct.getValue())) {
         slots[0].push_back(direct.getVariable());
         slots[1].push_back(indirect.getVariable());
       }
@@ -616,7 +626,9 @@ public:
             c && c->hasAttr("z.operand"))
           emit("induction-base", uint16_t(c.value()), 0, Table);
     }
-    DenseMap<Value, SmallVector<unsigned, 1>> saved;
+    DenseMap<Value, SmallVector<z::Set, 1>> saved;
+    DominanceInfo dominance;
+    DenseMap<std::pair<Operation *, unsigned>, SmallVector<z::Set, 1>> restores;
     DenseSet<std::pair<unsigned, unsigned>> assignments;
     DenseMap<Operation *, std::map<std::pair<unsigned, int>, unsigned>>
         callbacks;
@@ -634,8 +646,12 @@ public:
             parent ? 2 : 1;
     });
     module.walk([&](z::Set set) {
+      if (auto read = set.getValue().getDefiningOp<z::Get>();
+          read && read.getVariable() == set.getVariable())
+        restores[{set->getParentOfType<func::FuncOp>(), set.getVariable()}]
+            .push_back(set);
       if (!matchPattern(set.getValue(), m_Constant()))
-        saved[set.getValue()].push_back(set.getVariable());
+        saved[set.getValue()].push_back(set);
       else if (int object = literal(set.getValue()); object > 0)
         assignments.insert({set.getVariable(), unsigned(object)});
     });
@@ -652,7 +668,9 @@ public:
       if (calls == callbacks.end())
         return;
       for (auto [key, mask] : calls->second)
-        if ((mask & 1) && llvm::is_contained(dest->second, key.first))
+        if ((mask & 1) && llvm::any_of(dest->second, [&](z::Set set) {
+              return set.getVariable() == key.first;
+            }))
           moves.emplace(key.second,
                         std::make_pair(unsigned(object), key.first));
     });
@@ -742,9 +760,29 @@ public:
         if (found != saved.end()) {
           auto global = load.getBase().getDefiningOp<z::Get>();
           int base = literal(load.getBase());
-          for (auto id : found->second) {
+          auto fn = load->getParentOfType<func::FuncOp>();
+          SmallVector<z::Set, 1> active;
+          // History slots can receive the same argument on a conditional path.
+          if (fn && found->second.size() > 1)
+            for (z::Set set : found->second) {
+              if (!dominance.dominates(set, load))
+                continue;
+              if (llvm::any_of(
+                      restores[{fn, set.getVariable()}], [&](z::Set restore) {
+                        return scopedBinding(set, restore, dominance) &&
+                               !dominance.dominates(restore, load);
+                      }))
+                active.push_back(set);
+            }
+          for (z::Set set : found->second) {
+            unsigned id = set.getVariable();
+            if (global)
+              emit("dispatch-global", global.getVariable(), id, Table);
+            else if (base >= 0)
+              emit("dispatch-table", base, id, Table);
+            if (!active.empty() && !llvm::is_contained(active, set))
+              continue;
             // A dispatcher binds its action and object arguments to globals.
-            auto fn = load->getParentOfType<func::FuncOp>();
             if (fn && fn.getNumArguments() >= 3 &&
                 actionIndex(fn, load.getIndex(), id)) {
               // The actor and its parent share an action property. Require
@@ -791,10 +829,6 @@ public:
                 }
               }
             }
-            if (global)
-              emit("dispatch-global", global.getVariable(), id, Table);
-            else if (base >= 0)
-              emit("dispatch-table", base, id, Table);
           }
         }
       }
