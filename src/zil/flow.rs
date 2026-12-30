@@ -787,8 +787,7 @@ pub(super) fn measure(
                     no: None,
                 });
                 if g.stack_selector && !last {
-                    // ZILF elides an unused POP unless CLEAN-STACK? is set.
-                    tree.blocks[yes].push(Stmt::Form("<ZERO? <POP>>".into()));
+                    tree.blocks[yes].push(Stmt::Form(super::DISCARD_TOP.into()));
                 }
                 tree.blocks[yes].push(Stmt::Form(format!("<RETURN 0 .JOIN-{j}>")));
                 m.decisions += 1;

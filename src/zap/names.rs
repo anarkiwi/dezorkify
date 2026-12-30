@@ -1,7 +1,7 @@
 //! The names of opcodes in ZAP, from the manual of ZAPF.
 
 /// The names of the Standard with those of ZAP, in order.
-const NAMES: [(&str, &str); 117] = [
+const NAMES: [(&str, &str); 118] = [
     ("add", "ADD"),
     ("and", "BAND"),
     ("aread", "READ"),
@@ -103,6 +103,7 @@ const NAMES: [(&str, &str); 117] = [
     ("set_font", "FONT"),
     ("set_margins", "MARGIN"),
     ("set_text_style", "HLIGHT"),
+    ("set_true_colour", "TCOLOR"),
     ("set_window", "SCREEN"),
     ("show_status", "USL"),
     ("sound_effect", "SOUND"),

@@ -1,6 +1,8 @@
 //! Decompile, compile and replay games written for these tests.
 #[path = "common/make.rs"]
 mod make;
+#[path = "common/play.rs"]
+mod play;
 #[path = "common/world.rs"]
 mod world;
 #[path = "common/zap.rs"]
@@ -573,6 +575,120 @@ fn extra_call_arguments_preserve_side_effects_and_count() {
     .story();
     assert_eq!(zap::play(&bytes, ""), "11010");
     assert_eq!(zap::play(&rebuild(&bytes, 5), ""), "11010");
+}
+
+#[test]
+#[ignore = "requires pinned Praxix, ZILF and ZAPF"]
+fn praxix_indirect_variables() {
+    let original = fs::read(play::cached("praxix")).unwrap();
+    let commands = "indirect\nquit\n";
+    let expected = zap::play(&original, commands);
+    assert!(expected.contains("Passed."));
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let serial = std::str::from_utf8(&story.bytes()[18..24]).unwrap();
+    fs::write(dir.path().join("game.zil"), source).unwrap();
+    zap::tool(
+        "zilf",
+        &["game.zil", &format!("--asm-options=-s,{serial}")],
+        dir.path(),
+    );
+    let rebuilt = fs::read(dir.path().join("game.z5")).unwrap();
+    assert_eq!(zap::play(&rebuilt, commands), expected);
+}
+
+#[test]
+fn indirect_pull_reads_the_selector_before_popping_the_value() {
+    for version in [3, 4, 5, 8] {
+        let call = if version == 3 { "call" } else { "call_vs" };
+        let discard = if version <= 4 {
+            format!("push 6\npop\n{call} @effect -> sp\npop")
+        } else {
+            String::new()
+        };
+        let bytes = world::World {
+            version,
+            code: format!(
+                "go(0)
+                {call} @run 2 0 -> g16
+                quit
+                run(2)
+                push 8
+                push 9
+                push 4
+                pull l2
+                {discard}
+                print_num sp
+                print_num sp
+                push 7
+                pull l1
+                print_num l2
+                push 5
+                push 1
+                jz l2 ?rfalse
+                pull sp
+                print_num l1
+                rtrue
+                effect(0)
+                print_num 3
+                rtrue"
+            ),
+            texts: vec![],
+            objects: vec![(0, vec![])],
+            words: vec![("test", vec![0; 3])],
+        }
+        .story();
+        for game in [&bytes, &rebuild(&bytes, version)] {
+            assert_eq!(
+                zap::play(game, ""),
+                if version <= 4 { "34875" } else { "4875" },
+                "version {version}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indirect_adjustments_consume_operands_before_updating_the_target() {
+    let bytes = world::World {
+        version: 5,
+        code: "go(0)
+            call_vs @run 2 7 -> g16
+            quit
+            run(2)
+            push 41
+            push 42
+            store 0 9
+            push 0
+            inc sp
+            print_num sp
+            print_num sp
+            inc_chk l1 l2 ?~rfalse
+            print_num l2
+            push 8
+            push 2
+            jz l2 ?rfalse
+            dec_chk sp sp ?~rfalse
+            print_num l2
+            push 1
+            push 2
+            push 0
+            store sp sp
+            print_num sp
+            push 7
+            inc_chk 2 sp ?~rfalse
+            print_num l2
+            rtrue"
+            .into(),
+        texts: vec![],
+        objects: vec![(0, vec![])],
+        words: vec![("test", vec![0; 3])],
+    }
+    .story();
+    for game in [&bytes, &rebuild(&bytes, 5)] {
+        assert_eq!(zap::play(game, ""), "10418728");
+    }
 }
 
 #[test]

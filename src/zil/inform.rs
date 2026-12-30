@@ -67,15 +67,14 @@ impl Parser {
             let Some(at) = r.address else { continue };
             for &[pc, limit, width] in &facts.frames.get(&r.address)?.checked_loads {
                 if limit == l.high {
-                    parser.checked.insert(
-                        at,
-                        match width {
-                            1 => Op::Loadb,
-                            2 => Op::Loadw,
-                            _ => return None,
-                        },
-                    );
                     parser.readable.insert(pc);
+                    let load = match width {
+                        0 => continue,
+                        1 => Op::Loadb,
+                        2 => Op::Loadw,
+                        _ => return None,
+                    };
+                    parser.checked.insert(at, load);
                 }
             }
         }

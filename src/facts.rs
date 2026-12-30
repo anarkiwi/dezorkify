@@ -577,9 +577,9 @@ impl Facts {
                                     && row[1] < row[2].min(row[3])
                                     && row[2].max(row[3]) < row[0]
                             })
-                            && checked_loads.iter().all(|[pc, _, width]| {
-                                sites.contains_key(pc) && (1..=2).contains(width)
-                            })
+                            && checked_loads
+                                .iter()
+                                .all(|[pc, _, width]| sites.contains_key(pc) && *width <= 2)
                             && sites.iter().all(|(pc, s)| {
                                 s.alternatives <= 3
                                     && s.pops <= 9

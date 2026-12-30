@@ -20,6 +20,7 @@ Verb 'sweep' 'brush' * 'with' noun=Filter -> Sweep;
     if ((#preactions_table)-->0 ~= Filter || (#adjectives_table)-->0 ~= 'with')
       print "bad filter ";
     #Endif;
+    print (address) w, " ";
     @tokenise buf parse;
     if (parse-->3 == 'with') print "prep^";
     @quit;
