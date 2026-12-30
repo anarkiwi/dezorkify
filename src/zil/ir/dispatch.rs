@@ -299,6 +299,35 @@ pub(super) fn build(
         dispatcher.stages(body, syntax);
         candidates.push(dispatcher);
     }
+    // A history slot can prevent global renaming even when the scoped
+    // binding and both handler tables identify a dispatcher.
+    let perform = perform.or_else(|| {
+        let [candidate] = candidates.as_slice() else {
+            return None;
+        };
+        let ([a], [d], [i]) = (
+            candidate.action.as_slice(),
+            candidate.direct.as_slice(),
+            candidate.indirect.as_slice(),
+        ) else {
+            return None;
+        };
+        let has = |phase| {
+            candidate
+                .stages
+                .iter()
+                .flat_map(|s| &s.sources)
+                .any(|s| s.phase == phase && s.argument.is_none())
+        };
+        (a != d
+            && a != i
+            && d != i
+            && has(Phase::Default)
+            && has(Phase::Preaction)
+            && has(Phase::Direct)
+            && has(Phase::Indirect))
+        .then_some(candidate.routine)
+    });
     Dispatch {
         perform,
         candidates,

@@ -248,6 +248,67 @@ fn names(words: &[Word], bit: u8) -> BTreeMap<u8, (String, Vec<SyntaxWord>)> {
     names
 }
 
+fn global_tables(story: &Story, stride: u32, vocabulary_end: Option<u32>) -> Option<[u32; 5]> {
+    let layout = story.layout();
+    let memory = story.memory();
+    let word = |at| memory.word(at).ok().map(u32::from);
+    // Infocom packs only used verbs. ZILF reserves all 255 slots.
+    (0..=236).find_map(|base| {
+        let g = layout.globals + base * 2;
+        let [p, a, b, v] = [word(g)?, word(g + 2)?, word(g + 4)?, word(g + 6)?];
+        if p < layout.static_base
+            || v < layout.static_base
+            || b <= a
+            || b - a > 512
+            || (b - a) % 2 != 0
+        {
+            return None;
+        }
+        let end = p + 2 + stride * word(p)?;
+        let compact = v < a && p == b + (b - a) && end == layout.dictionary;
+        let full = end == v && a == v + 510;
+        // ZAPF can place the vocabulary first and allocate only the used
+        // verb slots. Syntax records start after the two action arrays.
+        let vocabulary_first = end == v
+            && layout.dictionary == layout.static_base
+            && vocabulary_end == Some(p)
+            && a > v
+            && (a - v).is_multiple_of(2)
+            && a - v <= 510
+            && word(v) == Some(b + (b - a));
+        (compact || full || vocabulary_first).then_some([base, a, b, v, p])
+    })
+}
+
+/// Validate both compact handler arrays against the disassembler's routine headers.
+pub(super) fn handler_range(
+    story: &Story,
+    code: &[crate::Routine],
+) -> Option<std::ops::Range<usize>> {
+    let layout = story.layout();
+    let [_, actions, before, verbs, prep] = global_tables(story, 4, None)?;
+    if verbs >= actions || prep != before + (before - actions) {
+        return None;
+    }
+    let mut range = code.len()..0;
+    for at in (actions..prep).step_by(2) {
+        let packed = story.memory().word(at).ok()?;
+        if packed == 0 {
+            continue;
+        }
+        let address = layout.routine(packed);
+        let i = code
+            .binary_search_by_key(&address, crate::Routine::start)
+            .ok()?;
+        if code[i].address.is_none() || code[i].code.is_empty() {
+            return None;
+        }
+        range.start = range.start.min(i);
+        range.end = range.end.max(i + 1);
+    }
+    (!range.is_empty()).then_some(range)
+}
+
 pub(super) fn find(
     story: &Story,
     found: &mut super::Symbols<'_>,
@@ -261,35 +322,11 @@ pub(super) fn find(
     let layout = story.layout();
     let memory = story.memory();
     let word = |at| memory.word(at).ok().map(u32::from);
-    // Infocom packs only used verbs. ZILF reserves all 255 slots.
-    let tables = (0..=236)
-        .find_map(|base| {
-            let g = layout.globals + base * 2;
-            let [p, a, b, v] = [word(g)?, word(g + 2)?, word(g + 4)?, word(g + 6)?];
-            if p < layout.static_base
-                || v < layout.static_base
-                || b <= a
-                || b - a > 512
-                || (b - a) % 2 != 0
-            {
-                return None;
-            }
-            let end = p + 2 + stride * word(p)?;
-            let compact = v < a && p == b + (b - a) && end == layout.dictionary;
-            let full = end == v && a == v + 510;
-            // ZAPF can place the vocabulary first and allocate only the used
-            // verb slots. Syntax records start after the two action arrays.
-            let vocabulary_first = end == v
-                && layout.dictionary == layout.static_base
-                && words
-                    .last()
-                    .is_some_and(|w| w.address + (w.data.len() + encoded) as u32 == p)
-                && a > v
-                && (a - v).is_multiple_of(2)
-                && a - v <= 510
-                && word(v) == Some(b + (b - a));
-            (compact || full || vocabulary_first).then_some((Some(base), a, b, v, p))
-        })
+    let vocabulary_end = words
+        .last()
+        .map(|w| w.address + (w.data.len() + encoded) as u32);
+    let tables = global_tables(story, stride, vocabulary_end)
+        .map(|[base, a, b, v, p]| (Some(base), a, b, v, p))
         .or_else(|| {
             // Some compilers inline the table addresses instead of reserving globals.
             let v = layout.static_base;

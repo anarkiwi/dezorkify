@@ -12,8 +12,12 @@ pub const BUDGET: u64 = 20_000_000;
 
 /// The path that pyfixturecache gives for a story of the manifest.
 pub fn cached(id: &str) -> PathBuf {
+    cached_from("tests/stories.toml", id)
+}
+
+pub fn cached_from(manifest: &str, id: &str) -> PathBuf {
     let run = Command::new("fixturecache")
-        .args(["path", "tests/stories.toml", id])
+        .args(["path", manifest, id])
         .output()
         .expect("fixturecache is required");
     assert!(run.status.success(), "run fixturecache fetch");

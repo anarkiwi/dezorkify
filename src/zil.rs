@@ -61,6 +61,12 @@ pub(crate) fn packed_code(
     let mut first = all.iter().position(root).ok_or("no entry routine")?;
     let mut end = all.iter().rposition(root).unwrap() + 1;
     let layout = story.layout();
+    if layout.version == 3
+        && let Some(handlers) = grammar::handler_range(story, all)
+    {
+        first = first.min(handlers.start);
+        end = end.max(handlers.end);
+    }
     let limit = |r: &Routine| r.code.last().map_or(r.entry, |l| l.insn.next);
     let adjacent = |i: usize| layout.routines_from(limit(&all[i - 1])).next() == all[i].address;
     // A direct call can bridge padding or dead code between runs of routines.
