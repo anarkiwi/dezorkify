@@ -3,11 +3,13 @@ mod code;
 mod dispatch;
 mod paths;
 mod queue;
+mod symbolic;
 mod syntax;
 pub use code::*;
 pub use dispatch::*;
 pub use paths::*;
 pub use queue::*;
+pub use symbolic::*;
 pub use syntax::*;
 
 use super::{Writer, planner};
@@ -117,6 +119,10 @@ pub struct Body {
     pub span: Span,
     pub forms: Vec<Form>,
     pub instructions: Vec<Instruction>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guard_expressions: Vec<Expression>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub traversals: Vec<Traversal>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,7 +162,7 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let ir = Ir {
-        schema: [1, 3],
+        schema: [1, 4],
         effect_paths: paths::build(story.layout(), &builder, &dispatch),
         producer: env!("CARGO_PKG_VERSION"),
         revision: env!("DEZORKIFY_REVISION"),
@@ -289,7 +295,7 @@ impl Builder {
         span: Span,
         forms: Vec<Form>,
     ) {
-        self.routines.push(Body {
+        let mut body = Body {
             id: r.start(),
             entry: r.entry,
             name,
@@ -297,7 +303,11 @@ impl Builder {
             span,
             forms,
             instructions: code::instructions(r, facts, layout),
-        });
+            guard_expressions: vec![],
+            traversals: vec![],
+        };
+        symbolic::build(&mut body);
+        self.routines.push(body);
     }
 }
 
