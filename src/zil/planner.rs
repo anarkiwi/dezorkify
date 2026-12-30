@@ -12,8 +12,19 @@ pub(super) enum Stack {
     Constrained,
 }
 
+#[derive(Default, Serialize)]
+pub(super) struct Dispatch {
+    pub named_globals: usize,
+    pub named_routines: usize,
+    pub action_arguments: usize,
+    pub object_arguments: usize,
+    pub unresolved_actions: usize,
+    pub unresolved_objects: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
+    pub dispatcher: Dispatch,
     overrides: BTreeMap<String, String>,
     retain: bool,
     blocked: Vec<Value>,

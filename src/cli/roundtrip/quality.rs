@@ -42,6 +42,7 @@ pub(in crate::cli) fn families(metrics: &Value, elapsed: Duration, zil: Value) -
     let plan = &metrics["planner"];
     json!({"zil":zil,"performance":performance(elapsed),
         "emission":{"cost":metrics["quality_cost"],"roles":metrics["roles"]["counts"],
+            "dispatcher":metrics["types"]["dispatcher"],
             "stack_inputs":plan["stack_inputs"],"blocked":plan["blocked"].as_array().map(Vec::len)},
         "bytecode":{"coverage":metrics["coverage"],"comparison":metrics["comparison"]},
         "replay":null})
@@ -71,6 +72,27 @@ pub(super) fn ratchet(games: &Value, paired: bool) -> Result<Value> {
         let lower = &mut result["lower"][name];
         for key in ["stack_ops", "temporaries"] {
             lower[key] = zil["recovered"]["expressions"][key].clone();
+        }
+        let dispatcher = &quality["emission"]["dispatcher"];
+        let count = |key: &str| {
+            dispatcher[key]
+                .as_u64()
+                .ok_or_else(|| format!("{name}: invalid or missing dispatcher.{key}"))
+        };
+        for key in ["named_globals", "named_routines"] {
+            result["higher"][format!("{name}/{key}")] = json!(count(key)?);
+        }
+        for (arguments, unresolved) in [
+            ("action_arguments", "unresolved_actions"),
+            ("object_arguments", "unresolved_objects"),
+        ] {
+            let total = count(arguments)?;
+            let missing = count(unresolved)?;
+            if missing > total {
+                return Err(format!("{name}: {unresolved} exceeds {arguments}").into());
+            }
+            result["higher"][format!("{name}/{arguments}")] = json!(total);
+            result["lower"][name][unresolved] = json!(missing);
         }
         if !paired {
             continue;
@@ -141,18 +163,53 @@ pub(super) fn ratchet(games: &Value, paired: bool) -> Result<Value> {
 mod tests {
     use super::*;
 
+    fn metrics() -> Value {
+        json!({"types":{"dispatcher":{
+            "named_globals":3, "named_routines":1,
+            "action_arguments":5, "unresolved_actions":0,
+            "object_arguments":8, "unresolved_objects":2
+        }}})
+    }
+
+    #[test]
+    fn dispatcher_support_and_unresolved_counts_have_opposite_bounds() {
+        let quality = families(&metrics(), Duration::ZERO, source::standalone(""));
+        let mut games = json!({"test":{"recovered":{"quality":quality}}});
+        let result = ratchet(&games, false).unwrap();
+        assert_eq!(result["higher"]["test/named_globals"], 3);
+        assert_eq!(result["higher"]["test/named_routines"], 1);
+        assert_eq!(result["higher"]["test/action_arguments"], 5);
+        assert_eq!(result["higher"]["test/object_arguments"], 8);
+        assert_eq!(result["lower"]["test"]["unresolved_actions"], 0);
+        assert_eq!(result["lower"]["test"]["unresolved_objects"], 2);
+        for (field, value) in [
+            ("unresolved_actions", json!(6)),
+            ("object_arguments", json!(1)),
+            ("named_globals", Value::Null),
+        ] {
+            games["test"]["recovered"]["quality"]["emission"]["dispatcher"][field] = value;
+            let err = ratchet(&games, false).unwrap_err().to_string();
+            assert!(err.contains(field), "{err}");
+            games["test"]["recovered"]["quality"] = quality.clone();
+        }
+    }
+
     #[test]
     fn ratchets_pair_coverage_and_distance() {
         let original = r#"<ROUTINE READ () <TELL "one"> <F 1 2>>"#;
         let emitted = r#"<ROUTINE R1 () <TELL "one"> <F 1>>"#;
         let measure = |text| {
             let zil = source::compare(&[original.into()], text)["zil"].take();
-            families(&Value::Null, Duration::ZERO, zil)
+            families(&metrics(), Duration::ZERO, zil)
         };
         let games = json!({"one":{"recovered":{"quality":measure(emitted)}},
                          "other":{"recovered":{"quality":measure("<ROUTINE R2 () <F>>")}}});
         let result = ratchet(&games, true).unwrap();
-        assert_eq!(result["higher"], json!({"stories":2,"one":1,"other":0}));
+        assert_eq!(result["higher"]["stories"], 2);
+        assert_eq!(result["higher"]["one"], 1);
+        assert_eq!(result["higher"]["other"], 0);
+        assert_eq!(result["higher"]["other/object_arguments"], 8);
+        assert_eq!(result["lower"]["other"]["unresolved_objects"], 2);
         assert_eq!(result["lower"]["one"]["numbers_gap"], 1);
         assert_eq!(result["lower"]["one"]["subtree_difference_share"], 0.);
         assert!(result["lower"]["other"]["numbers_gap"].is_null());
@@ -168,7 +225,8 @@ mod tests {
         ] {
             let p = performance(elapsed);
             assert_eq!(p["under_limit"], excess == 0);
-            let games = json!({"game":{"recovered":{"quality":{"performance":p}}}});
+            let quality = families(&metrics(), elapsed, Value::Null);
+            let games = json!({"game":{"recovered":{"quality":quality}}});
             assert_eq!(ratchet(&games, false).unwrap()["deadline"]["game"], excess);
             assert!(ratchet(&games, true).is_err());
         }

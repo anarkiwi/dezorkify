@@ -733,6 +733,11 @@ fn parser_object_arguments_keep_distinct_globals() {
     );
     let story = Story::new(bytes).unwrap();
     let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<ROUTINE PERFORM "), "{source}");
+    assert!(
+        source.contains("<PERFORM ,ACT-OFFER ,O2-COIN ,O1-BOX>"),
+        "{source}"
+    );
     assert!(source.contains("<SETG PRSO .L2>"), "{source}");
     assert!(source.contains("<SETG PRSI .L3>"));
     assert_eq!(zap::play(&compile(&source, 3), ""), "coin to box");

@@ -19,6 +19,16 @@ The JSON report has a `routines` array keyed by `entry` (the byte address of the
 
 The `types` section includes `named_globals` keyed by raw variable number and `named_handlers` keyed by routine address. The optional `player` and `action_property` fields are numeric IDs. `comparison_contexts` counts comparison operands with a more specific role than the storage-wide demand. The literal planner records which symbols were emitted.
 
+The writer records dispatcher measurements in `types.dispatcher` and
+`quality.emission.dispatcher`. The `named_globals` count covers PRSA, PRSO
+and PRSI. The `named_routines` count covers PERFORM. For direct calls to
+PERFORM, `action_arguments` counts literal first arguments, including action
+zero. `object_arguments` counts nonzero literal second and third arguments.
+Variable operands and absent objects are excluded. `unresolved_actions`
+and `unresolved_objects` count those literals without a proven action or
+object name, even if a relocatable reference supplies a different symbol.
+These counts cover the emitted routines independently of source matching.
+
 ## Emission plan
 
 `planner.signatures` records each routine's entry address, encoded local count, maximum direct and proven indirect call arities, highest possible argument slot tested and selected frame size. A null call count means no observed call of that kind. Zero denotes a call without arguments. The smallest frame satisfying all four bounds preserves surplus arguments and dynamic argument-count tests.
@@ -218,8 +228,16 @@ git diff -- budgets
 Only tighten on the complete pinned corpus. Commit the tighter budgets
 with the change. CI checks them against the base revision. The story count
 and per-story pair counts have lower bounds. Each story has upper bounds on
-explicit stack operations and temporaries. For matched routines, upper
-bounds apply to absolute differences between original and recovered totals
+explicit stack operations and temporaries.
+
+Dispatcher budgets apply to the whole story, including stories with zero
+paired routines. Each story has separate lower bounds for named globals,
+named routines and both argument populations. Upper bounds limit unresolved
+actions and objects separately. This prevents a lost dispatcher or fewer
+recognized arguments from appearing as an improvement. Missing counters
+or unresolved counts exceeding their populations fail measurement.
+
+For matched routines, upper bounds apply to absolute differences between original and recovered totals
 and to the raw and normalized shares of unmatched subtrees. When no pairs
 exist, the count is zero and no distance is charged. New coverage needs
 budgets for the newly measurable distances. Inspect pair churn and the

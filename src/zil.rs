@@ -326,12 +326,47 @@ impl Writer<'_> {
         {
             return Some("<GET 0 2>".into());
         }
+        let actions = &self.found.actions;
+        let key = (line.insn.pc, i);
+        if line.call.is_some() && line.call == actions.perform {
+            if i == 1 {
+                plan.dispatcher.action_arguments += 1;
+                if let Some(name) = actions.action(n) {
+                    return Some(plan.literal(
+                        line.insn,
+                        i,
+                        Kind::Action,
+                        n,
+                        format!(",ACT-{name}"),
+                    ));
+                }
+                plan.dispatcher.unresolved_actions += 1;
+            }
+            if (2..=3).contains(&i) && n != 0 {
+                plan.dispatcher.object_arguments += 1;
+                let types = &self.found.types;
+                let last = if self.story.layout().version == 3 {
+                    31
+                } else {
+                    63
+                };
+                let action = line.insn.operands()[1].constant();
+                if (types.literals.get(&key) == Some(&Kind::Object)
+                    || (types.object_or_property.contains(&key)
+                        && actions.object_slot(n, last, action, i - 1)))
+                    && let Some(name) = self.objects.get(usize::from(n - 1))
+                {
+                    return Some(plan.literal(line.insn, i, Kind::Object, n, format!(",{name}")));
+                }
+                plan.dispatcher.unresolved_objects += 1;
+            }
+        }
         if line.insn.op == Op::Je
-            && let Some(name) = self.found.actions.action_name(line.insn.operands(), i, n)
+            && let Some(name) = actions.action_name(line.insn.operands(), i, n)
         {
             return Some(plan.literal(line.insn, i, Kind::Action, n, format!(",ACT-{name}")));
         }
-        let kind = self.found.types.literals.get(&(line.insn.pc, i))?;
+        let kind = self.found.types.literals.get(&key)?;
         let v3 = self.story.layout().version == 3;
         let name = match kind {
             Kind::Object => self
@@ -1094,7 +1129,14 @@ pub(crate) fn emit(
     for kind in symbols.types.literals.values() {
         *counts.entry(*kind).or_default() += 1;
     }
+    plan.dispatcher.named_globals = symbols
+        .global_names
+        .values()
+        .filter(|&&name| matches!(name, "PRSA" | "PRSO" | "PRSI"))
+        .count();
+    plan.dispatcher.named_routines = usize::from(symbols.actions.perform.is_some());
     report["types"] = serde_json::json!({
+        "dispatcher":plan.dispatcher,
         "literals":counts.into_iter().map(|(k,v)|(format!("{k:?}"),v)).collect::<BTreeMap<_,_>>(),
         "named_globals":symbols.global_names,
         "player":symbols.actions.player,

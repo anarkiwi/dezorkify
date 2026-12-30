@@ -28,6 +28,9 @@ pub(super) struct Grammar {
 #[derive(Default)]
 pub(super) struct Actions {
     global: Option<u8>,
+    pub perform: Option<u32>,
+    pub directions: BTreeSet<u8>,
+    objects: BTreeMap<u16, u8>,
     names: BTreeMap<u16, String>,
     pub player: Option<u16>,
     pub property: Option<u16>,
@@ -75,7 +78,14 @@ impl Actions {
             .filter(|&v| v >= 16);
         if let Some(v) = action_global {
             found.global_names.insert(v, "PRSA");
-            if let Some([direct, indirect]) = found.types.parser_objects(v) {
+            if let Some(at) = found.types.dispatcher(table, v)
+                && let Some([direct, indirect]) = found.types.parser_objects(at, v)
+                && let Ok(i) = found.code.binary_search_by_key(&at, crate::Routine::start)
+                && found.code[i].entry != found.found.initial_pc
+                && !self.handlers.contains_key(&at)
+            {
+                self.perform = Some(at);
+                self.handlers.insert(at, "PERFORM".into());
                 found.global_names.insert(direct, "PRSO");
                 found.global_names.insert(indirect, "PRSI");
             }
@@ -97,11 +107,39 @@ impl Actions {
         found.actions = self;
     }
 
+    pub fn syntax(&mut self, action: u16, count: u8) {
+        self.objects
+            .entry(action)
+            .and_modify(|n| *n = (*n).min(count))
+            .or_insert(count);
+    }
+
+    /// A parser slot may hold a direction instead of an object. Overlapping
+    /// property IDs require a known vocabulary and agreement of all syntaxes.
+    pub fn object_slot(
+        &self,
+        id: u16,
+        last_property: u16,
+        action: Option<u16>,
+        slot: usize,
+    ) -> bool {
+        id > last_property
+            || (!self.directions.is_empty()
+                && !self.directions.contains(&(id as u8))
+                && action
+                    .and_then(|a| self.objects.get(&a))
+                    .is_some_and(|&n| slot <= usize::from(n)))
+    }
+
+    pub fn action(&self, id: u16) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
+    }
+
     pub fn action_name(&self, operands: &[Operand], i: usize, id: u16) -> Option<&str> {
         let global = Operand::Variable(self.global?);
         // JE compares its first operand with each alternative independently.
         if operands.first() == Some(&global) || (i == 0 && operands.get(1..) == Some(&[global])) {
-            self.names.get(&id).map(String::as_str)
+            self.action(id)
         } else {
             None
         }
@@ -341,8 +379,10 @@ pub(super) fn find(
             rows.push((verb, line));
         }
     }
-    let names = Actions::new(story, actions, labels)?;
+    let mut names = Actions::new(story, actions, labels)?;
+    names.directions = words.iter().filter_map(|w| data::role(w, 16)).collect();
     for (verb, line) in rows {
+        names.syntax(line[7].into(), line[0]);
         write!(syntax, "<SYNTAX {verb}").unwrap();
         for i in 0..usize::from(line[0]) {
             let (prep, flag, mask) = (line[1 + i], line[3 + i], line[5 + i]);
@@ -422,7 +462,22 @@ pub(super) fn find(
 
 #[cfg(test)]
 mod tests {
-    use super::compact_lines;
+    use super::{Actions, compact_lines};
+
+    #[test]
+    fn overlapping_object_numbers_need_unambiguous_syntax() {
+        let mut actions = Actions::default();
+        actions.syntax(6, 2);
+        assert!(actions.object_slot(32, 31, None, 1));
+        assert!(!actions.object_slot(15, 31, Some(6), 1));
+        actions.directions.insert(27);
+        assert!(actions.object_slot(15, 31, Some(6), 2));
+        assert!(!actions.object_slot(27, 31, Some(6), 1));
+        assert!(!actions.object_slot(15, 31, None, 1));
+        actions.syntax(6, 1);
+        assert!(actions.object_slot(15, 31, Some(6), 1));
+        assert!(!actions.object_slot(15, 31, Some(6), 2));
+    }
 
     #[test]
     fn compact_record_boundaries() {

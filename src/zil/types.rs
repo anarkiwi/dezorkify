@@ -44,7 +44,10 @@ pub(super) struct Types {
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
     actors: BTreeMap<u8, [BTreeSet<u16>; 4]>,
-    bindings: BTreeMap<u8, [BTreeSet<u8>; 2]>,
+    indexes: BTreeMap<(bool, u32), BTreeSet<u32>>,
+    dispatchers: BTreeMap<u8, BTreeSet<u32>>,
+    bindings: BTreeMap<u32, [BTreeSet<u8>; 2]>,
+    pub object_or_property: BTreeSet<(u32, usize)>,
     pub comparisons: BTreeMap<(u32, usize), Kind>,
     pub text_parameters: BTreeSet<(u32, usize)>,
     pub table_parameters: BTreeMap<(u32, usize), TableUse>,
@@ -73,8 +76,17 @@ impl Types {
         ))
     }
 
-    pub fn parser_objects(&self, action: u8) -> Option<[u8; 2]> {
-        let [direct, indirect] = self.bindings.get(&action)?;
+    pub fn dispatcher(&self, table: (bool, u32), action: u8) -> Option<u32> {
+        let mut matches = self
+            .indexes
+            .get(&table)?
+            .intersection(self.dispatchers.get(&action)?);
+        let address = *matches.next()?;
+        matches.next().is_none().then_some(address)
+    }
+
+    pub fn parser_objects(&self, address: u32, action: u8) -> Option<[u8; 2]> {
+        let [direct, indirect] = self.bindings.get(&address)?;
         let (&a, &b) = (direct.first()?, indirect.first()?);
         (direct.len() == 1 && indirect.len() == 1 && a != b && a != action && b != action)
             .then_some([a, b])
@@ -113,10 +125,11 @@ impl Types {
             let key = u16::try_from(*id);
             match space.as_str() {
                 "literal" => {
-                    result.literals.insert(
-                        (*id, usize::try_from(*index).map_err(|_| "invalid operand")?),
-                        kind,
-                    );
+                    let key = (*id, usize::try_from(*index).map_err(|_| "invalid operand")?);
+                    if *mask == (16 | 32) {
+                        result.object_or_property.insert(key);
+                    }
+                    result.literals.insert(key, kind);
                 }
                 "induction-base" => {
                     result.induction_bases.insert(*id);
@@ -135,13 +148,27 @@ impl Types {
                     let value = u16::try_from(*index).map_err(|_| "invalid actor binding")?;
                     result.actors.entry(action).or_default()[slot].insert(value);
                 }
-                "dispatch-direct" | "dispatch-indirect" => {
+                "dispatch-routine" => {
                     let action = u8::try_from(*id).map_err(|_| "invalid dispatch variable")?;
+                    let at = u32::try_from(*index).map_err(|_| "invalid dispatcher address")?;
+                    result.dispatchers.entry(action).or_default().insert(at);
+                }
+                "dispatch-routine-global" | "dispatch-routine-table" => {
+                    let at = u32::try_from(*index).map_err(|_| "invalid dispatcher address")?;
+                    result
+                        .indexes
+                        .entry((space == "dispatch-routine-global", *id))
+                        .or_default()
+                        .insert(at);
+                }
+                "dispatch-direct-slot" | "dispatch-indirect-slot" => {
                     let dest = u8::try_from(*index).map_err(|_| "invalid object variable")?;
-                    result.bindings.entry(action).or_default()
-                        [usize::from(space == "dispatch-indirect")]
+                    result.bindings.entry(*id).or_default()
+                        [usize::from(space == "dispatch-indirect-slot")]
                     .insert(dest);
                 }
+                // Older evidence did not identify the routine owning the slots.
+                "dispatch-direct" | "dispatch-indirect" => {}
                 "comparison-context" => {
                     let index =
                         usize::try_from(*index).map_err(|_| "invalid comparison operand")?;
@@ -450,11 +477,18 @@ mod tests {
             &[0x2d, 17, 1, 0x2d, 18, 2, 0x2d, 19, 3, 0x6f, 16, 1, 0, 0xb8],
         );
         let mut t = infer(&[dispatch]);
-        assert_eq!(t.parser_objects(17), Some([18, 19]));
-        t.bindings.get_mut(&17).unwrap()[0].insert(20);
-        assert_eq!(t.parser_objects(17), None);
-        t.bindings.insert(17, [[18].into(), [18].into()]);
-        assert_eq!(t.parser_objects(17), None);
+        assert_eq!(t.dispatcher((true, 16), 17), Some(64));
+        assert_eq!(t.dispatcher((false, 16), 17), None);
+        assert_eq!(t.dispatcher((true, 16), 18), None);
+        t.indexes.get_mut(&(true, 16)).unwrap().insert(96);
+        assert_eq!(t.dispatcher((true, 16), 17), Some(64));
+        t.dispatchers.get_mut(&17).unwrap().insert(96);
+        assert_eq!(t.dispatcher((true, 16), 17), None);
+        assert_eq!(t.parser_objects(64, 17), Some([18, 19]));
+        t.bindings.get_mut(&64).unwrap()[0].insert(20);
+        assert_eq!(t.parser_objects(64, 17), None);
+        t.bindings.insert(64, [[18].into(), [18].into()]);
+        assert_eq!(t.parser_objects(64, 17), None);
     }
 
     #[test]
@@ -470,8 +504,11 @@ mod tests {
                 ],
             )
         };
-        assert_eq!(infer(&[dispatch(20)]).parser_objects(17), Some([18, 19]));
-        assert_eq!(infer(&[dispatch(21)]).parser_objects(17), None);
+        assert_eq!(
+            infer(&[dispatch(20)]).parser_objects(64, 17),
+            Some([18, 19])
+        );
+        assert_eq!(infer(&[dispatch(21)]).parser_objects(64, 17), None);
     }
 
     #[test]
@@ -513,5 +550,31 @@ mod tests {
         assert_eq!(t.literals[&(68, 1)], Kind::Object);
         assert_eq!(t.literals[&(74, 1)], Kind::Object);
         assert_eq!(t.globals[16], Kind::Object);
+    }
+
+    #[test]
+    fn chained_substitutions_require_matching_referents_and_saved_slots() {
+        let dispatch = |referent, restore| {
+            let mut r = routine(
+                64,
+                &[
+                    0x2d, 4, 18, 0x2d, 5, 19, // save both slots
+                    0x2d, 17, 1, // bind action
+                    0xa0, 1, 0xc9, // another edge forwarding the original object
+                    // First pronoun
+                    0x41, 2, 6, 0x45, 0x2d, 2, 20, 0x41, 3, 6, 0x45, 0x2d, 3, 20,
+                    // Second pronoun
+                    0x41, 2, 7, 0x45, 0x2d, 2, 21, 0x41, 3, 7, 0x45, 0x2d, 3, referent,
+                    // Bind both slots before indexing the action table
+                    0x2d, 18, 2, 0x2d, 19, 3, 0x6f, 16, 1, 0, // loadw G0 L1 -> sp
+                    0x2d, 18, 4, 0x2d, 19, restore, 0xb8,
+                ],
+            );
+            r.locals.resize(5, 0);
+            infer(&[r]).parser_objects(64, 17)
+        };
+        assert_eq!(dispatch(21, 5), Some([18, 19]));
+        assert_eq!(dispatch(22, 5), None);
+        assert_eq!(dispatch(21, 4), None);
     }
 }

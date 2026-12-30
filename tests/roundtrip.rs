@@ -56,6 +56,9 @@ fn replay_and_gate() {
     assert_eq!(quality["performance"]["under_limit"], true);
     assert_eq!(result["ratchet"]["deadline"]["lamp"], 0);
     assert_eq!(result["ratchet"]["higher"]["lamp"], 0);
+    assert_eq!(result["ratchet"]["higher"]["lamp/named_routines"], 0);
+    assert_eq!(result["ratchet"]["lower"]["lamp"]["unresolved_actions"], 0);
+    assert_eq!(quality["emission"]["dispatcher"]["object_arguments"], 0);
     let scan = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
         .current_dir(dir)
         .args([
