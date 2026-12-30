@@ -549,8 +549,14 @@ public:
           continue;
         if (int id = literal(value); id > 0)
           out.types[{"guarded-method", pc, id}] = Routine;
-        else if (isa<BlockArgument>(value) ||
-                 value.getDefiningOp<arith::SelectOp>())
+        else if (auto prop = value.getDefiningOp<z::Prop>()) {
+          if (int key = literal(prop.getProperty()); key > 0)
+            out.types[{"guarded-selector", pc, key}] = Property;
+        } else if (value.getDefiningOp<z::Get>()) {
+          if (Value def = stored(value))
+            pending.push_back(def);
+        } else if (isa<BlockArgument>(value) ||
+                   value.getDefiningOp<arith::SelectOp>())
           llvm::append_range(pending, copies.lookup(value));
       }
     });

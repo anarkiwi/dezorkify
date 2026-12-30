@@ -299,6 +299,36 @@ fn object_tests_retain_only_results_with_later_consumers() {
 }
 
 #[test]
+fn fallthrough_object_tests_push_one_word_each() {
+    let mut story = game(
+        "go(0)
+        call_1n @list
+        quit
+        list(0)
+        push 9
+        push 17
+        get_child 1 -> sp ?child
+        child:
+        call_vn @pair sp sp
+        push 42
+        get_sibling 2 -> sp ?~sibling
+        sibling:
+        call_vn @pair sp sp
+        print_num sp
+        rtrue
+        pair(2)
+        print_num l1
+        print_num l2
+        rtrue",
+    );
+    story.objects.push((1, vec![]));
+    let original = story.story();
+    let expected = zap::play(&original, "");
+    assert_eq!(expected, "2170429");
+    assert_eq!(zap::play(&rebuild(&recover(original)), ""), expected);
+}
+
+#[test]
 fn discarded_random_still_advances_the_generator() {
     let original = game(
         "go(0)

@@ -61,19 +61,20 @@ fn rulebook_dispatch_with_overlapping_global() {
     bytes[global..global + 2].copy_from_slice(&(base + 1).to_be_bytes());
     let story = Story::new(bytes).unwrap();
     fs::write(dir.join("alias.z5"), story.bytes()).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dezorkify"))
         .current_dir(dir)
         .args(["zil", "--experimental-inform", "alias.z5"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    let source = String::from_utf8(output.stdout).unwrap();
-    assert!(source.contains(&format!("<CONSTANT T{base:X} <TABLE T")));
-    fs::write(dir.join("game.zil"), source).unwrap();
-    zap::tool("zilf", &["game.zil"], dir);
-    let rebuilt = fs::read(dir.join("game.z5")).unwrap();
-    for input in [story.bytes(), &rebuilt] {
-        assert_eq!(zap::play(input, ""), "awake rest awake rest awake ");
+    for source in [source, String::from_utf8(output.stdout).unwrap()] {
+        assert!(source.contains(&format!("<CONSTANT T{base:X} <TABLE T")));
+        fs::write(dir.join("game.zil"), source).unwrap();
+        zap::tool("zilf", &["game.zil"], dir);
+        let rebuilt = fs::read(dir.join("game.z5")).unwrap();
+        assert_eq!(zap::play(&rebuilt, ""), zap::play(story.bytes(), ""));
+        assert_eq!(zap::play(&rebuilt, ""), "awake rest awake rest awake ");
     }
 }
 
@@ -82,8 +83,8 @@ fn rulebook_dispatch_with_overlapping_global() {
 fn dictionary_word_aliases_common_and_individual_callbacks() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let compile = |extra: usize| {
-        let fixture = include_str!("fixtures/callbacks.inf").replace("xxx", &"x".repeat(3 + extra));
+    let compile = |template: &str, extra: usize| {
+        let fixture = template.replace("xxx", &"x".repeat(3 + extra));
         fs::write(dir.join("callbacks.inf"), fixture).unwrap();
         zap::tool(
             "inform6",
@@ -104,16 +105,34 @@ fn dictionary_word_aliases_common_and_individual_callbacks() {
         assert_eq!(u16::from_be_bytes(data.try_into().unwrap()), property(4));
         (property(1), property(4))
     };
-    let (word, callback) = addresses(&compile(0));
-    // A V5 packed address advances by one for every two words of inline Z-text.
-    let story = compile(usize::from(word - callback) * 6);
-    assert_eq!(addresses(&story), (word, word));
-    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
-    assert!(source.contains(&format!("(PROP1 IFW-{word}-SIGN)")));
-    fs::write(dir.join("game.zil"), source).unwrap();
-    zap::tool("zilf", &["game.zil"], dir);
-    let rebuilt = fs::read(dir.join("game.z5")).unwrap();
-    for bytes in [story.bytes(), &rebuilt] {
-        assert_eq!(zap::play(bytes, "sign\n"), "called called word\n");
+    let template = include_str!("fixtures/callbacks.inf");
+    let indirect = template
+        .replace("Property visit;", "Property visit; Property selector;")
+        .replace("visit Callback", "selector visit, visit Callback")
+        .replace("Sign.visit();", "key = Sign.selector; Sign.(key)();");
+    let text = template
+        .replace(
+            "Property visit;",
+            "Property visit; Constant Label = \"label\";",
+        )
+        .replace("visit Callback", "visit Label")
+        .replace("inspect Callback", "inspect Label");
+    for (fixture, expected) in [
+        (template, "called called word\n"),
+        (&indirect, "called called word\n"),
+        (&text, "label\nlabel\nword\n"),
+    ] {
+        let (word, callback) = addresses(&compile(fixture, 0));
+        // A V5 packed address advances by one for every two words of inline Z-text.
+        let story = compile(fixture, usize::from(word - callback) * 6);
+        assert_eq!(addresses(&story), (word, word));
+        let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+        assert!(source.contains(&format!("(PROP1 IFW-{word}-SIGN)")));
+        fs::write(dir.join("game.zil"), source).unwrap();
+        zap::tool("zilf", &["game.zil"], dir);
+        let rebuilt = fs::read(dir.join("game.z5")).unwrap();
+        for bytes in [story.bytes(), &rebuilt] {
+            assert_eq!(zap::play(bytes, "sign\n"), expected);
+        }
     }
 }

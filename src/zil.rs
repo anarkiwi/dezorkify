@@ -956,8 +956,16 @@ impl Writer<'_> {
             } else {
                 expressions.clear();
                 if dst == Some(0) {
-                    // PUSH itself is true. VALUE 0 peeks at the stored result.
-                    format!("<PROG () <PUSH {value}> <VALUE 0>>")
+                    // Only a real split needs a predicate. In statement position
+                    // VALUE 0 would push a second copy of the result.
+                    if ins
+                        .branch
+                        .is_some_and(|b| b.to == Target::Address(ins.next))
+                    {
+                        self.found.assign(0, &value)
+                    } else {
+                        format!("<PROG () <PUSH {value}> <VALUE 0>>")
+                    }
                 } else if let Some(v @ 16..) = dst
                     && ins.branch.is_some()
                     && self.soft_globals
@@ -1109,6 +1117,23 @@ fn render(
             .collect()
     };
     let tree = story.objects().map_err(|e| e.to_string())?;
+    if symbols.inform.is_some() {
+        for p in tree.iter().flat_map(|o| &o.properties) {
+            if let Some(sites) = symbols.types.guarded_selectors.get(&u16::from(p.id))
+                && let [hi, lo] = p.data.as_slice()
+            {
+                let selector = u16::from_be_bytes([*hi, *lo]);
+                if (2..=63).contains(&selector) {
+                    symbols
+                        .types
+                        .guarded_methods
+                        .entry(selector)
+                        .or_default()
+                        .extend(sites);
+                }
+            }
+        }
+    }
     let tables = data::tables(
         story,
         &symbols,

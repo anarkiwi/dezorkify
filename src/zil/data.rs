@@ -477,7 +477,7 @@ pub(super) fn tables(
         pointers.insert(p.address);
         bounds.extend(words_in(&p.data).map(u32::from));
     }
-    let rulebooks = if found.experimental_inform && found.inform.is_some() {
+    let rulebooks = if found.inform.is_some() {
         super::inform::rulebook_tables(story, found, &dynamic, &mut bounds, &mut pointers)
     } else {
         BTreeSet::new()

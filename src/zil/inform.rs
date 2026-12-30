@@ -43,9 +43,10 @@ impl Parser {
             .get(&property)
             .is_some_and(|sites| !sites.is_disjoint(&found.string_bounds))
             && matches!(types.properties.get(&property), None | Some(Kind::Routine))
-            && let Some(routine) = routine_symbol(story, found, word)
+            && let Some(target) = super::symbol(story, found, word)
+            && target != "GO"
         {
-            return Some(routine);
+            return Some(target);
         }
         Some(name.clone())
     }
@@ -285,6 +286,7 @@ fn rulebooks(
     dynamic: &std::ops::Range<u32>,
     base: u32,
     count: u32,
+    valid: impl Fn(u16) -> bool,
 ) -> Option<(u32, BTreeSet<u32>)> {
     let end = base + 2 * count;
     if !dynamic.contains(&base) || end >= dynamic.end {
@@ -311,7 +313,14 @@ fn rulebooks(
     }
     let mut nonempty = false;
     loop {
-        while memory.word(pos).ok()? != u16::MAX {
+        loop {
+            let value = memory.word(pos).ok()?;
+            if value == u16::MAX {
+                break;
+            }
+            if !valid(value) {
+                return None;
+            }
             nonempty = true;
             pos += 2;
         }
@@ -352,19 +361,18 @@ pub(super) fn rulebook_tables(
 ) -> BTreeSet<u32> {
     let mem = story.memory().until(dynamic.end);
     let mut records = BTreeSet::new();
+    let routine = |v| {
+        v != 0
+            && found
+                .code
+                .binary_search_by_key(&story.layout().routine(v), crate::Routine::start)
+                .is_ok_and(|i| found.code[i].entry != found.found.initial_pc)
+    };
     let routine_array = |start: u32, end: u32, nullable: bool| {
         (end - start).is_multiple_of(2)
             && (start..end).step_by(2).all(|slot| {
-                mem.word(slot).is_ok_and(|v| {
-                    if v == 0 {
-                        nullable
-                    } else {
-                        found
-                            .code
-                            .binary_search_by_key(&story.layout().routine(v), crate::Routine::start)
-                            .is_ok()
-                    }
-                })
+                mem.word(slot)
+                    .is_ok_and(|v| (nullable && v == 0) || routine(v))
             })
     };
     for r in found.code {
@@ -400,10 +408,12 @@ pub(super) fn rulebook_tables(
             }
             // Direct dispatch arrays contain packed routine addresses instead
             // of byte pointers to terminated lists.
-            let direct = routine_array(base, end, false);
+            let direct = found.experimental_inform && routine_array(base, end, false);
             let (stop, rows) = if direct {
                 (end, BTreeSet::new())
-            } else if let Some(books) = rulebooks(mem, dynamic, base, count) {
+            } else if let Some(books) = rulebooks(mem, dynamic, base, count, |v| {
+                found.experimental_inform || routine(v)
+            }) {
                 books
             } else {
                 continue;
