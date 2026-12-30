@@ -801,8 +801,7 @@ fn individual(story: &Story, found: &super::Symbols<'_>, address: u16) -> Option
             let value = found
                 .inform
                 .as_ref()
-                .and_then(|parser| parser.names.get(&u32::from(n)))
-                .cloned()
+                .and_then(|parser| parser.property_word(story, found, id & 0x7fff, n))
                 .or_else(|| symbol(story, found, n))
                 .unwrap_or_else(|| n.to_string());
             write!(table, " {value}").unwrap();
@@ -1054,9 +1053,9 @@ pub(super) fn emit(
                     } else if let Some(name) = found
                         .inform
                         .as_ref()
-                        .and_then(|p| p.names.get(&u32::from(n)))
+                        .and_then(|parser| parser.property_word(story, found, u16::from(p.id), n))
                     {
-                        name.clone()
+                        name
                     } else if let Some(word) = dictionary.get(&n) {
                         format!("<VOC {}>", quote(word))
                     } else {
