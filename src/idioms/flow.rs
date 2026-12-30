@@ -103,6 +103,40 @@ impl State {
         operands
     }
 
+    /// Entry for constant propagation. Missing values are unknown.
+    pub(crate) fn arguments(locals: &[u16], args: &[Option<u16>]) -> Self {
+        let mut state = Self {
+            unknown_from: Some(1),
+            ..Self::default()
+        };
+        for (i, &default) in locals.iter().enumerate() {
+            if let Some(n) = args.get(i).copied().unwrap_or(Some(default)) {
+                state.set(i as u8 + 1, constant(n));
+            }
+        }
+        state
+    }
+
+    /// Keep only definitions agreed upon by every predecessor.
+    pub(crate) fn meet(&mut self, other: &Self) -> bool {
+        let len = self.variables.len();
+        self.variables
+            .retain(|n, v| other.variables.get(n) == Some(v));
+        let mut changed = self.variables.len() != len;
+        if self.stack.len() != other.stack.len() {
+            changed |= !self.stack.is_empty();
+            self.stack.clear();
+        } else {
+            for (v, w) in self.stack.iter_mut().zip(&other.stack) {
+                if !v.is_empty() && v != w {
+                    v.clear();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Also allow what another state allows. Returns whether that changes anything.
     fn join(&mut self, other: &State) -> bool {
         let old = self.clone();
@@ -279,6 +313,13 @@ enum Number {
 }
 
 /// How a comparison of known numbers ends.
+pub(crate) fn predicate(op: Op, values: &[Option<u16>]) -> Option<bool> {
+    decide(
+        op,
+        &values.iter().map(|n| n.map(Number::Is)).collect::<Vec<_>>(),
+    )
+}
+
 fn decide(op: Op, operands: &[Option<Number>]) -> Option<bool> {
     use Number::{Is, NotZero};
     match (op, operands) {

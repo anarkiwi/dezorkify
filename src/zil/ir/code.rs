@@ -332,7 +332,7 @@ fn guards(code: &mut [Instruction], graph: &[Vec<u32>]) {
     }
 }
 
-fn step(state: &mut flow::State, line: &Instruction) -> Vec<flow::Origins> {
+pub(super) fn step(state: &mut flow::State, line: &Instruction) -> Vec<flow::Origins> {
     let clobber = line.effects.iter().any(|effect| {
         matches!(
             effect,
