@@ -386,6 +386,7 @@ pub(super) fn parser(
             } else {
                 let addr = layout.routine(n as u16);
                 code.binary_search_by_key(&addr, Routine::start).ok()?;
+                names.parser_targets.insert(addr);
                 if let Some(name) = names.handlers.get(&addr) {
                     write!(source, " {name}").unwrap();
                 } else {

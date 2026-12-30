@@ -744,6 +744,71 @@ fn parser_object_arguments_keep_distinct_globals() {
 }
 
 #[test]
+fn action_fields_name_only_unshared_callbacks_without_a_player_binding() {
+    let bytes = compile(
+        r#"<VERSION 3>
+<GLOBAL CURRENT 0>
+<GLOBAL DIRECT 0>
+<GLOBAL INDIRECT 0>
+<GLOBAL ACTOR PERSON>
+<SYNTAX OFFER OBJECT TO OBJECT = GIVE>
+<OBJECT HALL (ACTION COMMON-F)>
+<OBJECT PERSON (IN HALL) (ACTION COMMON-F)>
+<OBJECT COIN (DESC "token") (ACTION COIN-F)>
+<OBJECT BOX (DESC "token") (ACTION BOX-F)>
+<OBJECT OTHER (ACTION GIVE)>
+<OBJECT EMPTY (ACTION 0)>
+<OBJECT INVALID (ACTION 1)>
+<ROUTINE GO () <PERFORM 0 ,COIN ,BOX> <QUIT>>
+<ROUTINE PERFORM (N A B)
+  <SETG CURRENT .N>
+  <SETG DIRECT .A>
+  <SETG INDIRECT .B>
+  <APPLY <GETP ,ACTOR ,P?ACTION>>
+  <APPLY <GETP <LOC ,ACTOR> ,P?ACTION>>
+  <APPLY <GETP .A ,P?ACTION>>
+  <APPLY <GETP .B ,P?ACTION>>
+  <APPLY <GET ,ACTIONS .N>>>
+<ROUTINE COMMON-F () <TELL "common ">>
+<ROUTINE COIN-F () <TELL "coin ">>
+<ROUTINE BOX-F () <TELL "box ">>
+<ROUTINE GIVE () <TELL "give">>"#,
+        3,
+    );
+    let story = Story::new(bytes).unwrap();
+    let result = dezorkify::recover_zil(&story, Default::default()).unwrap();
+    let types = &result.metrics["types"];
+    assert!(types["player"].is_null());
+    assert_eq!(types["named_callbacks"], 2);
+    assert_eq!(types["unresolved_callbacks"], 1);
+    let property = result
+        .ir
+        .properties
+        .iter()
+        .find(|p| p.name == "ACTION")
+        .unwrap();
+    assert_eq!(types["action_property"], property.id);
+    for object in &result.ir.objects {
+        let field = &object.fields[0];
+        let Some(at) = field.candidate_routine else {
+            continue;
+        };
+        let handler = result.ir.routines.iter().find(|r| r.id == at).unwrap();
+        if object.object.name == "token" {
+            assert_eq!(handler.name, format!("F-{}", object.symbol));
+        } else if handler.name != "V-OFFER" {
+            assert_eq!(handler.name, format!("R{at:X}"));
+        }
+        assert!(result.text[field.span.clone()].contains(&handler.name));
+    }
+    assert!(result.text.contains("(ACTION V-OFFER)"));
+    assert_eq!(
+        zap::play(&compile(&result.text, 3), ""),
+        "common common coin box give"
+    );
+}
+
+#[test]
 fn recovery_links_syntax_dispatch_and_guarded_writes() {
     use dezorkify::{
         Operand, recover_zil,

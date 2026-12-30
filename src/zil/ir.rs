@@ -254,12 +254,7 @@ impl Builder {
                 .properties
                 .iter()
                 .map(|p| {
-                    let candidate_routine = <[u8; 2]>::try_from(p.data.as_slice())
-                        .ok()
-                        .map(u16::from_be_bytes)
-                        .filter(|&word| word != 0)
-                        .map(|word| story.layout().routine(word))
-                        .filter(|at| found.code.binary_search_by_key(at, Routine::start).is_ok());
+                    let candidate_routine = found.field_routine(story, p).map(Routine::start);
                     Field {
                         property: p.id,
                         offset: p.address,

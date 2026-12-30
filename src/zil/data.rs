@@ -98,9 +98,9 @@ fn vocabulary(out: &mut String, words: &[Word], names: &mut [String]) {
             }
             if !list.is_empty() {
                 writeln!(out, "<DIRECTIONS {}>", list.join(" ")).unwrap();
-                for id in first..names.len() {
+                for (id, name) in names.iter().enumerate().skip(first) {
                     if !groups.contains_key(&id) {
-                        writeln!(out, "<PUTPROP PROP{id} PROPSPEC>").unwrap();
+                        writeln!(out, "<PUTPROP {name} PROPSPEC>").unwrap();
                     }
                 }
             }
@@ -832,6 +832,9 @@ pub(super) fn emit(
         (48, 63)
     };
     let mut names: Vec<_> = (0..=properties).map(|i| format!("PROP{i}")).collect();
+    if let Some(id) = found.actions.property {
+        names[usize::from(id)] = "ACTION".into();
+    }
     if let Some(parser) = &found.inform {
         out.push_str(&parser.source);
     } else if let Some(parser) = &found.parser {
@@ -882,7 +885,7 @@ pub(super) fn emit(
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            name != &format!("PROP{i}")
+            (found.actions.property != Some(i as u16) && name != &format!("PROP{i}"))
                 || found
                     .parser
                     .as_ref()
@@ -941,8 +944,7 @@ pub(super) fn emit(
             .memory()
             .word(story.layout().objects + 2 * (id as u32 - 1))?;
         let default = symbol(story, found, n).unwrap_or_else(|| n.to_string());
-        let name = &names[id];
-        if name != &format!("PROP{id}") {
+        if found.actions.property != Some(id as u16) && names[id] != format!("PROP{id}") {
             bytes[id] = true;
             writeln!(out, "<CONSTANT P?PROP{id} {id}>").unwrap();
             if directions[id] && n == 0 {
@@ -951,6 +953,7 @@ pub(super) fn emit(
             }
             directions[id] = false;
         }
+        let name = &names[id];
         write!(out, "<PROPDEF {name} {default}").unwrap();
         if directions[id] {
             write!(
@@ -1161,6 +1164,21 @@ mod tests {
             assert_eq!(form(&[0], &[0, 0]), None);
             assert_eq!(required, 6);
         }
+    }
+
+    #[test]
+    fn reserved_direction_slots_keep_their_property_names() {
+        let words = [Word {
+            address: 1,
+            text: "out".into(),
+            data: vec![19, 30, 0],
+        }];
+        let mut names = vec![String::new(); 32];
+        names[31] = "ACTION".into();
+        let mut out = String::new();
+        vocabulary(&mut out, &words, &mut names);
+        assert!(out.contains("<DIRECTIONS ACTION OUT>"));
+        assert!(out.contains("<PUTPROP ACTION PROPSPEC>"));
     }
 
     #[test]

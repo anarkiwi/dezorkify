@@ -91,6 +91,56 @@ pub(crate) fn packed_code(
 }
 
 impl<'a> Symbols<'a> {
+    fn field_routine(&self, story: &Story, field: &crate::Property) -> Option<&Routine> {
+        let word = u16::from_be_bytes(field.data.as_slice().try_into().ok()?);
+        if word == 0 {
+            return None;
+        }
+        let at = story.layout().routine(word);
+        let index = self.code.binary_search_by_key(&at, Routine::start).ok()?;
+        Some(&self.code[index])
+    }
+
+    fn name_callbacks(&mut self, story: &Story, tree: &[crate::Object]) {
+        let Some(property) = self.actions.property else {
+            return;
+        };
+        let mut owners = BTreeMap::new();
+        for object in tree {
+            for field in &object.properties {
+                if u16::from(field.id) != property {
+                    continue;
+                }
+                if field.data == [0, 0] {
+                    continue;
+                }
+                let Some(target) = self.field_routine(story, field).filter(|r| {
+                    r.entry != self.found.initial_pc && !self.pointers.contains(&field.address)
+                }) else {
+                    self.actions.unresolved_callbacks += 1;
+                    continue;
+                };
+                owners
+                    .entry(target.start())
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some(object));
+            }
+        }
+        for (at, owner) in owners {
+            if let Some(object) = owner
+                && !self.actions.parser_targets.contains(&at)
+                && let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.actions.handlers.entry(at)
+            {
+                entry.insert(format!(
+                    "F-{}",
+                    data::object_name(object, self.actions.player)
+                ));
+                self.actions.named_callbacks += 1;
+            }
+        }
+    }
+
     fn property_name(&self, n: u16) -> String {
         if self.actions.property == Some(n) {
             ",P?ACTION".into()
@@ -976,10 +1026,6 @@ fn render(
     symbols.types = types::Types::read(symbols.code, facts)?;
     if let Some((mut parser, actions, table)) = v6::parser(story, symbols.code, &dictionary) {
         actions.bind(&mut symbols, (true, table), &mut parser.source);
-        if let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary) {
-            symbols.lalr = Some(addresses);
-            parser.source.push_str(&source);
-        }
         symbols.parser = Some(parser);
     }
     symbols.experimental_inform = experimental_inform;
@@ -1014,6 +1060,13 @@ fn render(
     symbols.tables = tables.bounds;
     symbols.pointers = tables.pointers;
     symbols.text_tables = tables.text_tables;
+    symbols.name_callbacks(story, &tree);
+    if symbols.parser.is_some()
+        && let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary)
+    {
+        symbols.lalr = Some(addresses);
+        symbols.parser.as_mut().unwrap().source.push_str(&source);
+    }
     let objects = tree
         .iter()
         .map(|o| data::object_name(o, symbols.actions.player))
@@ -1195,6 +1248,8 @@ fn render(
         "player":symbols.actions.player,
         "action_property":symbols.actions.property,
         "named_handlers":symbols.actions.handlers,
+        "named_callbacks":symbols.actions.named_callbacks,
+        "unresolved_callbacks":symbols.actions.unresolved_callbacks,
         "comparison_contexts":symbols.types.comparisons.len(),
         "parameters":symbols.types.parameters.len(),
         "table_parameters":symbols.types.table_parameters.len(),

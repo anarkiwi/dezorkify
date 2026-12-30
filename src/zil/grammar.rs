@@ -39,6 +39,9 @@ pub(super) struct Actions {
     names: BTreeMap<u16, String>,
     pub player: Option<u16>,
     pub property: Option<u16>,
+    pub parser_targets: BTreeSet<u32>,
+    pub named_callbacks: usize,
+    pub unresolved_callbacks: usize,
     pub handlers: BTreeMap<u32, String>,
 }
 
@@ -102,12 +105,22 @@ impl Actions {
                 found.global_names.insert(room, "HERE");
                 self.player = Some(player);
                 self.property = Some(property);
-                writeln!(syntax, "<CONSTANT P?ACTION {property}>").unwrap();
+            }
+            if let Some(at) = self.perform
+                && let Some(properties) = found.types.action_properties.get(&at)
+            {
+                self.property = properties.first().copied().filter(|&id| {
+                    properties.len() == 1 && self.property.is_none_or(|other| other == id)
+                });
             }
             for (id, name) in &self.names {
                 writeln!(syntax, "<CONSTANT ACT-{name} {id}>").unwrap();
             }
         }
+        let last = if found.found.version == 3 { 31 } else { 63 };
+        self.property = self
+            .property
+            .filter(|&id| (1..=last).contains(&id) && !self.directions.contains(&(id as u8)));
         self.global = action_global;
         found.actions = self;
     }
@@ -462,6 +475,7 @@ pub(super) fn find(
                 }
                 continue;
             }
+            names.parser_targets.insert(layout.routine(n));
             let name = routine_symbol(story, found, n)?;
             write!(
                 syntax,
