@@ -21,12 +21,49 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Minor releases permit additional fields. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Version 1.5 adds transition dependencies, outcomes and numeric evidence. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
 * Object fields link raw properties by property ID and payload offset. A two-byte field can have a `candidate_routine` when its packed value points to recovered code. Check how the program reads that field before treating it as a handler.
 * Routine `forms` cover emitted statements, tests and control fragments. A folded expression can have several instruction ranges. Structural fragments without an instruction are marked synthetic. The top-level `synthetic` array covers generated entry wrappers and initialization. Some instructions only affect control flow and have no separate form.
+
+## Transition evidence for graph search
+
+Version 1.5 adds three indexes over the original story. [Command outcomes and clocks](zil-outcomes.md) connect syntax rows to dispatch, control flow, input, stop and queue events. [Numeric and traversal evidence](zil-totals.md) connects comparisons to counter updates, contributors, helpers and traversals. `dependencies` describes the state accessed by those paths. **An absent summary or an unrecognized path leaves the effect unknown.** These are static facts for normal execution of the decoded instructions with a valid story layout. Preserve the live VM state for unsupported behavior, faults, external events and self-modifying code.
+
+### From a root to a summary
+
+For a command root, interpreter callback or schedule registration, let `c` be its `context`. Look up `dependencies.summaries[dependencies.contexts[c]]`. A null registration context is unresolved. The summary covers entry to that handler. It is conditional on the handler running. The entire command also depends on the parser, earlier stages, continuations, time advancement and any callbacks. Include those phases even if no default handler ran.
+
+Each `dependencies.routines` row provides the same `summary` index, candidate `callees` by routine ID and direct `accesses` by instruction PC. Empty read and write lists are omitted. Join a call PC to `effect_paths.contexts[c].sites` for argument bindings, conditional property-call receivers, nested dispatch and unresolved edges. The fixed point merges all argument bindings of each routine and includes recursive calls, candidate property targets, dispatcher roots and registered scanner callbacks. Different contexts may deliberately share a conservative summary. Use the instruction's guards and incoming operand rows when refining one site. A site's guards are necessary only for paths to that site.
+
+* `may_read` and `may_write` are conservative unions of region indices. Include aliases. Both arms of a branch can contribute. The union can contain infeasible paths.
+* `unknown` means the summary reaches a wildcard effect. In particular a dynamic call keeps an unknown region even when some targets are identified. Never infer independence across it.
+* `definite_writes` is a proven subset of global words written on every modeled path. The analysis intersects successors, uses an empty guarantee at a possible exit and takes the least fixed point through loops. It can inherit a direct callee's guarantees and stops short of assuming a call returns.
+* `overwritten_before_read` is the subset proved overwritten before use. This proof accounts for operand reads preceding stores, read-modify-write operations, indirect reads and overlapping raw loads. `read_before_write` conservatively keeps all may-reads except those proven kills. Preserve unmodeled memory, frames and external dependencies. The solver still has to check which state is observable at its goal and where execution can resume.
+
+### Regions, aliases and writer evidence
+
+A region ID indexes `dependencies.regions`. Byte intervals are half-open original VM addresses. `overlaps` identifies other known intersecting intervals, including word and byte table aliases. A missing range gives no disjointness guarantee. Account for the following additional aliases.
+
+| Region | Interpretation |
+|---|---|
+| `global` | Raw VM variable and its two bytes |
+| `attribute`, `property` | Original object and bit or property number. Null components match any value. A property's bytes describe the initial field when present. Include default-property and metadata dependencies if raw memory can change. |
+| `link` | Parent, sibling or child. A move affects the moved object's parent, child lists and sibling chains. A null object includes all possible owners and predecessors. |
+| `table` | Byte address and width. A dynamic address or wrapping interval can intersect any story memory. |
+| `memory` | Arbitrary story memory, including indirect global access and input buffers |
+| `rng`, `clock`, `external`, `interpreter` | Shared generator state, queue or input timing, external input and interpreter state such as output streams |
+| `unknown` | All state, including memory, control, RNG and external effects |
+
+An access's `object_operand` is the encoded operand at that PC. A variable names its current value. Use `bindings` for candidate dispatcher roles by raw variable, the context for entry arguments and the reaching definitions for intervening changes. `referents` identifies paired guarded substitutions from a common global into the two object arguments. The direct and indirect lists give substitution PCs. Treat these as pronoun candidates. Keep parser continuation, live buffers and other globals when those roles are ambiguous.
+
+Each region lists direct `writers` by routine and PC. A `literal` records the encoded input word or flag value before narrowing. Consult the instruction for guards, aliasing and evaluation order. Only a global with no uncovered writers in the recovered graph receives `closed: true`. Unknown calls, broad memory writes and overlapping raw stores prevent closure. When every writer of a closed global stores a literal, `possible_values` includes the initial word and every replacement. A single replacement value is `absorbing` within this model. Restart, restored snapshots, undiscovered code and writes outside the model invalidate these guarantees. Open writer lists cannot establish irreversibility or a fixed bound.
+
+### Prompt boundaries
+
+Each `dependencies.prompts` entry identifies an input instruction. Its `summary` starts **after** that input completes and stops before the next input in the same frame. `next_inputs` are possible local input PCs, not a prediction of the next command. Nested calls contribute their full summaries. A return into an unknown caller sets `escapes_frame` and adds a wildcard. For a suspended input use `at_input`, which additionally includes the current and next input operations, buffers and candidate timeout callbacks and makes no overwrite guarantee. Preserve live stack, event PCs, pending timers, RNG and parser state across prompts. Exact input-to-input composition remains open where listed in `outcomes.unknown`.
 
 ## From an exit to candidate commands
 
