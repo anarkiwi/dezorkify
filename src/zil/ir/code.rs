@@ -4,7 +4,7 @@ use serde::Serialize;
 
 /// A necessary outcome on every path from the routine entry.
 /// `when` describes the predicate, including when the branch jumps on false.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Guard {
     pub pc: u32,
     pub when: bool,
@@ -12,7 +12,7 @@ pub struct Guard {
 
 /// Candidate origins from intraprocedural reaching definitions. An intervening
 /// call or indirect write can change a variable. An empty set is unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Producer {
     Constant(u16),

@@ -1,4 +1,4 @@
-//! Directed exploration of a room with no incoming exits.
+//! Reference exploration using instruction dependencies and guards only.
 #[path = "common/play.rs"]
 mod play;
 
@@ -35,12 +35,30 @@ fn computed_exit_requires_a_change_of_room() {
     let target = story
         .layout()
         .routine(u16::from_be_bytes(prop.data[..].try_into().unwrap()));
+    let by_op = |op| {
+        code.routines
+            .iter()
+            .flat_map(|r| &r.code)
+            .find(|l| l.insn.op == op)
+            .unwrap()
+            .insn
+            .pc
+    };
+    let check = by_op(Op::Je);
+    let load = code
+        .routines
+        .iter()
+        .flat_map(|r| &r.code)
+        .find(|l| l.insn.op == Op::Loadw && l.insn.pc > reader)
+        .unwrap()
+        .insn
+        .pc;
     let mut ir = json!({
         "story":{"sha256":story.sha256()},
-        "routines":[{"instructions":[{"pc":pc,"call":{"targets":null}},
-        {"pc":reader,"call":{"targets":[]}}]}],
-        "exits":{"directions":[{"number":prop.id,"words":["north"]}],
-        "exits":[{"reader":reader,"object":remote.id,"direction":prop.id,"routine":target}]}
+        "routines":[{"id":target,"instructions":[]},{"id":reader,"instructions":[
+        {"pc":pc,"call":{"targets":null},"origins":[[{"result":load}]],"guards":[{"pc":check,"when":true}]},
+        {"pc":reader},{"pc":check},{"pc":load,"origins":[[{"result":reader}],[{"constant":0}]]}
+        ]}]
     });
     let run = |ir: &Value, rounds: &str, json: bool| {
         fs::write(&ir_path, ir.to_string()).unwrap();
@@ -64,6 +82,8 @@ fn computed_exit_requires_a_change_of_room() {
     let found = report("1");
     assert_eq!(found["total"], 1);
     assert_eq!(found["covered"], 1);
+    assert_eq!(found["candidate_edges"], json!({"total":1,"covered":1}));
+    assert_eq!(found["guard_sides"], json!({"total":1,"covered":1}));
     let way = &found["sites"][pc.to_string()][target.to_string()];
     assert_eq!(
         way["changes"][0]["old"],
@@ -78,4 +98,89 @@ fn computed_exit_requires_a_change_of_room() {
     );
     ir["story"]["sha256"] = json!("other");
     assert!(!run(&ir, "1", false).status.success());
+}
+
+#[test]
+fn solve_caller_guard_to_reach_an_indirect_table_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let story_path = dir.path().join("story");
+    let ir_path = dir.path().join("ir.json");
+    let story = Story::new(play::compile("guarded-call", 5)).unwrap();
+    fs::write(&story_path, story.bytes()).unwrap();
+    let code = disassemble(&story, &[], true);
+    let op = |op| {
+        code.routines
+            .iter()
+            .flat_map(|r| &r.code)
+            .find(|l| l.insn.op == op)
+            .unwrap()
+            .insn
+    };
+    let mul = op(Op::Mul);
+    let sub = op(Op::Sub);
+    let add = op(Op::Add);
+    let je = op(Op::Je);
+    let load = op(Op::Loadw);
+    let offset = usize::from(load.operands()[0].constant().unwrap()) + 2;
+    let selected = story.layout().routine(u16::from_be_bytes(
+        story.bytes()[offset..offset + 2].try_into().unwrap(),
+    ));
+    let direct = op(Op::Call1n);
+    let dispatch = direct.routine_address(story.layout()).unwrap();
+    let site = op(Op::CallVn).pc;
+    let input = json!({"story":{"sha256":story.sha256()},"routines":[
+    {"id":mul.pc,"instructions":[
+        {"pc":mul.pc,"origins":[[{"variable":19}],[{"constant":13}]]},
+        {"pc":sub.pc,"origins":[[{"variable":20}],[{"variable":20}]]},
+        {"pc":add.pc,"origins":[[{"result":mul.pc}],[{"result":sub.pc}]]},
+        {"pc":je.pc,"origins":[[{"result":add.pc}],[{"constant":31337}]]},
+        {"pc":direct.pc,"call":{"targets":[dispatch]},"guards":[{"pc":je.pc,"when":true}]}]},
+    {"id":selected,"instructions":[]},
+    {"id":dispatch,"instructions":[{"pc":load.pc},{"pc":site,"call":{"targets":null},"origins":[[{"result":load.pc}]]}]}]});
+    fs::write(&ir_path, input.to_string()).unwrap();
+    let run = |rounds: &str| {
+        let res = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+            .arg("explore")
+            .arg(&story_path)
+            .arg("--references")
+            .arg(&ir_path)
+            .args([
+                "--players",
+                "1",
+                "--turns",
+                "0",
+                "--rounds",
+                rounds,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        serde_json::from_slice::<Value>(&res.stdout).unwrap()
+    };
+    assert_eq!(run("0")["covered"], 0);
+    let found = run("1");
+    assert_eq!(found["covered"], 1);
+    assert_eq!(found["candidates"][site.to_string()], json!([selected]));
+    let ways = found["sites"][site.to_string()].as_object().unwrap();
+    let (target, way) = ways.iter().next().unwrap();
+    let change = &way["changes"][0];
+    let bytes: [u8; 2] = serde_json::from_value(change["new"].clone()).unwrap();
+    assert_eq!(u16::from_be_bytes(bytes).wrapping_mul(13), 31337);
+    let mut vm = dezorkify::Machine::new(dezorkify::Program::new(story), Default::default());
+    let mut seen = dezorkify::Coverage::default();
+    assert_eq!(
+        vm.run(&mut seen, change["step"].as_u64().unwrap()),
+        dezorkify::Stop::Budget
+    );
+    assert_eq!(vm.pc(), mul.pc);
+    vm.poke(change["address"].as_u64().unwrap() as u32, &bytes)
+        .unwrap();
+    assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
+    assert!(seen.calls().contains(&(site, target.parse().unwrap())));
+    assert!(vm.take_output().text.contains("selected"));
 }

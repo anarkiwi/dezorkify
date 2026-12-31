@@ -3,6 +3,9 @@
 //! Players first give random lines. For a side of a branch that none took, a turn that comes to the
 //! branch runs again. It is traced which cells of memory the test comes from, and one is changed just
 //! before the instruction that reads it, until the branch goes the other way. Play goes on from there.
+mod plan;
+pub(crate) use plan::References;
+
 use crate::{
     Config, Fault, Input, Insn, Machine, Observer, Op, Operand, Pcs, Program, Snapshot, Stop,
     batch::each, descend::disassemble, machine::Random, program::global,
@@ -426,10 +429,14 @@ struct Found {
 }
 
 impl Found {
-    fn add(&mut self, turn: &Turn, done: &Done, new: &mut dyn FnMut(Side) -> bool) {
+    fn observe(&mut self, turn: &Turn, done: &Done) {
         for &edge in &done.edges {
             self.calls.entry(edge).or_insert_with(|| turn.way.clone());
         }
+    }
+
+    fn add(&mut self, turn: &Turn, done: &Done, new: &mut dyn FnMut(Side) -> bool) {
+        self.observe(turn, done);
         for side in done.sides.iter().filter(|&side| new(side)) {
             let (way, state) = (turn.way.clone(), done.state.clone());
             self.sides
@@ -440,14 +447,6 @@ impl Found {
             self.fault = Some(Broken { fault, way });
         }
     }
-}
-
-type ExitReaders = BTreeMap<(u32, u8), BTreeSet<u16>>;
-
-#[derive(Default)]
-pub(crate) struct References {
-    pub sites: Pcs,
-    pub exits: BTreeMap<String, ExitReaders>,
 }
 
 struct At {
@@ -620,7 +619,7 @@ impl Explorer<'_> {
         found
     }
 
-    fn exits(
+    fn probe(
         &self,
         machine: &mut Machine,
         turn: &Turn,
@@ -630,29 +629,37 @@ impl Explorer<'_> {
         let Some(Input::Line(word)) = turn.way.inputs.last() else {
             return;
         };
-        let Some(readers) = self.references.and_then(|r| r.exits.get(word)) else {
+        let Some(refs) = self.references.filter(|r| r.inputs.contains(word)) else {
             return;
         };
-        for (&(reader, variable), rooms) in readers {
+        for (&reader, probe) in &refs.probes {
             let mut at = At { reader, step: 0 };
             if !self.enter(machine, turn, &mut at)
                 || machine.run(&mut at, self.plan.budget) != Stop::Observer
             {
                 continue;
             }
+            let Some(values) = probe.values(machine) else {
+                continue;
+            };
+            let variable = probe.variable;
             let step = at.step;
             let old = machine.global(variable);
-            for &room in rooms.iter().filter(|&&room| room != old) {
+            for &value in values.iter().filter(|&&value| value != old) {
                 let mut changed = turn.clone();
                 changed.way.changes.push(Change {
                     turn: turn.way.inputs.len(),
                     step,
                     address: global(self.program.story().layout(), variable).into(),
                     old: old.to_be_bytes().to_vec(),
-                    new: room.to_be_bytes().to_vec(),
+                    new: value.to_be_bytes().to_vec(),
                 });
                 if let Some(done) = self.turn(machine, &changed) {
-                    found.add(&changed, &done, new);
+                    if probe.input_dependent {
+                        found.add(&changed, &done, new);
+                    } else {
+                        found.observe(&changed, &done);
+                    }
                 }
             }
         }
@@ -665,30 +672,55 @@ impl Explorer<'_> {
         turn: &Turn,
         side: Side,
         known: &BTreeMap<Side, Reached>,
+        model: Option<&plan::Model>,
     ) -> Found {
         let mut found = Found::default();
-        for cell in self.cells(machine, turn, side.pc) {
-            for new in cell.candidates() {
-                let mut turn = turn.clone();
-                turn.way.changes.push(Change {
-                    turn: turn.way.inputs.len(),
-                    step: cell.step,
-                    address: cell.address,
-                    old: cell.bytes(cell.value),
-                    new,
-                });
-                let done = self.turn(machine, &turn);
-                let Some(done) = done.filter(|done| done.sides.iter().any(|s| s == side)) else {
-                    continue;
+        let cells = self.cells(machine, turn, side.pc);
+        let change = |cell: &Cell, new| Change {
+            turn: turn.way.inputs.len(),
+            step: cell.step,
+            address: cell.address,
+            old: cell.bytes(cell.value),
+            new,
+        };
+        let mut attempt = |edits: &[Change]| {
+            let mut candidate = turn.clone();
+            candidate.way.changes.extend_from_slice(edits);
+            let done = self.turn(machine, &candidate)?;
+            done.sides.0[usize::from(side.taken)]
+                .contains(side.pc)
+                .then_some((candidate, done))
+        };
+        let reached = if let Some(model) = model {
+            let mut changes = Vec::new();
+            for (&v, &value) in model {
+                let address = u32::from(global(self.program.story().layout(), v));
+                let Some(cell) = cells.iter().find(|c| c.address == address && c.size == 2) else {
+                    return found;
                 };
-                let mut seen = BTreeSet::new();
-                let mut new = |side| !known.contains_key(&side) && seen.insert(side);
-                found.add(&turn, &done, &mut new);
-                self.exits(machine, &turn, &mut found, &mut new);
-                let state = (done.stop, done.state, turn.way);
-                self.play(machine, state, AFTER, &mut found, &mut new);
+                if cell.value != value {
+                    changes.push(change(cell, cell.bytes(value)));
+                }
+            }
+            changes.sort_by_key(|c| c.step);
+            if changes.is_empty() {
                 return found;
             }
+            attempt(&changes)
+        } else {
+            cells.iter().find_map(|cell| {
+                cell.candidates()
+                    .into_iter()
+                    .find_map(|new| attempt(&[change(cell, new)]))
+            })
+        };
+        if let Some((turn, done)) = reached {
+            let mut seen = BTreeSet::new();
+            let mut new = |side| !known.contains_key(&side) && seen.insert(side);
+            found.add(&turn, &done, &mut new);
+            self.probe(machine, &turn, &mut found, &mut new);
+            let state = (done.stop, done.state, turn.way);
+            self.play(machine, state, AFTER, &mut found, &mut new);
         }
         found
     }
@@ -802,7 +834,7 @@ pub(crate) fn search(
         }
         if round == 1
             && let Some(r) = references
-            && !r.exits.is_empty()
+            && !r.inputs.is_empty()
         {
             let mut fresh = Machine::new(
                 program.clone(),
@@ -813,7 +845,7 @@ pub(crate) fn search(
             );
             let prompt = fresh.run(&mut (), plan.budget);
             let from = fresh.snapshot();
-            let words: Vec<_> = r.exits.keys().collect();
+            let words: Vec<_> = r.inputs.iter().collect();
             let found = run(round, words.len(), &|machine, n| {
                 let mut found = Found::default();
                 if matches!(prompt, Stop::Line { .. }) {
@@ -829,7 +861,7 @@ pub(crate) fn search(
                         let mut seen = BTreeSet::new();
                         let mut new = |side| seen.insert(side);
                         found.add(&turn, &done, &mut new);
-                        explorer.exits(machine, &turn, &mut found, &mut new);
+                        explorer.probe(machine, &turn, &mut found, &mut new);
                     }
                 }
                 found
@@ -840,19 +872,28 @@ pub(crate) fn search(
             }
         }
         let mut work = Vec::new();
+        let mut solve = Vec::new();
+        let needed = references.map(|r| r.dependencies(&targets, false));
         for side in sides.keys().map(other).filter(|s| !sides.contains_key(s)) {
             let next = tried.entry(side).or_default();
             if let Some(turn) = turns[&other(&side)].get(*next) {
                 *next += 1;
-                work.push((side, turn.clone()));
+                work.push((side, turn, None));
+                if let Some(refs) = references
+                    && needed.as_ref().is_some_and(|s| s.contains(&side))
+                    && let Some(model) = refs.models.get(&side)
+                {
+                    solve.push((side, turn, Some(model)));
+                }
             }
         }
         if work.is_empty() {
             break;
         }
+        work.extend(solve);
         let found = run(round, work.len(), &|machine, n| {
-            let (side, turn) = &work[n];
-            explorer.force(machine, turn, *side, &sides)
+            let (side, turn, model) = work[n];
+            explorer.force(machine, turn, side, &sides, model)
         })?;
         let more = keep(found, &mut targets, &mut sides);
         add(&mut turns, more);

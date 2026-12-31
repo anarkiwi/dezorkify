@@ -296,11 +296,21 @@ Completing pending input can generate events before the next `step`. A write fol
 dezorkify explore STORY --references ir.json --json
 ```
 
-Use the ZIL IR for the same story. The command checks its SHA-256 and counts distinct instruction PCs with a null `call.targets`. Empty target lists are excluded. No solution inputs are needed.
+Supply the ZIL IR for the same story. The command checks its SHA-256 and counts distinct PCs with null `call.targets`. Empty target lists are excluded. It reads instruction origins, guards and call edges. Labels and the exit, syntax and dispatch annotations are unnecessary. No solution inputs are needed.
 
-The first pass records calls during ordinary exploration. With rounds enabled, the explorer also tries direction words from computed exits at the opening line prompt. When the exit reader takes its object from a global, the explorer can change that global immediately before the property lookup. The story supplies the callback address. Branch exploration continues from the resulting turns and the original players. The search stops between batches when every site has a witness, when there are no more branches to try, or at the round limit. Use `--rounds 0` for ordinary play alone.
+Use `--rounds 0` for ordinary play alone. For directed exploration, install the Z3 command-line solver on `PATH` (Debian package `z3`). The search uses two sources of constraints.
 
-JSON contains `covered`, `total` and `sites`. Each site maps observed routine addresses to a witness with seed, inputs and timed byte changes. Both address keys are decimal. An empty map means the search found no call there. A witness with changes may require a state that players cannot reach. Even full site coverage leaves open the possibility of additional targets. Keep these observations separate from static target sets.
+* Starting at an indirect call, follow unique operand definitions back through property and word reads. Check known property lengths against branch predicates and unpack candidate routine addresses using the story version. For a variable property number, dictionary data bytes suggest one-word inputs. An equality test against a dictionary address can also supply an input. Check the selector in the running VM before changing the global that supplies the object number. This targeted probe can supply an object even when no instruction stores to the global. The VM reads the actual target. A probe with a constant property number and no input predicate contributes observed calls only. This keeps branches in unrelated callbacks from suppressing probes of earlier states.
+* Walk backwards from outstanding calls through their callers, incorporating observed edges after each batch. For supported branches, Z3 solves individual 16-bit comparisons over global reads, bit operations and wrapping arithmetic. The interpreter traces each proposed global to a live read. It tries the changes together and checks the branch outcome. Ambiguous origins, loops in the expression and unsupported instructions leave the ordinary branch explorer available.
+
+The search stops between batches when every site has a witness, when the branch worklist is exhausted, or at the round limit. Unknown or unsatisfiable individual constraints do not establish that the site is unreachable.
+
+The JSON report separates four kinds of evidence.
+
+* `covered`, `total` and `sites`. Each call PC maps observed routine addresses to witnesses with the seed, inputs and timed byte changes. Both address keys are decimal. An empty map means no call was observed there.
+* `candidates` and `candidate_edges`. These describe initial property and constant table candidates and the number observed at the corresponding PCs. A candidate may be infeasible or change during play.
+* `guard_sides`. The counts refer to distinct required branch outcomes on the paths to each site, including alternative callers. Coverage counts outcomes retained for further branch exploration.
+* `resolution` remains open. A forced state may be impossible during ordinary play. Full site coverage cannot exclude additional targets. The results are evidence for analysis and leave the input IR intact.
 
 ## Checks
 

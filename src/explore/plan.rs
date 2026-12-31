@@ -1,0 +1,330 @@
+//! Derive VM input and state probes from reaching definitions of unresolved calls.
+mod solve;
+use super::{Side, Targets};
+use crate::{
+    Insn, Op, Operand, Pcs, Story,
+    idioms::flow::predicate,
+    zil_ir::{Guard, Producer},
+};
+use serde::Deserialize;
+pub(super) use solve::Model;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    io::Read,
+};
+
+#[derive(Deserialize)]
+struct Ir {
+    story: Identity,
+    routines: Vec<Routine>,
+}
+#[derive(Deserialize)]
+struct Identity {
+    sha256: String,
+}
+#[derive(Deserialize)]
+struct Routine {
+    id: u32,
+    instructions: Vec<Node>,
+}
+#[derive(Deserialize)]
+struct Node {
+    pc: u32,
+    #[serde(default)]
+    origins: Vec<Vec<Producer>>,
+    #[serde(default)]
+    guards: Vec<Guard>,
+    call: Option<Call>,
+}
+#[derive(Deserialize)]
+struct Call {
+    targets: StaticTargets,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StaticTargets {
+    Known(Vec<u32>),
+    Open(()),
+}
+
+impl Node {
+    fn origin(&self, n: usize) -> Option<Producer> {
+        let [origin] = self.origins.get(n)?.as_slice() else {
+            return None;
+        };
+        Some(*origin)
+    }
+    fn result(&self, n: usize) -> Option<u32> {
+        match self.origin(n)? {
+            Producer::Result(pc) => Some(pc),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Probe {
+    pub(super) variable: u8,
+    pub(super) input_dependent: bool,
+    selector: Operand,
+    cases: BTreeMap<u16, BTreeSet<u16>>,
+}
+impl Probe {
+    pub(super) fn values(&self, machine: &crate::Machine) -> Option<&BTreeSet<u16>> {
+        let key = match self.selector {
+            Operand::Variable(v) => machine.peek_variable(v),
+            _ => self.selector.constant(),
+        }?;
+        self.cases.get(&key)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct References {
+    calls: BTreeMap<u32, (u32, Vec<Side>)>,
+    callers: BTreeMap<u32, Vec<u32>>,
+    pub(super) models: BTreeMap<Side, solve::Model>,
+    pub(super) sites: Pcs,
+    pub(super) inputs: BTreeSet<String>,
+    pub(super) probes: BTreeMap<u32, Probe>,
+    candidates: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+struct Slice<'a> {
+    code: BTreeMap<u32, (&'a Node, Insn)>,
+    routines: BTreeSet<u32>,
+}
+
+impl Slice<'_> {
+    fn guard(&self, g: Guard, reader: u32, size: u16) -> Option<bool> {
+        let (node, insn) = self.code.get(&g.pc)?;
+        let values: Vec<_> = node
+            .origins
+            .iter()
+            .enumerate()
+            .map(|(n, _)| match node.origin(n)? {
+                Producer::Constant(c) => Some(c),
+                Producer::Result(pc) => {
+                    let (len, op) = self.code.get(&pc)?;
+                    (op.op == Op::GetPropLen && len.result(0) == Some(reader)).then_some(size)
+                }
+                _ => None,
+            })
+            .collect();
+        predicate(insn.op, &values).map(|p| p == g.when)
+    }
+
+    fn property(&self, pc: u32) -> Option<(Insn, usize)> {
+        let (site, call) = self.code.get(&pc)?;
+        let source = site.result(call.routine_place()?)?;
+        let (load, insn) = self.code.get(&source)?;
+        match insn.op {
+            Op::GetProp => Some((*insn, 0)),
+            Op::Loadw => {
+                let (_, address) = self.code.get(&load.result(0)?)?;
+                let index = insn.operands()[1].constant()?;
+                (address.op == Op::GetPropAddr).then_some((*address, 2 * usize::from(index)))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl References {
+    /// Reach the guards of the outstanding calls through their possible callers.
+    pub(super) fn dependencies(&self, observed: &Targets, all: bool) -> BTreeSet<Side> {
+        let mut new = BTreeMap::<u32, Vec<u32>>::new();
+        for (&pc, edges) in observed {
+            for &target in edges.keys() {
+                new.entry(target).or_default().push(pc);
+            }
+        }
+        let mut pending: Vec<_> = self
+            .sites
+            .iter()
+            .filter(|pc| all || observed.get(pc).is_none_or(BTreeMap::is_empty))
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut result = BTreeSet::new();
+        while let Some(pc) = pending.pop() {
+            if !visited.insert(pc) {
+                continue;
+            }
+            let (owner, guards) = &self.calls[&pc];
+            result.extend(guards);
+            for map in [&self.callers, &new] {
+                pending.extend(map.get(owner).into_iter().flatten());
+            }
+        }
+        result
+    }
+
+    pub(crate) fn report(&self, found: &super::Explored, targets: &Targets) -> serde_json::Value {
+        let paths = self.dependencies(targets, true);
+        let reached = found
+            .sides
+            .iter()
+            .filter(|s| paths.contains(&s.side))
+            .count();
+        let total = self.candidates.values().map(BTreeSet::len).sum::<usize>();
+        let hits = self
+            .candidates
+            .iter()
+            .map(|(p, cs)| cs.iter().filter(|t| targets[p].contains_key(t)).count())
+            .sum::<usize>();
+        serde_json::json!({
+            "total":targets.len(),"covered":targets.values().filter(|v|!v.is_empty()).count(),
+            "sites":targets,"candidates":self.candidates,
+            "candidate_edges":{"total":total,"covered":hits},
+            "guard_sides":{"total":paths.len(),"covered":reached},
+            "resolution":"open"
+        })
+    }
+
+    pub(crate) fn read(
+        story: &Story,
+        source: impl Read,
+        solve: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let ir: Ir = serde_json::from_reader(source)?;
+        if ir.story.sha256 != story.sha256() {
+            return Err("IR belongs to a different story".into());
+        }
+        let mut refs = Self::default();
+        let mut slice = Slice {
+            code: BTreeMap::new(),
+            routines: BTreeSet::new(),
+        };
+        for routine in &ir.routines {
+            slice.routines.insert(routine.id);
+            for node in &routine.instructions {
+                let insn = story.decode(node.pc)?;
+                if let Some(call) = &node.call {
+                    if insn.routine_place().is_none() {
+                        return Err(format!("invalid call PC {}", node.pc).into());
+                    }
+                    match &call.targets {
+                        StaticTargets::Open(_) => refs.sites.insert(node.pc),
+                        StaticTargets::Known(targets) => {
+                            for &target in targets {
+                                refs.callers.entry(target).or_default().push(node.pc);
+                            }
+                        }
+                    }
+                }
+                slice.code.insert(node.pc, (node, insn));
+            }
+        }
+        for routine in &ir.routines {
+            for node in routine.instructions.iter().filter(|n| n.call.is_some()) {
+                let mut guards = Vec::new();
+                for g in &node.guards {
+                    let b = slice
+                        .code
+                        .get(&g.pc)
+                        .and_then(|(_, i)| i.branch)
+                        .ok_or("invalid guard PC")?;
+                    guards.push(Side {
+                        pc: g.pc,
+                        taken: b.when == g.when,
+                    });
+                }
+                refs.calls.insert(node.pc, (routine.id, guards));
+            }
+        }
+        if solve {
+            refs.models = solve::models(&slice, &refs.dependencies(&Targets::new(), true))?;
+        }
+        refs.probes(story, &slice)?;
+        Ok(refs)
+    }
+
+    fn probes(&mut self, story: &Story, slice: &Slice) -> Result<(), crate::Error> {
+        let objects = story.objects()?;
+        let words = story.dictionary()?;
+        let mut keys = BTreeMap::<u8, BTreeSet<&str>>::new();
+        let mut literals = BTreeMap::new();
+        for w in &words {
+            literals.insert(w.address, w.text.as_str());
+            for &byte in &w.data {
+                keys.entry(byte).or_default().insert(w.text.as_str());
+            }
+        }
+        for pc in self.sites.iter() {
+            let (site, call) = slice.code[&pc];
+            if let Some((_, load)) = call
+                .routine_place()
+                .and_then(|n| site.result(n))
+                .and_then(|p| slice.code.get(&p))
+                && load.op == Op::Loadw
+                && let [Some(base), Some(index)] = [0, 1].map(|i| load.operands()[i].constant())
+                && let Ok(packed) = story
+                    .memory()
+                    .word(u32::from(base.wrapping_add(index.wrapping_mul(2))))
+                && packed != 0
+            {
+                let addr = story.layout().routine(packed);
+                if slice.routines.contains(&addr) {
+                    self.candidates.entry(pc).or_default().insert(addr);
+                }
+            }
+            let Some((read, offset)) = slice.property(pc) else {
+                continue;
+            };
+            let [Operand::Variable(variable @ 16..), key] = read.operands() else {
+                continue;
+            };
+            let guards = &slice.code[&pc].0.guards;
+            let required: BTreeSet<_> = guards
+                .iter()
+                .filter(|g| g.when)
+                .filter_map(|g| slice.code.get(&g.pc))
+                .filter(|(_, i)| i.op == Op::Je)
+                .flat_map(|(_, i)| i.operands())
+                .filter_map(|op| op.constant())
+                .filter_map(|k| literals.get(&u32::from(k)).copied())
+                .collect();
+            for object in &objects {
+                for field in &object.properties {
+                    if key.constant().is_some_and(|id| id != u16::from(field.id))
+                        || guards.iter().any(|g| {
+                            slice.guard(*g, read.pc, field.data.len() as u16) == Some(false)
+                        })
+                    {
+                        continue;
+                    }
+                    let Some(bytes) = field.data.get(offset..offset + 2) else {
+                        continue;
+                    };
+                    let packed = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    let target = story.layout().routine(packed);
+                    if packed == 0 || !slice.routines.contains(&target) {
+                        continue;
+                    }
+                    self.candidates.entry(pc).or_default().insert(target);
+                    let options = if key.constant().is_some() {
+                        Some(&required)
+                    } else {
+                        keys.get(&field.id)
+                    };
+                    if let Some(words) = options {
+                        self.inputs.extend(words.iter().map(|s| s.to_string()));
+                    }
+                    self.probes
+                        .entry(read.pc)
+                        .or_insert_with(|| Probe {
+                            variable: *variable,
+                            input_dependent: key.constant().is_none() || !required.is_empty(),
+                            selector: *key,
+                            cases: BTreeMap::new(),
+                        })
+                        .cases
+                        .entry(u16::from(field.id))
+                        .or_default()
+                        .insert(object.id);
+                }
+            }
+        }
+        Ok(())
+    }
+}

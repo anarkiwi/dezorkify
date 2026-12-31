@@ -102,6 +102,7 @@ COPY --from=measure /quality/report.json /
 COPY --from=measure /timing/report.json /archive.json
 
 FROM dependencies AS test
+RUN apt-get update && apt-get install -y --no-install-recommends z3 && rm -rf /var/lib/apt/lists/*
 COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
 ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
 COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
