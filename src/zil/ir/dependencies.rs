@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Default, Serialize)]
 pub struct Dependencies {
+    pub table_writes: super::TableWrites,
     pub regions: Vec<Location>,
     pub routines: Vec<Footprint>,
     /// Summary indices in effect_paths.contexts order.
@@ -232,6 +233,9 @@ impl Regions {
             }
             Save | Restore | SaveUndo | RestoreUndo | Restart | Throw => {
                 both(&mut a, self.id(Unknown))
+            }
+            OutputStream if super::code::interpreter_stream(ins) => {
+                both(&mut a, self.id(Interpreter))
             }
             Print | PrintRet | PrintChar | PrintNum | PrintUnicode | NewLine | SetTextStyle
             | SetColour | SetTrueColour | BufferMode | SetCursor | EraseLine | EraseWindow
@@ -538,7 +542,13 @@ impl Graph<'_> {
             .routines
             .iter()
             .flat_map(|b| &b.instructions)
-            .any(|l| l.insn.op == Op::OutputStream);
+            .any(|l| {
+                l.insn.op == Op::OutputStream
+                    && matches!(
+                        l.insn.operands().first().and_then(|v| v.constant()),
+                        None | Some(3)
+                    )
+            });
         for body in &self.ir.routines {
             let mut accesses = vec![];
             let mut callees = BTreeSet::new();
@@ -829,7 +839,7 @@ fn referents(ir: &Ir) -> Vec<Referent> {
         .collect()
 }
 
-pub(super) fn build(ir: &Ir, layout: &Layout) -> Dependencies {
+pub(super) fn build(ir: &Ir, layout: &Layout, facts: &crate::Facts) -> Dependencies {
     let mut regions = Regions::default();
     let unknown = regions.id(Region::Unknown);
     let mut graph = Graph {
@@ -928,6 +938,7 @@ pub(super) fn build(ir: &Ir, layout: &Layout) -> Dependencies {
             .retain(|a| !a.reads.is_empty() || !a.writes.is_empty());
     }
     Dependencies {
+        table_writes: super::writes::build(ir, layout, facts),
         regions: locations,
         routines: graph.frames,
         contexts,
