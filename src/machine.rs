@@ -173,7 +173,7 @@ pub(crate) struct Halt;
 pub(crate) type Step<T> = Result<T, Halt>;
 
 /// Random numbers as Frotz makes them.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Random {
     seed: u32,
     state: u32,
@@ -227,7 +227,7 @@ impl Random {
 }
 
 /// An input instruction that is not complete.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Pending {
     /// The text buffer and the parse buffer, for a line.
     pub line: Option<(u16, u16)>,
@@ -256,7 +256,7 @@ pub(crate) enum Status {
 }
 
 /// A table that output stream 3 writes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Table {
     pub address: u16,
     pub count: u16,
@@ -265,7 +265,7 @@ pub(crate) struct Table {
 }
 
 /// What the interpreter goes on with when a routine that it called has returned.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Interrupted {
     /// The value of the routine tells whether to end the input.
     Input(Pending),

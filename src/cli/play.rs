@@ -1,4 +1,6 @@
 //! The commands that run a story.
+mod diff;
+
 use crate::{
     Config, Coverage, End, Exploration, InputError, Job, Machine, Mask, Observer, Program,
     Repeated, Seen, Snapshot, Stop, Story, batch::each, explore::answer, run_batch,
@@ -31,6 +33,9 @@ pub struct Run {
     /// Print a line of JSON for each stop.
     #[arg(long)]
     json: bool,
+    /// Print a JSON state diff for each input, starting at the first prompt.
+    #[arg(long)]
+    diff: bool,
     #[arg(skip)]
     fit_line: bool,
 }
@@ -43,6 +48,7 @@ impl Run {
             seed,
             budget,
             json: true,
+            diff: false,
             fit_line,
         }
     }
@@ -202,6 +208,8 @@ pub(super) fn observed(
         ..Config::default()
     };
     let mut machine = Machine::new(program.clone(), config);
+    let mut trace = diff::Trace::default();
+    let mut buffer = String::new();
     loop {
         let stop = machine.run(observer, options.budget);
         stopped(&machine);
@@ -210,7 +218,7 @@ pub(super) fn observed(
             Stop::Line { timer, .. } | Stop::Key { timer } => timer,
             _ => None,
         };
-        if options.json {
+        if options.json || options.diff {
             let (room, typed) = match stop {
                 Stop::Line { room, typed, .. } => (Some(room), Some(typed)),
                 _ => (None, None),
@@ -233,8 +241,12 @@ pub(super) fn observed(
                     _ => None,
                 },
             };
-            serde_json::to_writer(&mut *out, &report)?;
-            writeln!(out)?;
+            if options.diff {
+                trace.stop(machine.snapshot(), &buffer, report, out)?;
+            } else {
+                serde_json::to_writer(&mut *out, &report)?;
+                writeln!(out)?;
+            }
         } else {
             out.write_all(output.text.as_bytes())?;
         }
@@ -242,14 +254,15 @@ pub(super) fn observed(
         if let Stop::Fault(fault) = stop {
             return Err(fault.into());
         }
-        let mut line = String::new();
+        buffer.clear();
         if !matches!(stop, Stop::Line { .. } | Stop::Key { .. })
-            || inputs.read_line(&mut line)? == 0
+            || inputs.read_line(&mut buffer)? == 0
         {
             return Ok(());
         }
-        let line = line.trim_end_matches(['\n', '\r']);
-        if echo && !options.json {
+        buffer.truncate(buffer.trim_end_matches(['\n', '\r']).len());
+        let line = buffer.as_str();
+        if echo && !options.json && !options.diff {
             writeln!(out, "{line}")?;
         }
         let line = match stop {

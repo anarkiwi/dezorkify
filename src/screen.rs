@@ -42,7 +42,7 @@ const TRUE_COLOURS_OF_TEXT: (u16, u16) = (0, 0x7fff);
 const TRANSCRIPT: u16 = 1 << 2;
 
 /// All versions keep their windows as version 6 does. A character is one unit wide and high.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Screen {
     /// Whether output stream 1 is on.
     pub on: bool,

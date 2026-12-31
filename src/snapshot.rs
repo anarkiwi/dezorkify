@@ -277,6 +277,16 @@ impl Snapshot {
         found
     }
 
+    /// Only the bytes of a changed range, including ranges across pages.
+    pub(crate) fn bytes(&self, range: Range<u32>) -> Vec<u8> {
+        range
+            .map(|address| {
+                let index = address as usize / PAGE;
+                page(&self.0.first[index], &self.0.play.pages[index]).bytes[address as usize % PAGE]
+            })
+            .collect()
+    }
+
     /// A copy of dynamic memory.
     pub fn memory(&self) -> Vec<u8> {
         let whole = &*self.0;
