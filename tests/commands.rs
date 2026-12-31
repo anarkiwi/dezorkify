@@ -405,3 +405,145 @@ fn pcode_prints_a_module() {
     assert!(functions(&reached) > 5);
     assert!(functions(&pcode(&[])) >= functions(&reached));
 }
+
+#[test]
+fn run_replays_typed_inputs_without_losing_timeouts_or_terminators() {
+    let files = Files::new(
+        "{\"key\":84}\n\"timeout\"\n\"timeout\"\n{\"key\":76}\n{\"ended\":[\"ab\",129]}\n",
+    );
+    let run = files.run("run", "keys", &["--diff", "--inputs-json"]);
+    assert!(run.status.success(), "{:?}", run.stderr);
+    let rows = lines(&run);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["input"]["key"], 84);
+    assert_eq!(rows[1]["input"], "timeout");
+    assert_eq!(rows[2]["text"], "0 2\n");
+    assert_eq!(rows[4]["text"], "129 2\n");
+    let files = Files::new("{\"line\":\"k\"}\n{\"key\":132}\n");
+    let run = files.run("run", "repeat", &["--diff", "--inputs-json"]);
+    assert!(run.status.success());
+    assert_eq!(lines(&run)[1]["text"], "132\n>");
+    for invalid in ["\"timeout\"", "{\"key\":256}", "{\"line\":\"abc\"}"] {
+        assert!(
+            !Files::new(invalid)
+                .run("run", "keys", &["--inputs-json"])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn baseline_preserves_story_and_live_memory() {
+    let files = Files::new("c\n");
+    let run = files.run("run", "play", &["--diff", "--baseline"]);
+    assert!(run.status.success(), "{:?}", run.stderr);
+    let rows = lines(&run);
+    assert_eq!(rows.len(), 2);
+    let start = &rows[0];
+    assert_eq!(start["move"], 0);
+    assert_eq!(start["text"], "ready\n>");
+    assert!(start["input"].is_null() && start.get("execution").is_none());
+    let initial = &start["baseline"];
+    let bytes = std::fs::read(files.path("play")).unwrap();
+    assert_eq!(initial["story"], serde_json::json!(bytes));
+    let program = play::program(bytes);
+    let mut machine = dezorkify::Machine::new(program, dezorkify::Config::default());
+    machine.run(&mut (), play::BUDGET);
+    assert_eq!(
+        initial["dynamic"],
+        serde_json::json!(machine.snapshot().memory())
+    );
+    assert_eq!(initial["globals"][0], machine.global(16));
+    assert_eq!(initial["info"]["version"], 5);
+    assert!(
+        initial["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["name"] == "ball"
+                && o["properties"].as_array().is_some_and(|p| !p.is_empty()))
+    );
+    assert_eq!(start["state"]["pc"], machine.pc());
+    assert_eq!(rows[1], lines(&files.run("run", "play", &["--diff"]))[0]);
+}
+
+#[test]
+fn trace_preserves_transient_writes_and_reports_first_visits() {
+    let files = Files::new("hello\nhello\nd\nb\n");
+    let run = files.run("run", "repeat", &["--diff", "--trace"]);
+    assert!(run.status.success(), "{:?}", run.stderr);
+    let rows = lines(&run);
+    let plain = lines(&files.run("run", "repeat", &["--diff"]));
+    assert_eq!(rows.len(), 5);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut steps = 0;
+    for (index, row) in rows.iter().enumerate() {
+        let execution = &row["execution"];
+        let events = execution["events"].as_array().unwrap();
+        let mut covered = Vec::new();
+        for event in events {
+            if let Some(pc) = event["step"].as_u64() {
+                steps += 1;
+                if seen.insert(pc) {
+                    covered.push(pc);
+                }
+            }
+        }
+        assert_eq!(row["steps"], steps);
+        assert_eq!(execution["covered"], serde_json::json!(covered));
+        if index > 0 {
+            let mut actual = row.clone();
+            actual.as_object_mut().unwrap().remove("execution");
+            assert_eq!(actual, plain[index - 1]);
+        }
+    }
+    let events = |n: usize| rows[n]["execution"]["events"].as_array().unwrap();
+    assert_eq!(rows[2]["memory"], serde_json::json!([]));
+    let globals = rows[0]["baseline"]["info"]["map"]["globals"]
+        .as_u64()
+        .unwrap();
+    let writes: Vec<_> = events(2)
+        .iter()
+        .map(|e| &e["write"])
+        .filter(|w| w[1] == globals + 6)
+        .map(|w| (&w[3], &w[4]))
+        .collect();
+    assert_eq!(
+        serde_json::json!(writes),
+        serde_json::json!([[0, 13], [13, 0]])
+    );
+    let text = &rows[0]["state"]["pending"]["line"][0];
+    assert_eq!(
+        events(2)[0],
+        serde_json::json!({"read": [rows[1]["pc"], text, 1, 60]})
+    );
+    for kind in ["call", "leave", "branch"] {
+        assert!(events(2).iter().any(|e| e.get(kind).is_some()), "{kind}");
+    }
+    assert!(events(3).iter().any(|e| e["random"][1] == 6));
+    assert!(events(4).iter().any(|e| e.get("reset").is_some()));
+}
+
+#[test]
+fn path_report_with_and_without_trace() {
+    let files = Files::new("k\nA\n");
+    let path = files.path("paths.json");
+    let option = format!("--coverage={}", path.display());
+    let run = files.run("run", "repeat", &[&option, "--diff", "--trace"]);
+    assert!(run.status.success(), "{:?}", run.stderr);
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let report = read();
+    let mut covered: Vec<_> = lines(&run)
+        .iter()
+        .flat_map(|r| r["execution"]["covered"].as_array().unwrap().clone())
+        .collect();
+    covered.sort_by_key(|p| p.as_u64());
+    assert_eq!(report["executed"], serde_json::json!(covered));
+    assert!(report["instructions"]["hit"].as_u64().unwrap() > 0);
+    assert!(report["branch_outcomes"]["hit"].as_u64().unwrap() > 0);
+    assert!(!files.run("run", "repeat", &[&option]).status.success());
+    std::fs::remove_file(&path).unwrap();
+    assert!(files.run("run", "repeat", &[&option]).status.success());
+    assert_eq!(report, read());
+}

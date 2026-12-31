@@ -364,6 +364,164 @@ fn a_length_that_equals_a_string_address() {
 }
 
 #[test]
+fn direction_tables_share_a_dynamic_selector() {
+    let original = compile(
+        r#"<VERSION 5>
+<DIRECTIONS EAST IN>
+<PUTPROP EAST PROPSPEC>
+<PUTPROP IN PROPSPEC>
+<CONSTANT PATH <TABLE 17>>
+<CONSTANT DOOR <TABLE 23>>
+<GLOBAL DIR 0>
+<OBJECT ROOM (EAST ,PATH) (IN ,DOOR)>
+<SYNTAX TEST = CHECK>
+<ROUTINE CHECK () <RTRUE>>
+<ROUTINE GO () <SETG DIR ,P?IN>
+  <TELL N <GET <GETP ,ROOM ,P?EAST> 0> " " N <GET <GETP ,ROOM ,DIR> 0>>
+  <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("(EAST T"), "{source}");
+    assert!(source.contains("(IN ,T"), "{source}");
+    assert_eq!(zap::play(&compile(&source, 5), ""), "17 23");
+}
+
+#[test]
+fn high_bytes_in_a_counted_byte_vector_are_not_addresses() {
+    let original = compile(
+        r#"<VERSION 3>
+<OBJECT BAG>
+<GLOBAL ITEMS <TABLE (BYTE) 3 134 199 215>>
+<GLOBAL INDEX 3>
+<ROUTINE GO () <TELL N <GETB ,ITEMS ,INDEX>> <QUIT>>"#,
+        3,
+    );
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("(BYTE) 3 134 199 215"), "{source}");
+    assert_eq!(zap::play(&compile(&source, 3), ""), "215");
+}
+
+#[test]
+fn scan_keys_can_be_packed_callbacks() {
+    let original = compile(
+        r#"<VERSION 5>
+<OBJECT BAG>
+<GLOBAL QUEUE <ITABLE 2048>>
+<ROUTINE FIRST () <RTRUE>>
+<GLOBAL ALIAS FIRST>
+<ROUTINE SECOND () <RFALSE>>
+<ROUTINE FIND-IT (KEY) <INTBL? .KEY ,QUEUE 2 132>>
+<ROUTINE LOOK-UP (KEY) <FIND-IT .KEY>>
+<ROUTINE GO ()
+  <FIRST> <SECOND>
+  <TELL N <GETB ,ALIAS 0>>
+  <PUT ,QUEUE 0 ,FIRST>
+  <LOOK-UP ,FIRST> <LOOK-UP ,SECOND>
+  <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(original).unwrap();
+    let globals = story.layout().globals as usize;
+    let packed = u16::from_be_bytes([story.bytes()[globals + 2], story.bytes()[globals + 3]]);
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains(&format!("<CONSTANT T{packed:X} ")));
+    assert!(
+        source
+            .lines()
+            .any(|line| line.trim_start().starts_with("<R")
+                && line.contains(&format!(" ,R{:X}>", story.layout().routine(packed)))),
+        "{source}"
+    );
+}
+
+#[test]
+fn vocabulary_records_relocate_counted_spellings() {
+    let original = compile(
+        r#"<VERSION 5>
+<OBJECT BAG>
+<CONSTANT LABEL <TABLE (BYTE) 3 66 97 103>>
+<GLOBAL RECORD <TABLE <VOC "BAG" NOUN> ,LABEL 0>>
+<ROUTINE GO () <TELL N <GETB <GET ,RECORD 1> 1>> <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains(r#"<VOC "BAG"> T"#), "{source}");
+    assert_eq!(zap::play(&compile(&source, 5), ""), "66");
+}
+
+#[test]
+fn punctuation_references_follow_the_rebuilt_dictionary() {
+    let bytes = compile(
+        r#"<VERSION 3>
+<SETG SIBREAKS ".,\"!'">
+<VOC "INT.N" ADJ>
+<VOC "INT.N" NOUN>
+<VOC "1ST" ADJ>
+<ADJ-SYNONYM \1ST F\.C>
+<GLOBAL INPUT <ITABLE BYTE 80>>
+<GLOBAL LEXBUF <ITABLE BYTE 80>>
+<ROUTINE GO ()
+  <PUTB ,INPUT 0 78>
+  <PUTB ,LEXBUF 0 10>
+  <READ ,INPUT ,LEXBUF>
+  <COND (<AND <EQUAL? <GET ,LEXBUF 1> ,W?\,>
+              <EQUAL? <GET ,LEXBUF 3> ,W?\">
+              <EQUAL? <GET ,LEXBUF 5> ,W?\.>>
+         <TELL "matched">)>
+  <QUIT>>"#,
+        3,
+    );
+    let story = Story::new(bytes).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    for token in [r"W?\,", r#"W?\""#, r"W?\."] {
+        assert!(source.contains(token), "{source}");
+    }
+    let bytes = compile(&source, 3);
+    assert_eq!(zap::play(&bytes, ",\"."), "matched");
+    let dict = usize::from(u16::from_be_bytes([bytes[8], bytes[9]]));
+    assert_eq!(&bytes[dict + 1..dict + 6], b".,\"!'");
+    let rebuilt = Story::new(bytes).unwrap().dictionary().unwrap();
+    for entry in story
+        .dictionary()
+        .unwrap()
+        .iter()
+        .filter(|w| w.data[0] & 32 != 0)
+    {
+        let word = rebuilt.iter().find(|w| w.text == entry.text).unwrap();
+        assert_eq!(word.data, entry.data, "{}", word.text);
+    }
+}
+
+#[test]
+fn numeric_property_sharing_a_packed_string_address() {
+    let bytes = world::World {
+        version: 8,
+        code: "go(0)
+            get_prop 1 6 -> sp
+            jl sp 0 ?done
+            get_prop 1 5 -> sp
+            print_paddr sp
+            done:
+            quit"
+            .into(),
+        texts: vec![("msg", "hello")],
+        objects: vec![(0, vec![(6, "@msg".into()), (5, "@msg".into())])],
+        words: vec![("test", vec![0; 3])],
+    }
+    .story();
+    let story = Story::new(bytes).unwrap();
+    let objects = story.objects().unwrap();
+    let packed = u16::from_be_bytes(objects[0].properties[0].data.as_slice().try_into().unwrap());
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains(&format!("(PROP6 {packed})")), "{source}");
+    assert!(source.contains("(PROP5 \"hello\")"), "{source}");
+}
+
+#[test]
 fn named_block_exit_in_v5() {
     let bytes = compile("<VERSION 5> <ROUTINE GO () <QUIT>>", 5);
     let story = Story::new(bytes).unwrap();
@@ -1607,4 +1765,77 @@ fn initial_memory_is_opt_in_and_excludes_file_padding() {
         image["bytes"],
         serde_json::to_value(&story.bytes()[..length]).unwrap()
     );
+}
+
+#[test]
+fn short_room_destinations_and_word_exit_callbacks() {
+    let original = compile(
+        r#"<VERSION 5>
+<DIRECTIONS NORTH>
+<PROPDEF NORTH 0
+ (NORTH TO N:FIX = <BYTE .N>)
+ (NORTH PER F:FCN = <WORD .F>)>
+<OBJECT GATE (NORTH PER CROSS)>
+<OBJECT PATH (NORTH TO 1)>
+<SYNTAX TEST = CROSS>
+<ROUTINE CROSS () <RETURN 42>>
+<ROUTINE GO ()
+  <TELL N <GETB <GETPT ,PATH ,P?NORTH> 0> " " N <APPLY <GETP ,GATE ,P?NORTH>>>
+  <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("(NORTH PER "), "{source}");
+    assert_eq!(zap::play(&compile(&source, 5), ""), "1 42");
+}
+
+#[test]
+fn signed_comparison_does_not_hide_a_scan_table_global() {
+    let original = compile(
+        r#"<VERSION 5>
+<GLOBAL INDEX-TABLE <TABLE (BYTE) 10 20 30 40>>
+<ROUTINE GO () <CHECK>>
+<ROUTINE CHECK ("AUX" SLOT)
+  <SET SLOT <INTBL? 30 ,INDEX-TABLE 4 1>>
+  <COND (<L? ,INDEX-TABLE 0> <TELL "high ">)>
+  <TELL N <- .SLOT ,INDEX-TABLE>>
+  <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("(BYTE) 10 20 30 40"), "{source}");
+    assert!(!source.contains("<L? ,G"), "{source}");
+    assert_eq!(zap::play(&compile(&source, 5), ""), "2");
+}
+
+#[test]
+fn direction_and_price_can_share_a_property() {
+    let original = compile(
+        r#"<VERSION 3>
+<DIRECTIONS NORTH>
+<PROPDEF NORTH 0 (NORTH TO R:OBJECT = <OBJECT .R>) (NORTH N:FIX = <WORD .N>)>
+<ROOM RM (NORTH TO RM)>
+<OBJECT COIN (NORTH 24)>
+<ROUTINE GO () <TELL N <GETP ,RM ,P?NORTH> " " N <GETP ,COIN ,P?NORTH>> <QUIT>>"#,
+        3,
+    );
+    assert_eq!(
+        zap::play(&rebuild(&original, 3), ""),
+        zap::play(&original, "")
+    );
+}
+
+#[test]
+fn adjective_number_gap_without_an_existing_synonym() {
+    let original = compile(
+        r#"<VERSION 3>
+<VOC "PURPLE" ADJ>
+<VOC "PALE" ADJ>
+<VOC "PURPLE-ADJ" ADJ>
+<ROUTINE GO () <TELL N <GETB ,W?PURPLE 5> " " N <GETB ,W?PALE 5>> <QUIT>>"#,
+        3,
+    );
+    assert_eq!(zap::play(&rebuild(&original, 3), ""), "253 254");
 }

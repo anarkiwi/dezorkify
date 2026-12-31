@@ -40,7 +40,7 @@ impl Default for Config {
 }
 
 /// What the player does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Input {
     /// A line that the return key ends.

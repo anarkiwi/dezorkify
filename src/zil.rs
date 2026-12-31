@@ -47,7 +47,10 @@ struct Symbols<'a> {
     actions: grammar::Actions,
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
+    forms: BTreeSet<u32>,
+    shuffled: BTreeSet<u16>,
     text_tables: BTreeSet<u32>,
+    byte_vectors: BTreeSet<u32>,
     rulebooks: BTreeSet<u32>,
     experimental_inform: bool,
 }
@@ -301,7 +304,10 @@ impl<'a> Symbols<'a> {
             actions: grammar::Actions::default(),
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
+            forms: BTreeSet::new(),
+            shuffled: BTreeSet::new(),
             text_tables: BTreeSet::new(),
+            byte_vectors: BTreeSet::new(),
             rulebooks: BTreeSet::new(),
             experimental_inform: false,
         })
@@ -442,6 +448,19 @@ impl Writer<'_> {
         x: Operand,
     ) -> Option<String> {
         let n = x.constant()?;
+        if line.insn.op == Op::Store
+            && i == 1
+            && let Some(v) = line.insn.operands()[0]
+                .constant()
+                .and_then(|v| u8::try_from(v).ok())
+            && self.found.types.arithmetic.contains(&v)
+            && !matches!(
+                self.found.types.globals[usize::from(v)],
+                Kind::Table | Kind::Routine | Kind::Text
+            )
+        {
+            return Some((n as i16).to_string());
+        }
         // ZILF sorts the string pool, so the empty string is its lower bound.
         if i == 2 && self.found.string_bounds.contains(&line.insn.pc) {
             return Some(quote(""));
@@ -494,6 +513,12 @@ impl Writer<'_> {
             && let Some(name) = actions.action_name(line.insn.operands(), i, n)
         {
             return Some(plan.literal(line.insn, i, Kind::Action, n, format!(",ACT-{name}")));
+        }
+        if line.insn.op == Op::Je
+            && self.found.shuffled.contains(&n)
+            && let Ok((text, _)) = self.story.text(self.story.layout().string(n))
+        {
+            return Some(quote(&text));
         }
         let kind = self.found.types.literals.get(&key)?;
         let v3 = self.story.layout().version == 3;
@@ -553,6 +578,20 @@ impl Writer<'_> {
                 }
             })
             .collect();
+        // The original sign of a fixed scan base can select the direction
+        // of address subtraction even when relocation changes its high bit.
+        if matches!(op, Jl | Jg)
+            && let [Operand::Variable(v), zero] = ins.operands()
+            && zero.constant() == Some(0)
+            && self.found.types.fixed_scans.contains(v)
+            && let Ok(n) = self
+                .story
+                .memory()
+                .word(self.story.layout().globals + 2 * u32::from(*v - 16))
+            && self.found.tables.contains(&u32::from(n))
+        {
+            args[0] = (n as i16).to_string();
+        }
         if alternatives != 0 && matches!(op, Add | Sub | And | Or | Mul) && args.len() == 2 {
             // Dropping a physical POP would change subsequent stack accesses.
             let keep = (0..2)
@@ -1103,17 +1142,12 @@ fn render(
     } else {
         None
     };
-    let word_name = if symbols.parser.is_some() {
-        v6::word_name
-    } else {
-        data::word_name
-    };
     let words = if let Some(parser) = &symbols.inform {
         parser.names.clone()
     } else {
         dictionary
             .iter()
-            .filter_map(|w| Some((w.address, word_name(w)?)))
+            .filter_map(|w| Some((w.address, data::word_name(w)?)))
             .collect()
     };
     let tree = story.objects().map_err(|e| e.to_string())?;
@@ -1138,13 +1172,22 @@ fn render(
         story,
         &symbols,
         &tree,
+        &dictionary,
         grammar.as_ref().and_then(|g| g.base),
     )
     .map_err(|e| e.to_string())?;
     symbols.rulebooks = tables.rulebooks;
     symbols.tables = tables.bounds;
     symbols.pointers = tables.pointers;
+    symbols.forms = tables.forms;
+    symbols.shuffled = tables.shuffled;
     symbols.text_tables = tables.text_tables;
+    symbols.byte_vectors = tables.byte_vectors;
+    symbols
+        .types
+        .callback_arguments(symbols.code, story.layout(), |n| {
+            words.contains_key(&n) || symbols.tables.contains(&n)
+        });
     symbols.name_callbacks(story, &tree);
     if symbols.parser.is_some()
         && let Some((source, addresses)) = lalr::emit(story, &symbols, &dictionary)
@@ -1174,6 +1217,19 @@ fn render(
         found.version,
         u16::from_be_bytes([story.bytes()[2], story.bytes()[3]])
     );
+    let dict = story.layout().dictionary as usize;
+    if let Some(&len) = story.bytes().get(dict)
+        && let Some(chars) = story.bytes().get(dict + 1..dict + 1 + usize::from(len))
+        && chars != b",.\""
+        && chars.iter().all(u8::is_ascii_graphic)
+    {
+        writeln!(
+            out,
+            "<SETG SIBREAKS {}>",
+            quote(&String::from_utf8_lossy(chars))
+        )
+        .unwrap();
+    }
     if found.version >= 5 {
         out.push_str("<SETG DO-FUNNY-RETURN? <>>\n");
     }

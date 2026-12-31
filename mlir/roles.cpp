@@ -362,8 +362,13 @@ public:
       }
     for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
       unsigned role = Numeric;
-      if (source && isa<arith::AddIOp, arith::SubIOp, arith::CmpIOp>(op))
+      if (source && isa<arith::AddIOp, arith::SubIOp, arith::CmpIOp>(op)) {
+        // Ordered comparisons constrain the value, not an address literal
+        // on the opposite side of the comparison.
+        if (isa<arith::CmpIOp>(op))
+          direct[operand] |= Numeric;
         continue;
+      }
       if ((i == 0 && isa<z::Loadw, z::Loadb, z::Proplen>(op)) ||
           (i == 1 && isa<z::Storew, z::Storeb, z::Scan>(op)) ||
           (i < 2 && isa<z::Line, z::Copy>(op)))
@@ -692,7 +697,8 @@ public:
       if (isa<z::Prop>(op)) {
         int p = literal(op->getOperand(1));
         if (p >= 0)
-          properties[p] |= direct.lookup(op->getResult(0)) & Address;
+          properties[p] |=
+              direct.lookup(op->getResult(0)) & (Address | Numeric);
       }
       if (isa<z::Loadw>(op)) {
         readers.insert(op->getOperand(0));
@@ -717,9 +723,12 @@ public:
       if (key < 256)
         emit("global", key, 0, get(v));
       else {
-        unsigned mask = properties.lookup(key - 256);
+        unsigned use = properties.lookup(key - 256);
+        unsigned mask = use & Address;
         if (!mask && (get(v) & Scalar) == Object)
           mask = Object;
+        if (!mask && (use & Numeric) && !(get(v) & (Scalar & ~Numeric)))
+          mask = Numeric;
         emit("property", key - 256, 0, mask);
       }
     }

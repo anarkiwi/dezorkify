@@ -264,3 +264,45 @@ fn a_main_routine_that_is_named_has_an_address() {
         assert_eq!(address(1, packed, &[0xb0]), None);
     }
 }
+
+#[test]
+fn a_later_call_recovers_an_entry_hidden_in_initial_locals() {
+    let headers = |op| {
+        let code = [
+            0xb0, 0, 2, 0, 0, op, 0xb4, 0xb0, 0, 0xe0, 0x3f, 1, 2, 0, 0xb0,
+        ];
+        let story = Story::new(story(3, &code)).unwrap();
+        let found = disassemble(&story, &[], true);
+        found
+            .routines
+            .iter()
+            .filter_map(|r| r.address.map(|a| (a, r.entry)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headers(0xb4), [(516, 517), (520, 521)]);
+    assert_eq!(headers(0xb0), [(514, 519), (520, 521)]);
+}
+
+#[test]
+fn sweep_checks_local_operands_against_the_header() {
+    let candidate = |locals| {
+        let bytes = story(5, &[0xba, 0, 0, 0, locals, 0x7c, 1, 44]);
+        let story = Story::new(bytes).unwrap();
+        disassemble(&story, &[], true)
+            .routines
+            .iter()
+            .any(|r| r.address == Some(516))
+    };
+    assert!(!candidate(0));
+    assert!(candidate(1));
+}
+
+#[test]
+fn recovery_follows_legacy_status_instructions_in_later_stories() {
+    let story = Story::new(story(5, &[0xbc, 0xba])).unwrap();
+    assert!(story.decode(CODE as u32).is_err());
+    let found = disassemble(&story, &[], false);
+    let body = &found.routines[0].code;
+    assert_eq!(body[0].insn.op, dezorkify::Op::Nop);
+    assert_eq!(body[1].insn.op, dezorkify::Op::Quit);
+}
