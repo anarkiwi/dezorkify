@@ -621,89 +621,6 @@ fn batch<O: Observer + Default + Send>(
     steps.sum()
 }
 
-fn unresolved(story: &Story, path: &Path) -> Result<crate::explore::References, Box<dyn Error>> {
-    use crate::explore::References;
-    #[derive(serde::Deserialize)]
-    struct Ir {
-        story: Identity,
-        routines: Vec<Routine>,
-        #[serde(default)]
-        exits: Exits,
-    }
-    #[derive(Default, serde::Deserialize)]
-    struct Exits {
-        directions: Vec<Direction>,
-        exits: Vec<Exit>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Direction {
-        number: u16,
-        words: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Exit {
-        reader: u32,
-        object: u16,
-        direction: u16,
-        routine: Option<u32>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Identity {
-        sha256: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct Routine {
-        instructions: Vec<Instruction>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Instruction {
-        pc: u32,
-        call: Option<Call>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Call {
-        targets: serde_json::Value,
-    }
-    let ir: Ir = serde_json::from_reader(open(path)?)?;
-    if ir.story.sha256 != story.sha256() {
-        return Err("IR belongs to a different story".into());
-    }
-    let mut sites = crate::Pcs::default();
-    for insn in ir.routines.into_iter().flat_map(|r| r.instructions) {
-        if insn.call.is_some_and(|call| call.targets.is_null()) {
-            if story.decode(insn.pc)?.routine_place().is_none() {
-                return Err(format!("invalid call PC {}", insn.pc).into());
-            }
-            sites.insert(insn.pc);
-        }
-    }
-    let mut refs = References {
-        sites,
-        ..References::default()
-    };
-    for exit in ir.exits.exits.into_iter().filter(|e| e.routine.is_some()) {
-        let reader = story.decode(exit.reader)?;
-        if reader.op == crate::Op::GetPropAddr
-            && let [crate::Operand::Variable(variable @ 16..), _] = reader.operands()
-            && let Some(direction) = ir
-                .exits
-                .directions
-                .iter()
-                .find(|d| d.number == exit.direction)
-        {
-            for word in &direction.words {
-                refs.exits
-                    .entry(word.clone())
-                    .or_default()
-                    .entry((exit.reader, *variable))
-                    .or_default()
-                    .insert(exit.object);
-            }
-        }
-    }
-    Ok(refs)
-}
-
 pub fn explore(
     options: &Explore,
     story: Story,
@@ -729,7 +646,7 @@ pub fn explore(
     let sites = options
         .references
         .as_deref()
-        .map(|p| unresolved(&story, p))
+        .map(|p| crate::explore::References::read(&story, open(p)?, options.rounds != 0))
         .transpose()?;
     let found = crate::explore::search(
         &Program::new(story),
@@ -746,13 +663,10 @@ pub fn explore(
     );
     bar.finish_and_clear();
     let (found, targets) = found.ok_or("the exploration was cancelled")?;
-    if sites.is_some() {
+    if let Some(refs) = sites {
         let covered = targets.values().filter(|v| !v.is_empty()).count();
         if options.json {
-            serde_json::to_writer(
-                &mut *out,
-                &serde_json::json!({"total":targets.len(),"covered":covered,"sites":targets}),
-            )?;
+            serde_json::to_writer(&mut *out, &refs.report(&found, &targets))?;
             return Ok(writeln!(out)?);
         }
         writeln!(
