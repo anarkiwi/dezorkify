@@ -369,6 +369,21 @@ impl Observer for Trace<'_> {
 #[derive(Default)]
 struct Sides([Pcs; 2]);
 
+struct Calls<'a> {
+    sites: Option<&'a Pcs>,
+    edges: BTreeSet<(u32, u32)>,
+}
+
+impl Observer for Calls<'_> {
+    const FLOW: bool = true;
+
+    fn call(&mut self, pc: u32, routine: u32, _: &[u16]) {
+        if self.sites.is_some_and(|sites| sites.contains(pc)) {
+            self.edges.insert((pc, routine));
+        }
+    }
+}
+
 impl Observer for Sides {
     const FLOW: bool = true;
 
@@ -398,18 +413,23 @@ struct Turn {
 struct Done {
     stop: Stop,
     sides: Sides,
+    edges: BTreeSet<(u32, u32)>,
     state: Snapshot,
 }
 
 /// What a worker found.
 #[derive(Default)]
 struct Found {
+    calls: BTreeMap<(u32, u32), Way>,
     sides: Vec<(Turn, Reached)>,
     fault: Option<Broken>,
 }
 
 impl Found {
     fn add(&mut self, turn: &Turn, done: &Done, new: &mut dyn FnMut(Side) -> bool) {
+        for &edge in &done.edges {
+            self.calls.entry(edge).or_insert_with(|| turn.way.clone());
+        }
         for side in done.sides.iter().filter(|&side| new(side)) {
             let (way, state) = (turn.way.clone(), done.state.clone());
             self.sides
@@ -422,7 +442,33 @@ impl Found {
     }
 }
 
+type ExitReaders = BTreeMap<(u32, u8), BTreeSet<u16>>;
+
+#[derive(Default)]
+pub(crate) struct References {
+    pub sites: Pcs,
+    pub exits: BTreeMap<String, ExitReaders>,
+}
+
+struct At {
+    reader: u32,
+    step: u64,
+}
+
+impl Observer for At {
+    const STEPS: bool = true;
+
+    fn step(&mut self, _: &Machine, pc: u32) -> bool {
+        if pc == self.reader {
+            return false;
+        }
+        self.step += 1;
+        true
+    }
+}
+
 struct Explorer<'a> {
+    references: Option<&'a References>,
     program: &'a Arc<Program>,
     plan: &'a Exploration<'a>,
     config: Config,
@@ -458,12 +504,19 @@ impl Explorer<'_> {
     }
 
     fn turn(&self, machine: &mut Machine, turn: &Turn) -> Option<Done> {
-        let mut sides = Sides::default();
+        let mut sides = (
+            Sides::default(),
+            Calls {
+                sites: self.references.map(|r| &r.sites),
+                edges: BTreeSet::new(),
+            },
+        );
         let ready = self.enter(machine, turn, &mut sides);
         ready.then(|| Done {
             stop: machine.run(&mut sides, self.plan.budget),
             state: machine.snapshot(),
-            sides,
+            sides: sides.0,
+            edges: sides.1.edges,
         })
     }
 
@@ -567,6 +620,44 @@ impl Explorer<'_> {
         found
     }
 
+    fn exits(
+        &self,
+        machine: &mut Machine,
+        turn: &Turn,
+        found: &mut Found,
+        new: &mut dyn FnMut(Side) -> bool,
+    ) {
+        let Some(Input::Line(word)) = turn.way.inputs.last() else {
+            return;
+        };
+        let Some(readers) = self.references.and_then(|r| r.exits.get(word)) else {
+            return;
+        };
+        for (&(reader, variable), rooms) in readers {
+            let mut at = At { reader, step: 0 };
+            if !self.enter(machine, turn, &mut at)
+                || machine.run(&mut at, self.plan.budget) != Stop::Observer
+            {
+                continue;
+            }
+            let step = at.step;
+            let old = machine.global(variable);
+            for &room in rooms.iter().filter(|&&room| room != old) {
+                let mut changed = turn.clone();
+                changed.way.changes.push(Change {
+                    turn: turn.way.inputs.len(),
+                    step,
+                    address: global(self.program.story().layout(), variable).into(),
+                    old: old.to_be_bytes().to_vec(),
+                    new: room.to_be_bytes().to_vec(),
+                });
+                if let Some(done) = self.turn(machine, &changed) {
+                    found.add(&changed, &done, new);
+                }
+            }
+        }
+    }
+
     /// Change a turn so that it takes a side, and go on from there.
     fn force(
         &self,
@@ -593,6 +684,7 @@ impl Explorer<'_> {
                 let mut seen = BTreeSet::new();
                 let mut new = |side| !known.contains_key(&side) && seen.insert(side);
                 found.add(&turn, &done, &mut new);
+                self.exits(machine, &turn, &mut found, &mut new);
                 let state = (done.stop, done.state, turn.way);
                 self.play(machine, state, AFTER, &mut found, &mut new);
                 return found;
@@ -610,12 +702,31 @@ pub fn explore(
     plan: &Exploration,
     step: impl Fn(usize, usize, usize) + Sync,
 ) -> Option<Explored> {
+    search(program, plan, step, None).map(|(found, _)| found)
+}
+
+pub(crate) type Targets = BTreeMap<u32, BTreeMap<u32, Way>>;
+
+pub(crate) fn search(
+    program: &Arc<Program>,
+    plan: &Exploration,
+    step: impl Fn(usize, usize, usize) + Sync,
+    references: Option<&References>,
+) -> Option<(Explored, Targets)> {
+    let sites = references.map(|r| &r.sites);
+    let mut targets = Targets::new();
+    if let Some(sites) = sites {
+        for pc in sites.iter() {
+            targets.entry(pc).or_default();
+        }
+    }
     let story = program.story();
     let written = disassemble(story, &[], true).xrefs.globals;
     let fixed =
         (16..=u8::MAX).filter(|&g| written.get(&g.into()).is_none_or(|u| u.write.is_empty()));
     let words = story.dictionary().unwrap_or_default().into_iter();
     let explorer = Explorer {
+        references,
         program,
         plan,
         config: Config {
@@ -644,9 +755,18 @@ pub fn explore(
     let mut sides = BTreeMap::new();
     let mut turns = HashMap::<Side, Vec<Turn>>::new();
     let mut faults = BTreeMap::new();
-    let mut keep = |all: Vec<Found>, sides: &mut BTreeMap<Side, Reached>| {
+    let mut keep = |all: Vec<Found>, targets: &mut Targets, sides: &mut BTreeMap<Side, Reached>| {
         let mut other = Vec::new();
         for found in all {
+            for ((pc, target), way) in found.calls {
+                let edges = targets.get_mut(&pc).unwrap();
+                if edges
+                    .get(&target)
+                    .is_none_or(|known| known.changes.len() > way.changes.len())
+                {
+                    edges.insert(target, way);
+                }
+            }
             for (turn, reached) in found.sides {
                 let side = reached.side;
                 sides.entry(side).or_insert(reached);
@@ -670,13 +790,55 @@ pub fn explore(
     let found = run(0, plan.players, &|machine, n| {
         explorer.begin(machine, seed(n))
     })?;
-    add(&mut turns, keep(found, &mut sides));
+    add(&mut turns, keep(found, &mut targets, &mut sides));
     let other = |side: &Side| Side {
         taken: !side.taken,
         ..*side
     };
     let mut tried = HashMap::<Side, usize>::new();
     for round in 1..=plan.rounds {
+        if sites.is_some() && targets.values().all(|edges| !edges.is_empty()) {
+            break;
+        }
+        if round == 1
+            && let Some(r) = references
+            && !r.exits.is_empty()
+        {
+            let mut fresh = Machine::new(
+                program.clone(),
+                Config {
+                    seed: seed(0),
+                    ..explorer.config.clone()
+                },
+            );
+            let prompt = fresh.run(&mut (), plan.budget);
+            let from = fresh.snapshot();
+            let words: Vec<_> = r.exits.keys().collect();
+            let found = run(round, words.len(), &|machine, n| {
+                let mut found = Found::default();
+                if matches!(prompt, Stop::Line { .. }) {
+                    let turn = Turn {
+                        from: from.clone(),
+                        way: Way {
+                            seed: seed(0),
+                            inputs: vec![Input::Line(words[n].clone())],
+                            changes: vec![],
+                        },
+                    };
+                    if let Some(done) = explorer.turn(machine, &turn) {
+                        let mut seen = BTreeSet::new();
+                        let mut new = |side| seen.insert(side);
+                        found.add(&turn, &done, &mut new);
+                        explorer.exits(machine, &turn, &mut found, &mut new);
+                    }
+                }
+                found
+            })?;
+            add(&mut turns, keep(found, &mut targets, &mut sides));
+            if targets.values().all(|edges| !edges.is_empty()) {
+                break;
+            }
+        }
         let mut work = Vec::new();
         for side in sides.keys().map(other).filter(|s| !sides.contains_key(s)) {
             let next = tried.entry(side).or_default();
@@ -692,13 +854,16 @@ pub fn explore(
             let (side, turn) = &work[n];
             explorer.force(machine, turn, *side, &sides)
         })?;
-        let more = keep(found, &mut sides);
+        let more = keep(found, &mut targets, &mut sides);
         add(&mut turns, more);
     }
     let left = sides.keys().map(other).filter(|s| !sides.contains_key(s));
-    Some(Explored {
-        left: left.collect(),
-        faults: faults.into_values().collect(),
-        sides: sides.into_values().collect(),
-    })
+    Some((
+        Explored {
+            left: left.collect(),
+            faults: faults.into_values().collect(),
+            sides: sides.into_values().collect(),
+        },
+        targets,
+    ))
 }

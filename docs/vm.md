@@ -290,6 +290,18 @@ Completing pending input can generate events before the next `step`. A write fol
 
 `dezorkify explore STORY [--inputs=FILE] [--seed=N] [--players=N] [--turns=N] [--rounds=N] [--budget=N] [--json]` explores. It prints how many sides play took, how many needed changes, those that are left, and the faults. JSON output is `Explored` without the states.
 
+### Unresolved calls
+
+```sh
+dezorkify explore STORY --references ir.json --json
+```
+
+Use the ZIL IR for the same story. The command checks its SHA-256 and counts distinct instruction PCs with a null `call.targets`. Empty target lists are excluded. No solution inputs are needed.
+
+The first pass records calls during ordinary exploration. With rounds enabled, the explorer also tries direction words from computed exits at the opening line prompt. When the exit reader takes its object from a global, the explorer can change that global immediately before the property lookup. The story supplies the callback address. Branch exploration continues from the resulting turns and the original players. The search stops between batches when every site has a witness, when there are no more branches to try, or at the round limit. Use `--rounds 0` for ordinary play alone.
+
+JSON contains `covered`, `total` and `sites`. Each site maps observed routine addresses to a witness with seed, inputs and timed byte changes. Both address keys are decimal. An empty map means the search found no call there. A witness with changes may require a state that players cannot reach. Even full site coverage leaves open the possibility of additional targets. Keep these observations separate from static target sets.
+
 ## Checks
 
 | Check | Source of truth |
