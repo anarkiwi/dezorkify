@@ -243,7 +243,25 @@ A way gives all that leads to a state: `Change::step` instructions of the turn a
 
 ## Command
 
-`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
+`dezorkify run STORY [--inputs=FILE] [--seed=N] [--budget=N] [--json] [--diff]` plays a file with one input for each line. A line prompt takes the line and a key prompt its first character, or return when it is empty. JSON output has a line for each stop: `{"stop": "line", "pc": 1, "steps": 1, "text": "", "upper": [], "windows": [], "room": 60, "typed": 0, "timer": null, "error": null}`, with `stop` one of `line`, `key`, `quit`, `budget` and `fault`. `room` and `typed` are null at other stops than `line`, and `windows` is empty in other versions than 6. A fault gives exit status 1. The end of the inputs ends the run.
+
+### Move diffs
+
+Replay a solution with a matching story release and seed.
+
+```sh
+dezorkify run zork1.z3 --inputs=zork1.win --seed=1 --diff > moves.jsonl
+jq -c 'select(.state.random) | {move,input,random:.state.random}' moves.jsonl
+```
+
+`--diff` implies JSON. The first prompt supplies the baseline. Each accepted input produces one flushed JSON line at the next stop, including quit, budget or fault. EOF adds no record. The usual stop fields describe the result. Additional fields are
+
+* `move` counts inputs from 1, including key presses and commands that leave the game's turn counter unchanged.
+* `input` is the supplied line without its line ending. Key prompts consume only the first character.
+* `memory` lists maximal contiguous ranges of changed dynamic bytes in address order. For example, `{"address":512,"before":[0,3],"after":[1,0]}` replaces two bytes starting at decimal address 512. Apply each range to the previous prompt's memory. Writes reversed within the move leave no change.
+* `state` gives `before` and `after` for each changed component. These include `pc`, the `stack` of words including locals, `calls` from outermost to innermost with stack offsets, `random`, `pending`, `interrupted`, `line`, output `tables`, `screen` and upper window cells (`upper`). `undo` compares 64-bit hashes of the undo history. The trace omits saved undo images.
+
+### Benchmarks and exploration
 
 `dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` measures the turns of a search. It plays the inputs once, then goes on breadth first from the states of the session with each of its lines, until there are enough states. `run_batch` runs every line from every state, the lines of a state next to each other, and the time includes the drop of the outcomes. It reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 

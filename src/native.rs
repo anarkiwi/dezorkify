@@ -88,7 +88,7 @@ impl Reply {
 }
 
 /// A routine that runs. Its locals start at `locals` in the stack and its own values at `base`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub(crate) struct Call {
     pub routine: u32,

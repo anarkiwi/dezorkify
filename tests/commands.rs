@@ -102,6 +102,75 @@ fn run_prints_each_stop_as_json() {
 }
 
 #[test]
+fn run_diffs_reconstruct_memory_at_each_stop() {
+    let files = Files::new("hello\r\nhello\nc\nq\nq\nq\nc\n");
+    let run = files.run("run", "repeat", &["--diff"]);
+    assert!(run.status.success());
+    let moves = lines(&run);
+    let inputs = ["hello", "hello", "c", "q", "q", "q"];
+    assert_eq!(moves.len(), inputs.len());
+    assert_eq!(moves[1]["memory"], serde_json::json!([]));
+
+    let program = play::program(std::fs::read(files.path("repeat")).unwrap());
+    let mut machine = dezorkify::Machine::new(program, dezorkify::Config::default());
+    machine.run(&mut (), play::BUDGET);
+    let mut memory = machine.memory().to_vec();
+    for (i, (row, input)) in moves.iter().zip(inputs).enumerate() {
+        assert_eq!(row["move"], i + 1);
+        assert_eq!(row["input"], input);
+        let (stop, _) = play::turn(&mut machine, input);
+        assert_eq!(
+            row["stop"],
+            if stop == dezorkify::Stop::Quit {
+                "quit"
+            } else {
+                "line"
+            }
+        );
+        let mut previous_end = None;
+        for change in row["memory"].as_array().unwrap() {
+            let start = change["address"].as_u64().unwrap() as usize;
+            let after: Vec<u8> = serde_json::from_value(change["after"].clone()).unwrap();
+            let end = start + after.len();
+            assert!(previous_end.is_none_or(|last| last < start));
+            assert_eq!(change["before"], serde_json::json!(memory[start..end]));
+            assert!(
+                !after.is_empty() && after.iter().zip(&memory[start..end]).all(|(a, b)| a != b)
+            );
+            memory[start..end].copy_from_slice(&after);
+            previous_end = Some(end);
+        }
+        assert_eq!(memory, machine.memory());
+    }
+}
+
+#[test]
+fn run_diffs_track_random_calls_undo_and_keys() {
+    let files = Files::new("d\ng\ns\nk\nA\nu\n");
+    let run = files.run("run", "repeat", &["--json", "--diff"]);
+    assert!(run.status.success());
+    let rows = lines(&run);
+    assert_eq!(rows.len(), 6);
+    let random = &rows[0]["state"]["random"];
+    assert_ne!(random["before"], random["after"]);
+    for key in ["calls", "stack"] {
+        let change = &rows[1]["state"][key];
+        assert!(
+            change["after"].as_array().unwrap().len() > change["before"].as_array().unwrap().len()
+        );
+    }
+    assert_eq!(rows[3]["stop"], "key");
+    assert_eq!(rows[4]["text"], "65\n>");
+    assert_eq!(
+        rows[3]["state"]["pc"]["after"],
+        rows[4]["state"]["pc"]["before"]
+    );
+    let saved = &rows[2]["state"]["undo"];
+    assert_ne!(saved["before"], saved["after"]);
+    assert_eq!(saved["before"], rows[5]["state"]["undo"]["after"]);
+}
+
+#[test]
 fn run_takes_keys_and_a_budget() {
     let files = Files::new("i\nT\n\nw\n\u{2603}\nq\n");
     let run = files.run("run", "keys", &["--json"]);
