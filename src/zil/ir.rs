@@ -8,6 +8,7 @@ mod queue;
 mod symbolic;
 mod syntax;
 mod totals;
+mod writes;
 pub use code::*;
 pub use dependencies::*;
 pub use dispatch::*;
@@ -17,6 +18,7 @@ pub use queue::*;
 pub use symbolic::*;
 pub use syntax::*;
 pub use totals::*;
+pub use writes::*;
 
 use super::{Writer, planner};
 use crate::{Disassembly, Facts, Identity, Object, Routine, Story, Word};
@@ -215,7 +217,7 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let mut ir = Ir {
-        schema: [1, 7],
+        schema: [1, 8],
         initial_memory,
         outcomes: None,
         dependencies: Dependencies::default(),
@@ -224,7 +226,7 @@ pub(crate) fn from_disassembly(
         producer: env!("CARGO_PKG_VERSION"),
         revision: env!("DEZORKIFY_REVISION"),
         version: found.version,
-        story: facts.about.story,
+        story: facts.about.story.clone(),
         options,
         zil_sha256: Sha256::digest(text.as_bytes())
             .iter()
@@ -241,7 +243,7 @@ pub(crate) fn from_disassembly(
         routines: builder.routines,
         synthetic: builder.synthetic,
     };
-    ir.dependencies = dependencies::build(&ir, story.layout());
+    ir.dependencies = dependencies::build(&ir, story.layout(), &facts);
     ir.outcomes = Some(outcomes::build(&ir));
     Ok(Recovery { text, ir, metrics })
 }

@@ -197,6 +197,16 @@ fn instruction(
     }
 }
 
+pub(super) fn interpreter_stream(insn: &Insn) -> bool {
+    matches!(
+        insn.operands()
+            .first()
+            .and_then(|s| s.constant())
+            .map(|n| n as i16),
+        Some(1 | -1 | 4 | -4)
+    )
+}
+
 fn effect(
     insn: &Insn,
     call: Option<&Call>,
@@ -253,6 +263,7 @@ fn effect(
                 operation: operation(),
             }
         }
+        (OutputStream, _) if interpreter_stream(insn) => return None,
         (
             Save | Restore | SaveUndo | RestoreUndo | Tokenise | EncodeText | OutputStream
             | GetCursor | PictureData | ReadMouse | Aread | Sread | CopyTable | PushStack
@@ -460,6 +471,21 @@ mod tests {
         };
         symbolic::build(&mut body);
         body
+    }
+
+    #[test]
+    fn memory_streams_keep_their_clobber() {
+        for (operand, stream, memory) in [
+            (0x7f, 4, false),
+            (0x7f, 1, false),
+            (0x7f, 3, true),
+            (0x7f, 2, true),
+            (0xbf, 16, true),
+        ] {
+            let code = recover(&[0xf3, operand, stream, 0xb0]);
+            assert_eq!(code[0].insn.op, Op::OutputStream);
+            assert_eq!(code[0].effects.contains(&Effect::MayClobber), memory);
+        }
     }
 
     #[test]

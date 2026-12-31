@@ -20,8 +20,28 @@ fn recover(name: &str) -> Ir {
 #[ignore = "requires ZILF and MLIR"]
 fn reads_before_overwrite_and_recursive_aliases() {
     let ir = recover("dependencies");
-    assert_eq!(ir.schema, [1, 7]);
+    assert_eq!(ir.schema, [1, 8]);
     let d = &ir.dependencies;
+    let sites = &d.table_writes.sites;
+    for (at, width) in [(104, 2), (105, 1)] {
+        let write = sites
+            .iter()
+            .find(|s| s.address.offset == at && s.address.terms.is_empty())
+            .unwrap();
+        assert_eq!(write.width, width);
+    }
+    let input = sites.iter().find(|s| s.pc == s.routine).unwrap();
+    assert_eq!(input.width, 1);
+    assert_eq!(
+        input.address.terms[0].source,
+        dezorkify::zil_ir::AddressSource::Variable(20)
+    );
+    let domain = input.domain.as_ref().unwrap();
+    assert_eq!(
+        domain.base.known,
+        dezorkify::Known::Numbers(vec![ir.globals[4].initial.into()])
+    );
+    assert_eq!(domain.index.known, dezorkify::Known::Numbers(vec![0]));
     let id = |r| d.regions.iter().position(|l| l.region == r).unwrap();
     let global = |variable| id(Region::Global { variable });
     let [first, second] = d.prompts.as_slice() else {
@@ -87,6 +107,19 @@ fn reads_before_overwrite_and_recursive_aliases() {
 fn callbacks_and_unbound_receivers_remain_possible() {
     let ir = recover("outcomes");
     let d = &ir.dependencies;
+    let queue = &ir.effect_paths.queues[0];
+    for (pc, offset) in [
+        (queue.lookup.write, queue.callback_offset),
+        (queue.countdown, queue.delay.offset),
+    ] {
+        let write = d.table_writes.sites.iter().find(|s| s.pc == pc).unwrap();
+        assert!(
+            write
+                .records
+                .iter()
+                .any(|f| f.queue == 0 && f.offset == offset)
+        );
+    }
     let ctx = |i: usize| &d.summaries[d.contexts[i]];
     let tick = ir.effect_paths.queues[0]
         .registrations
