@@ -1521,3 +1521,38 @@ fn symbolic_guards_preserve_stack_pairs_and_saved_globals() {
     assert_eq!(saved.invalidated_by, [call.insn.pc]);
     assert!(saved.stale_at.contains(&saved.pc));
 }
+
+#[test]
+fn initial_words_distinguish_missing_properties_and_bounded_static_tables() {
+    let source = r#"<VERSION 3>
+<PROPDEF COST 13>
+<OBJECT TOKEN (DESC "token") (COST 5)>
+<OBJECT CHIP (DESC "chip")>
+<GLOBAL PRICE-LIST <LTABLE (PURE) 7 258 0 32767>>
+<GLOBAL TRUNCATED <TABLE (PURE) 1024 19>>
+<GLOBAL EMPTY-LIST <TABLE (PURE) 0>>
+<GLOBAL MUTABLE <LTABLE 499>>
+<ROUTINE GO ()
+    <TELL N <GET ,PRICE-LIST 2> "/" N <GET ,TRUNCATED 1> "/" N <GET ,EMPTY-LIST 0> "/"
+          N <GET ,MUTABLE 1> "/" N <GETP ,TOKEN ,P?COST> "/" N <GETP ,CHIP ,P?COST>>
+    <QUIT>>"#;
+    let story = Story::new(compile(source, 3)).unwrap();
+    assert_eq!(zap::play(story.bytes(), ""), "258/19/0/499/5/13");
+    let result = dezorkify::recover_zil(&story, Default::default()).unwrap();
+    let ir = result.ir;
+    let property = ir
+        .objects
+        .iter()
+        .find(|o| o.object.name == "token")
+        .unwrap()
+        .object
+        .properties[0]
+        .id;
+    assert_eq!(ir.properties[usize::from(property - 1)].default, Some(13));
+    assert!(ir.attributes.iter().all(|a| a.default.is_none()));
+    let words = |slot: usize| ir.globals[slot].counted_words.as_deref();
+    assert_eq!(words(0), Some([7, 258, 0, 32767].as_slice()));
+    assert_eq!(words(1), None);
+    assert_eq!(words(2), Some([].as_slice()));
+    assert_eq!(words(3), None);
+}
