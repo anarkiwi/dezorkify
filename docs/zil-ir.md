@@ -21,12 +21,18 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Version 1.5 adds transition dependencies, outcomes and numeric evidence. Minor releases permit additional fields. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Version 1.5 adds transition dependencies, outcomes and numeric evidence. Version 1.6 adds initial property defaults and static counted table candidates. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
 * Object fields link raw properties by property ID and payload offset. A two-byte field can have a `candidate_routine` when its packed value points to recovered code. Check how the program reads that field before treating it as a handler.
 * Routine `forms` cover emitted statements, tests and control fragments. A folded expression can have several instruction ranges. Structural fragments without an instruction are marked synthetic. The top-level `synthetic` array covers generated entry wrappers and initialization. Some instructions only affect control flow and have no separate form.
+
+## Initial data
+
+* `properties[].default` is the original unsigned word at `offset`. Use it for an absent property when resolving `get_prop`. An explicit zero on an object takes precedence. Attributes have no default word.
+* `globals[].counted_words` is present when `initial` points to a recovered read-only table and the leading unsigned word fits as a count within that table. Element zero in the array is the VM word at `initial + 2`. The count itself equals the array length. An empty array encodes a zero count. Absence leaves the interpretation unresolved.
+* The payload cannot cross the next recovered table, code boundary, story end or 16-bit address limit. Check the reader's use of the count and index before assigning meaning to the words. A global can later be reassigned to a different base.
 
 ## Transition evidence for graph search
 

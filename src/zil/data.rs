@@ -218,6 +218,52 @@ fn pure_end(layout: &crate::Layout, found: &super::Symbols<'_>, at: u32) -> Opti
     (at < end).then_some(end)
 }
 
+/// A static table can precede high memory or occupy a gap between routines.
+pub(super) fn initial_tables(
+    story: &Story,
+    found: &super::Symbols<'_>,
+    globals: &mut [super::ir::Global],
+) {
+    let layout = story.layout();
+    let low = layout.static_base..layout.high;
+    let mut bounds: BTreeSet<_> = globals
+        .iter()
+        .filter(|g| g.span.is_some())
+        .map(|g| u32::from(g.initial))
+        .filter(|at| low.contains(at))
+        .collect();
+    bounds.extend([
+        layout.dictionary,
+        layout.abbreviations,
+        layout.high,
+        1 << 16,
+    ]);
+    bounds.extend(found.tables.range(layout.high..).copied());
+    for g in globals {
+        let from = u32::from(g.initial);
+        if from < layout.static_base || g.span.is_none() {
+            continue;
+        }
+        let limit = *bounds.range(from + 1..).next().unwrap();
+        let end =
+            if low.contains(&from) && found.types.globals[usize::from(g.variable)] == Kind::Table {
+                limit
+            } else if found.tables.contains(&from)
+                && let Some(stop) = pure_end(layout, found, from)
+            {
+                limit.min(stop)
+            } else {
+                continue;
+            };
+        let memory = story.memory().until(end);
+        if let Ok(n) = memory.word(from)
+            && let Ok(payload) = memory.slice(from + 2, 2 * u32::from(n))
+        {
+            g.counted_words = Some(words_in(payload).collect());
+        }
+    }
+}
+
 // A counted vector follows its length-prefixed rows in declaration order.
 fn counted_rows(memory: crate::layout::Memory<'_>, at: u32, start: u32) -> Option<Vec<u32>> {
     let word = |address| memory.word(address).ok().map(u32::from);

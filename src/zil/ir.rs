@@ -80,8 +80,10 @@ pub struct Ir {
 #[derive(Debug, Serialize)]
 pub struct Symbol {
     pub id: u8,
-    /// Original default word for a property.
+    /// Address of the original default word for a property.
     pub offset: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<u16>,
     pub span: Option<Span>,
     pub name: String,
 }
@@ -94,6 +96,9 @@ pub struct Global {
     pub name: String,
     pub offset: u32,
     pub initial: u16,
+    /// Candidate static word table at the initial address, excluding the count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counted_words: Option<Vec<u16>>,
     pub span: Option<Span>,
 }
 
@@ -171,7 +176,7 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let mut ir = Ir {
-        schema: [1, 5],
+        schema: [1, 6],
         outcomes: None,
         dependencies: Dependencies::default(),
         totals: totals::build(&builder.routines),
@@ -241,22 +246,27 @@ impl Builder {
                 id,
                 name: format!("FLAG{id}"),
                 offset: None,
+                default: None,
                 span: data.flags.get(&id).cloned(),
             })
             .collect();
+        let memory = story.memory();
         self.properties = data
             .names
             .into_iter()
             .enumerate()
             .skip(1)
-            .map(|(id, name)| Symbol {
-                id: id as u8,
-                name,
-                offset: Some(story.layout().objects + 2 * (id as u32 - 1)),
-                span: data.defaults.get(&(id as u8)).cloned(),
+            .map(|(id, name)| {
+                let offset = story.layout().objects + 2 * (id as u32 - 1);
+                Symbol {
+                    id: id as u8,
+                    name,
+                    offset: Some(offset),
+                    default: memory.word(offset).ok(),
+                    span: data.defaults.get(&(id as u8)).cloned(),
+                }
             })
             .collect();
-        let memory = story.memory();
         for slot in 0..240u8 {
             let offset = story.layout().globals + 2 * u32::from(slot);
             let Ok(initial) = memory.word(offset) else {
@@ -273,9 +283,11 @@ impl Builder {
                     .map_or_else(|| found.global(variable), String::from),
                 offset,
                 initial,
+                counted_words: None,
                 span: data.globals.get(&slot).cloned(),
             });
         }
+        super::data::initial_tables(story, found, &mut self.globals);
         for (index, object) in tree.iter().enumerate() {
             let fields = object
                 .properties
