@@ -401,6 +401,46 @@ impl Code {
         }
     }
 
+    /// A direct call from a later candidate can name a header hidden in
+    /// another candidate's initial locals. Keep the existing body if the
+    /// called entry falls through to it without crossing an instruction.
+    fn direct_headers(&mut self, decoder: &Decoder) {
+        if decoder.layout.version >= 5 {
+            return;
+        }
+        let calls: BTreeSet<_> = self
+            .insns
+            .values()
+            .filter_map(|i| i.routine_address(decoder.layout))
+            .collect();
+        for &target in &calls {
+            let Some((&header, &entry)) = self.routines.range(..=target).next_back() else {
+                continue;
+            };
+            if target >= entry || calls.contains(&header) {
+                continue;
+            }
+            let Ok((start, _)) = decoder.layout.header(decoder.memory, target) else {
+                continue;
+            };
+            let mut pc = start;
+            let mut prefix = Vec::new();
+            while pc < entry {
+                let Ok(insn) = decoder.decode(pc) else { break };
+                if !insn.successors().eq([insn.next]) {
+                    break;
+                }
+                prefix.push((pc, insn));
+                pc = insn.next;
+            }
+            if pc == entry {
+                self.routines.remove(&header);
+                self.routines.insert(target, start);
+                self.insns.extend(prefix);
+            }
+        }
+    }
+
     /// Give each instruction to the routine with the nearest entry before it.
     fn groups(&self, ground: Ground) -> Vec<Group> {
         let headers = self.routines.iter().map(|(&a, &entry)| (entry, Some(a)));
@@ -561,6 +601,7 @@ impl<'a> Sweep<'a> {
             }
         }
         progress(size, size);
+        self.found.direct_headers(self.decoder);
         self.found
     }
 
@@ -577,8 +618,20 @@ impl<'a> Sweep<'a> {
         if self.covered[header as usize] || settled.refuted.contains(&address) {
             return None;
         }
-        let (entry, _) = decoder.layout.header(decoder.memory, address).ok()?;
+        let (entry, locals) = decoder.layout.header(decoder.memory, address).ok()?;
         let nodes = self.reach(header, entry - self.base, in_order)?;
+        if in_order {
+            let first = decoder.decode(entry).ok()?;
+            let undeclared = |v: u8| v < 16 && u32::from(v) > locals;
+            if first.store.is_some_and(undeclared)
+                || first
+                    .operands()
+                    .iter()
+                    .any(|op| matches!(op,Operand::Variable(v) if undeclared(*v)))
+            {
+                return None;
+            }
+        }
         self.found.routines.insert(address, entry);
         let mut end = 0;
         for node in nodes {

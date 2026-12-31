@@ -128,3 +128,15 @@ fn draws_are_those_with_a_positive_range() {
         assert_eq!(outcome.unwrap().draws, 2);
     }
 }
+
+#[test]
+fn duplicate_property_does_not_hide_lower_numbers() {
+    let mut bytes = program(3, &[0xba]).story().bytes().to_vec();
+    let at = entry(3, 4).0 + 6;
+    bytes[at..at + 5].copy_from_slice(&[5, 7, 2, 9, 0]);
+    let story = Story::new(bytes).unwrap();
+    let properties = &story.objects().unwrap()[0].properties;
+    assert_eq!(properties.len(), 2);
+    assert_eq!(properties[0].data, [3, 4]);
+    assert_eq!(properties[1].data, [9]);
+}

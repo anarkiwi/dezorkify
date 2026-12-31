@@ -500,7 +500,7 @@ impl<'a> Whole<'a> {
 }
 
 /// The variable that an instruction changes, unless another variable has its number.
-fn written(insn: &Insn) -> Option<u8> {
+pub(crate) fn written(insn: &Insn) -> Option<u8> {
     let named = insn.operands().first().filter(|_| insn.has(flag::P));
     let named = named
         .and_then(|o| o.constant())

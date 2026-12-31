@@ -35,6 +35,8 @@ pub(super) struct Actions {
     global: Option<u8>,
     pub perform: Option<u32>,
     pub directions: BTreeSet<u8>,
+    pub prepositions: BTreeMap<u8, u32>,
+    pub separate_verbs: BTreeSet<u32>,
     objects: BTreeMap<u16, u8>,
     names: BTreeMap<u16, String>,
     pub player: Option<u16>,
@@ -236,7 +238,7 @@ fn names(words: &[Word], bit: u8) -> BTreeMap<u8, (String, Vec<SyntaxWord>)> {
     let mut names = BTreeMap::new();
     for w in words {
         if let Some(n) = data::role(w, bit)
-            && data::word_name(w).is_some()
+            && data::grammar_word(w)
         {
             names
                 .entry(n)
@@ -368,6 +370,7 @@ pub(super) fn find(
     } else {
         names(words, 8)
     };
+    let mut prepositions = BTreeMap::new();
     // A synonym can replace a word's dictionary ID after syntax was compiled.
     for i in 0..word(prep)? {
         let entry = prep + 2 + stride * i;
@@ -378,17 +381,22 @@ pub(super) fn find(
             u8::try_from(word(entry + 2)?).ok()?
         };
         if let Ok(index) = words.binary_search_by_key(&address, |w| w.address)
-            && data::word_name(&words[index]).is_some()
+            && data::grammar_word(&words[index])
         {
             if short {
                 let data = &mut words[index].data;
                 let slot = if data[0] & 3 == 0 { 1 } else { 2 };
                 data[slot] = id;
             }
-            let aliases = &mut preps
+            let (name, aliases) = preps
                 .entry(id)
-                .or_insert_with(|| (data::atom(&words[index]), vec![]))
-                .1;
+                .or_insert_with(|| (data::atom(&words[index]), vec![]));
+            if data::role(&words[index], 8) == Some(id)
+                && let std::collections::btree_map::Entry::Vacant(entry) = prepositions.entry(id)
+            {
+                entry.insert(address);
+                *name = data::atom(&words[index]);
+            }
             if !aliases.iter().any(|word| word.address == address) {
                 aliases.push((&words[index]).into());
             }
@@ -472,10 +480,30 @@ pub(super) fn find(
         }
     }
     let mut names = Actions::new(story, actions, labels)?;
+    names.prepositions = prepositions;
     names.directions = words.iter().filter_map(|w| data::role(w, 16)).collect();
     let mut new = vec![0; ((before - actions) / 2) as usize];
     for (i, &n) in old.iter().enumerate() {
         new[usize::from(n)] = i as u8;
+    }
+    // ZILF copies all parts of speech even for VERB-SYNONYM. Distinct
+    // numbered adjectives need separate syntax entries to retain their IDs.
+    let mut separate = BTreeMap::new();
+    if layout.version == 3 {
+        let mut heads = BTreeMap::new();
+        for word in words.iter().filter(|w| data::grammar_word(w)) {
+            if let Some(id) = data::role(word, 64) {
+                let adj = data::role(word, 32);
+                let head = *heads.entry(id).or_insert(adj);
+                if head.is_some() && adj.is_some() && head != adj {
+                    names.separate_verbs.insert(word.address);
+                    separate
+                        .entry(id)
+                        .or_insert_with(Vec::new)
+                        .push(data::atom(word));
+                }
+            }
+        }
     }
     for (verb, aliases, number, verb_offset, order, data, line) in rows {
         let start = syntax.len();
@@ -538,6 +566,13 @@ pub(super) fn find(
         }
         // Several actions may share the same implementation.
         writeln!(syntax, " ACT{action}>").unwrap();
+        let end = syntax.len() - 1;
+        if let Some(others) = separate.get(&number) {
+            let tail = syntax[start + "<SYNTAX ".len() + verb.len()..].to_owned();
+            for other in others {
+                write!(syntax, "<SYNTAX {other}{tail}").unwrap();
+            }
+        }
         syntax_ir.alternatives.push(SyntaxAlternative {
             verb: u32::from(number),
             verb_offset,
@@ -551,7 +586,7 @@ pub(super) fn find(
             handler,
             preaction,
             data,
-            span: start..syntax.len() - 1,
+            span: start..end,
         });
     }
     if null_action {
@@ -620,7 +655,7 @@ mod tests {
             (0x20e, 0x181),
             (0x212, 0x182),
             (0x214, 1),
-            (0x216, 0x22c),
+            (0x216, 0x233),
             (0x218, 193),
         ] {
             bytes[at..at + 2].copy_from_slice(&value.to_be_bytes());
@@ -639,7 +674,8 @@ mod tests {
         let mut words = [
             word(0x21e, "link", [65, 255, 0]),
             word(0x225, "plug", [65, 255, 0]),
-            word(0x22c, "with", [8, 193, 0]),
+            word(0x22c, "by", [8, 193, 0]),
+            word(0x233, "with", [8, 193, 0]),
         ];
         let grammar = super::find(&story, &mut symbols, &mut words, &facts).unwrap();
         let prefix = "Ω";
@@ -659,6 +695,8 @@ mod tests {
         assert_eq!(pair.aliases[1].text, "plug");
         assert_eq!(pair.slots[0].find, Some(22));
         assert_eq!(pair.slots[1].aliases[0].address, 0x22c);
+        assert_eq!(pair.slots[1].aliases[1].address, 0x233);
+        assert_eq!(symbols.actions.prepositions[&193], 0x233);
         assert_eq!(pair.slots[1].search_mask, 6);
         assert_eq!(pair.action_offset, 0x206);
         assert_eq!(pair.handler.offset, 0x20e);

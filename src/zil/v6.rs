@@ -1,5 +1,6 @@
 //! Version 6 has separate bases for packed routines and strings.
 use super::{
+    data::word_name,
     grammar::Actions,
     ir::{Syntax, SyntaxAlternative, SyntaxSlot, SyntaxWord},
 };
@@ -72,21 +73,6 @@ pub(super) fn vectors(
         }
     }
     bounds.extend(extra);
-}
-
-/// Internal words such as the parser's end marker can contain atom delimiters.
-pub(super) fn word_name(word: &Word) -> Option<String> {
-    let mut name = String::from("W?");
-    for c in word.text.chars() {
-        if !c.is_ascii_graphic() {
-            return None;
-        }
-        if !c.is_ascii_alphanumeric() && !matches!(c, '-' | '$' | '?') {
-            name.push('\\');
-        }
-        name.push(c.to_ascii_uppercase());
-    }
-    (!word.text.is_empty()).then_some(name)
 }
 
 const VOCABULARY: &str = r#"<SETG NEW-PARSER? T>

@@ -63,12 +63,96 @@ pub(super) struct Types {
     pub methods: BTreeSet<u16>,
     pub indexed: BTreeSet<u16>,
     pub text_tables: BTreeSet<u8>,
+    pub arithmetic: BTreeSet<u8>,
+    pub fixed_scans: BTreeSet<u8>,
     pub object_tables: BTreeSet<u8>,
     pub dynamic_address: bool,
     fields: BTreeMap<(u16, Option<u16>), Kind>,
 }
 
 impl Types {
+    /// Resolve a packed callback that is also a data address. Require the
+    /// same formal to receive only routine constants and at least one that
+    /// cannot be a data address. Zero is a null routine.
+    pub fn callback_arguments(
+        &mut self,
+        code: &[Routine],
+        layout: &crate::Layout,
+        data: impl Fn(u32) -> bool,
+    ) {
+        let packed: BTreeSet<_> = code
+            .iter()
+            .filter_map(|r| layout.packed_routine(r.address?))
+            .collect();
+        let mut callbacks = BTreeSet::new();
+        let mut rejected = BTreeSet::new();
+        let mut collisions = Vec::new();
+        for line in code.iter().flat_map(|r| &r.code) {
+            let Some(target) = line.call else { continue };
+            for (index, arg) in line.insn.operands().iter().enumerate().skip(1) {
+                let Some(n) = arg.constant().filter(|&n| n != 0) else {
+                    continue;
+                };
+                let parameter = (target, index);
+                let site = (line.insn.pc, index);
+                if !packed.contains(&n)
+                    || !matches!(
+                        self.literals.get(&site),
+                        None | Some(Kind::Unknown | Kind::Routine)
+                    )
+                {
+                    rejected.insert(parameter);
+                } else if data(u32::from(n)) {
+                    collisions.push((parameter, site));
+                } else {
+                    callbacks.insert(parameter);
+                }
+            }
+        }
+        callbacks.retain(|p| !rejected.contains(p));
+        // A scheduling wrapper can have just one caller. Only propagate a
+        // callback role when the formal reaches the inner call unchanged.
+        let wrappers: BTreeSet<_> = collisions
+            .iter()
+            .filter(|(p, _)| !callbacks.contains(p) && !rejected.contains(p))
+            .map(|((target, _), _)| *target)
+            .collect();
+        let mut forwarded = BTreeSet::new();
+        for r in code
+            .iter()
+            .filter(|r| wrappers.contains(&r.start()) && !r.code.is_empty())
+        {
+            use crate::idioms::flow;
+            let body = r
+                .code
+                .iter()
+                .map(|line| (line.insn.pc, &line.insn))
+                .collect();
+            let flow = flow::follow(&body, r.entry, flow::State::default(), None);
+            for line in &r.code {
+                let Some(target) = line.call else { continue };
+                let Some(state) = flow.before.get(&line.insn.pc) else {
+                    continue;
+                };
+                for (i, arg) in line.insn.operands().iter().enumerate().skip(1) {
+                    if let crate::Operand::Variable(v @ 1..=15) = *arg
+                        && callbacks.contains(&(target, i))
+                        && state.get(v) == [flow::Origin::Variable(v)].into()
+                    {
+                        forwarded.insert((r.start(), usize::from(v)));
+                    }
+                }
+            }
+        }
+        for (parameter, site) in collisions {
+            if callbacks.contains(&parameter)
+                || (forwarded.contains(&parameter) && !rejected.contains(&parameter))
+            {
+                self.literals.insert(site, Kind::Routine);
+            }
+        }
+    }
+
     pub fn actor(&self, action: u8) -> Option<(u8, u8, u16, u16)> {
         let [actor, room, player, property] = self.actors.get(&action)?;
         let unique = |ids: &BTreeSet<u16>| (ids.len() == 1).then(|| ids.first().copied()).flatten();
@@ -114,6 +198,24 @@ impl Types {
             globals: vec![Kind::Unknown; 256],
             ..Self::default()
         };
+
+        let mut writes = BTreeSet::new();
+        for ins in code.iter().flat_map(|r| &r.code).map(|l| &l.insn) {
+            writes.extend(crate::idioms::whole::written(ins));
+            if matches!(ins.op, crate::Op::Div | crate::Op::Mod | crate::Op::Mul)
+                && let [crate::Operand::Variable(v), ..] = ins.operands()
+                && *v >= 16
+            {
+                result.arithmetic.insert(*v);
+            }
+            if ins.op == crate::Op::ScanTable
+                && let [_, crate::Operand::Variable(v), ..] = ins.operands()
+                && *v >= 16
+            {
+                result.fixed_scans.insert(*v);
+            }
+        }
+        result.fixed_scans.retain(|v| !writes.contains(v));
 
         for (space, id, index, mask) in &facts.types {
             let kind = match mask {
@@ -343,6 +445,61 @@ mod tests {
             pc = insn.next;
         }
         r
+    }
+
+    #[test]
+    fn callback_words_require_consistent_callers() {
+        let mut bytes = vec![0; 1024];
+        bytes[0] = 3;
+        let story = Story::new(bytes).unwrap();
+        let words = BTreeMap::from([(256, "W?TO")]);
+        let kind = |second: u16, role: Kind| {
+            let [hi, lo] = second.to_be_bytes();
+            let caller = routine(
+                64,
+                &[0xe0, 0x4f, 64, 1, 0, 0, 0xe0, 0x4f, 64, hi, lo, 0, 0xb0],
+            );
+            let code = [
+                caller,
+                routine(128, &[0xb0]),
+                routine(512, &[0xb0]),
+                routine(514, &[0xb1]),
+            ];
+            let mut types = Types::default();
+            types.literals.insert((65, 1), role);
+            types.callback_arguments(&code, story.layout(), |n| words.contains_key(&n));
+            types.literals[&(65, 1)]
+        };
+        assert_eq!(kind(257, Kind::Unknown), Kind::Routine);
+        assert_eq!(kind(257, Kind::Number), Kind::Number);
+        assert_eq!(kind(256, Kind::Unknown), Kind::Unknown);
+        assert_eq!(kind(258, Kind::Unknown), Kind::Unknown);
+    }
+
+    #[test]
+    fn callback_argument_must_survive_the_wrapper() {
+        let mut bytes = vec![0; 1024];
+        bytes[0] = 3;
+        let story = Story::new(bytes).unwrap();
+        let role = |prefix: &[u8]| {
+            let caller = routine(
+                64,
+                &[0xe0, 0x4f, 64, 1, 0, 0, 0xe0, 0x4f, 96, 1, 1, 0, 0xb0],
+            );
+            let body = [prefix, &[0xe0, 0x6f, 96, 1, 0, 0xb0]].concat();
+            let code = [
+                caller,
+                routine(128, &body),
+                routine(192, &[0xb0]),
+                routine(512, &[0xb0]),
+                routine(514, &[0xb1]),
+            ];
+            let mut types = Types::default();
+            types.callback_arguments(&code, story.layout(), |n| n == 256);
+            types.literals.get(&(65, 1)).copied()
+        };
+        assert_eq!(role(&[]), Some(Kind::Routine));
+        assert_eq!(role(&[0x0d, 1, 0]), None);
     }
 
     #[test]

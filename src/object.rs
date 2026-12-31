@@ -153,7 +153,7 @@ impl<'a> Table<'a> {
         Ok((id, at + head, memory.slice(at + head, size.into())?))
     }
 
-    /// Numbers descend, so a list ends at the first that does not, as it does at 0.
+    /// Lookup returns the first duplicate and scans past the others for lower IDs.
     fn object(self, id: u16) -> Result<Object, Error> {
         let bits = self.attributes(id)?;
         let set = |&n: &u8| bits[usize::from(n / 8)] & 0x80 >> (n % 8) != 0;
@@ -161,10 +161,13 @@ impl<'a> Table<'a> {
         let mut at = self.first(id)?;
         loop {
             let (number, address, data) = self.property(at)?;
-            if number == 0 || properties.last().is_some_and(|p| p.id <= number) {
+            if number == 0 || properties.last().is_some_and(|p| p.id < number) {
                 break;
             }
             at = address + data.len() as u32;
+            if properties.last().is_some_and(|p| p.id == number) {
+                continue;
+            }
             properties.push(Property {
                 id: number,
                 address,
