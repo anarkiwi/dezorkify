@@ -21,7 +21,7 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 
 ## Coordinates and identity
 
-* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Version 1.5 adds transition dependencies, outcomes and numeric evidence. Version 1.6 adds initial property defaults and static counted table candidates. Minor releases permit additional fields. Check the major before interpreting fields.
+* Check `schema` as [major, minor]. Version 1.1 adds optional operand paths. Version 1.2 adds the optional `effect_paths` graph. Version 1.3 adds optional story-managed queues to that graph. Version 1.4 adds optional routine guard expressions and object traversals. Version 1.5 adds transition dependencies, outcomes and numeric evidence. Version 1.6 adds initial property defaults and static counted table candidates. Version 1.7 adds optional V3 initial memory. Minor releases permit additional fields. Check the major before interpreting fields.
 * Match `story.sha256` against the original file and `zil_sha256` against stdout before slicing. Both are lowercase hexadecimal. The header's release, serial and checksum are in `story`, the VM version in `version`. `producer` is the crate version. `revision` hashes the Rust and dialect sources and build inputs, so it works in builds without Git metadata. Record `options` alongside both digests.
 * Offsets, PCs and addresses are byte offsets in the input. Ranges are half-open with fields `start` and `end`. A `span` indexes UTF-8 bytes of the emitted file. A routine ID is its original header address or its entry PC for headerless code. Join instructions on routine ID and PC because routines can share tails.
 * Use object, property and attribute numbers, dictionary addresses, global slots and original actions as keys within a story. Names can change or repeat. Global slot N corresponds to variable N + 16. Variable 0 denotes the stack and variables 1 through 15 are locals. A global without a declaration has a null span.
@@ -33,6 +33,14 @@ The existing `zil` API and stdout format are unchanged. The sidecar contains sto
 * `properties[].default` is the original unsigned word at `offset`. Use it for an absent property when resolving `get_prop`. An explicit zero on an object takes precedence. Attributes have no default word.
 * `globals[].counted_words` is present when `initial` points to a recovered read-only table and the leading unsigned word fits as a count within that table. Element zero in the array is the VM word at `initial + 2`. The count itself equals the array length. An empty array encodes a zero count. Absence leaves the interpretation unresolved.
 * The payload cannot cross the next recovered table, code boundary, story end or 16-bit address limit. Check the reader's use of the count and index before assigning meaning to the words. A global can later be reassigned to a different base.
+
+### Optional V3 memory image
+
+Use `dezorkify zil story.z3 --ir recovery.json --initial-memory` or set `zil_ir::Options::initial_memory` to request the V3 byte image. Keep this sidecar private. **It may contain the entire story.** Recovery omits the image by default and rejects requests for other VM versions.
+
+`initial_memory.bytes` is the unsigned byte array from address zero to the smaller of the declared story length and 65,536, excluding the upper bound. If the length word is zero, the file size supplies the length. Use original byte addresses for `loadb` and `loadw`. Words are big-endian. A missing byte outside the image is unknown.
+
+`initial_pc`, `globals`, `objects`, `static_base` and `high` within `initial_memory` give the first instruction, global word table, object property defaults, start of read-only memory and high memory mark. Readable static tables can lie above the high memory mark. These bytes precede interpreter header updates and story initialization. Apply subsequent writes to a shared dynamic memory model to account for aliased reads.
 
 ## Transition evidence for graph search
 

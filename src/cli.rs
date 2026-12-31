@@ -64,6 +64,9 @@ enum Command {
         /// Write the versioned recovery IR with original IDs and ZIL byte spans.
         #[arg(long, value_name = "FILE")]
         ir: Option<PathBuf>,
+        /// Include V3 byte-addressable story memory in the private IR.
+        #[arg(long, requires = "ir")]
+        initial_memory: bool,
         /// Compare normalized routines with the rebuilt story.
         #[arg(long, value_name = "FILE", requires = "metrics")]
         built: Option<PathBuf>,
@@ -178,6 +181,7 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
             code,
             metrics,
             ir,
+            initial_memory,
             built,
         } => {
             let start = std::time::Instant::now();
@@ -190,6 +194,7 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
                         sweep: !code.no_sweep,
                         routines: code.routine.clone(),
                         experimental_inform: *experimental_inform,
+                        initial_memory: *initial_memory,
                     },
                 )?;
                 (result.text, result.metrics, Some(result.ir))

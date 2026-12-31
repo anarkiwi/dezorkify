@@ -1556,3 +1556,55 @@ fn initial_words_distinguish_missing_properties_and_bounded_static_tables() {
     assert_eq!(words(2), Some([].as_slice()));
     assert_eq!(words(3), None);
 }
+
+#[test]
+fn initial_memory_is_opt_in_and_excludes_file_padding() {
+    let mut bytes = compile(
+        r#"<VERSION 3>
+<GLOBAL DATA <TABLE (PURE) 17 42>>
+<ROUTINE GO () <TELL N <GET ,DATA 1>> <QUIT>>"#,
+        3,
+    );
+    let length = bytes.len();
+    bytes.extend([0x55, 0xaa]);
+    let story = Story::new(bytes).unwrap();
+    let default = dezorkify::recover_zil(&story, Default::default()).unwrap();
+    assert!(
+        serde_json::to_value(default.ir)
+            .unwrap()
+            .get("initial_memory")
+            .is_none()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("input"), story.bytes()).unwrap();
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+            .current_dir(dir.path())
+            .args(["zil", "input", "--initial-memory"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&[]).status.success());
+    let result = run(&["--ir", "data.json"]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, default.text.as_bytes());
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("data.json")).unwrap()).unwrap();
+    assert_eq!(json["options"]["initial_memory"], true);
+    let image = &json["initial_memory"];
+    let word = |at: usize| u16::from_be_bytes([story.bytes()[at], story.bytes()[at + 1]]);
+    for (field, at) in [
+        ("high", 4),
+        ("initial_pc", 6),
+        ("objects", 10),
+        ("globals", 12),
+        ("static_base", 14),
+    ] {
+        assert_eq!(image[field], word(at));
+    }
+    assert_eq!(
+        image["bytes"],
+        serde_json::to_value(&story.bytes()[..length]).unwrap()
+    );
+}

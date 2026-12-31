@@ -20,7 +20,7 @@ fn recover(name: &str) -> Ir {
 #[ignore = "requires ZILF and MLIR"]
 fn reads_before_overwrite_and_recursive_aliases() {
     let ir = recover("dependencies");
-    assert_eq!(ir.schema, [1, 6]);
+    assert_eq!(ir.schema, [1, 7]);
     let d = &ir.dependencies;
     let id = |r| d.regions.iter().position(|l| l.region == r).unwrap();
     let global = |variable| id(Region::Global { variable });
