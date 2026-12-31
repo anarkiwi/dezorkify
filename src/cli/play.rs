@@ -119,6 +119,9 @@ pub struct Bench {
 
 #[derive(Args)]
 pub struct Explore {
+    /// Seek a VM call at every unresolved call PC in this story's ZIL IR.
+    #[arg(long, value_name = "IR")]
+    references: Option<PathBuf>,
     pub story: PathBuf,
     /// What each player gives first.
     #[arg(long, value_name = "FILE")]
@@ -618,6 +621,89 @@ fn batch<O: Observer + Default + Send>(
     steps.sum()
 }
 
+fn unresolved(story: &Story, path: &Path) -> Result<crate::explore::References, Box<dyn Error>> {
+    use crate::explore::References;
+    #[derive(serde::Deserialize)]
+    struct Ir {
+        story: Identity,
+        routines: Vec<Routine>,
+        #[serde(default)]
+        exits: Exits,
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct Exits {
+        directions: Vec<Direction>,
+        exits: Vec<Exit>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Direction {
+        number: u16,
+        words: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Exit {
+        reader: u32,
+        object: u16,
+        direction: u16,
+        routine: Option<u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        sha256: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Routine {
+        instructions: Vec<Instruction>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Instruction {
+        pc: u32,
+        call: Option<Call>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Call {
+        targets: serde_json::Value,
+    }
+    let ir: Ir = serde_json::from_reader(open(path)?)?;
+    if ir.story.sha256 != story.sha256() {
+        return Err("IR belongs to a different story".into());
+    }
+    let mut sites = crate::Pcs::default();
+    for insn in ir.routines.into_iter().flat_map(|r| r.instructions) {
+        if insn.call.is_some_and(|call| call.targets.is_null()) {
+            if story.decode(insn.pc)?.routine_place().is_none() {
+                return Err(format!("invalid call PC {}", insn.pc).into());
+            }
+            sites.insert(insn.pc);
+        }
+    }
+    let mut refs = References {
+        sites,
+        ..References::default()
+    };
+    for exit in ir.exits.exits.into_iter().filter(|e| e.routine.is_some()) {
+        let reader = story.decode(exit.reader)?;
+        if reader.op == crate::Op::GetPropAddr
+            && let [crate::Operand::Variable(variable @ 16..), _] = reader.operands()
+            && let Some(direction) = ir
+                .exits
+                .directions
+                .iter()
+                .find(|d| d.number == exit.direction)
+        {
+            for word in &direction.words {
+                refs.exits
+                    .entry(word.clone())
+                    .or_default()
+                    .entry((exit.reader, *variable))
+                    .or_default()
+                    .insert(exit.object);
+            }
+        }
+    }
+    Ok(refs)
+}
+
 pub fn explore(
     options: &Explore,
     story: Story,
@@ -640,16 +726,54 @@ pub fn explore(
     };
     let style = ProgressStyle::with_template("{msg} {bar:40} {pos}/{len} {per_sec} {eta}")?;
     let bar = ProgressBar::new(0).with_style(style);
-    let found = crate::explore(&Program::new(story), &plan, |round, done, count| {
-        if done == 1 {
-            bar.reset();
-            bar.set_message(format!("round {round}"));
-            bar.set_length(count as u64);
-        }
-        bar.inc(1);
-    });
+    let sites = options
+        .references
+        .as_deref()
+        .map(|p| unresolved(&story, p))
+        .transpose()?;
+    let found = crate::explore::search(
+        &Program::new(story),
+        &plan,
+        |round, done, count| {
+            if done == 1 {
+                bar.reset();
+                bar.set_message(format!("round {round}"));
+                bar.set_length(count as u64);
+            }
+            bar.inc(1);
+        },
+        sites.as_ref(),
+    );
     bar.finish_and_clear();
-    let found = found.ok_or("the exploration was cancelled")?;
+    let (found, targets) = found.ok_or("the exploration was cancelled")?;
+    if sites.is_some() {
+        let covered = targets.values().filter(|v| !v.is_empty()).count();
+        if options.json {
+            serde_json::to_writer(
+                &mut *out,
+                &serde_json::json!({"total":targets.len(),"covered":covered,"sites":targets}),
+            )?;
+            return Ok(writeln!(out)?);
+        }
+        writeln!(
+            out,
+            "{covered}/{} unresolved call sites reached",
+            targets.len()
+        )?;
+        for (pc, edges) in targets {
+            if edges.is_empty() {
+                writeln!(out, "{pc:#x} unseen")?;
+            }
+            for (target, way) in edges {
+                writeln!(
+                    out,
+                    "{pc:#x} -> {target:#x} ({} changes)",
+                    way.changes.len()
+                )?;
+            }
+        }
+        return Ok(());
+    }
     if options.json {
         serde_json::to_writer(&mut *out, &found)?;
         return Ok(writeln!(out)?);
