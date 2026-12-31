@@ -28,6 +28,14 @@ struct Roles {
     llvm::SmallVector<llvm::StringRef, 2> reasons;
   };
 
+  /// Literal sites sharing a formal, with admissible packed values from
+  /// that formal and any formals to which it is forwarded unmodified.
+  struct Callback {
+    llvm::SmallVector<std::tuple<unsigned, unsigned, uint16_t>> sites;
+    llvm::SmallVector<uint16_t> witnesses;
+  };
+  llvm::SmallVector<Callback, 0> callbacks;
+
   static const Equals &equalValues(mlir::AnalysisManager &manager);
   Roles(mlir::ModuleOp module, mlir::AnalysisManager &manager);
   std::map<unsigned, Word> words;

@@ -2,6 +2,7 @@
 
 #include "roles.h"
 #include "basis.h"
+#include "callbacks.h"
 #include "equal.h"
 #include "idioms.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -170,10 +171,47 @@ class Requirements {
   SmallVector<Value> work;
   SymbolTable symbols;
 
-  const bool source;
+  z::Roles *const source;
   DenseMap<unsigned, Value> cells;
   SmallVector<std::pair<Value, Value>> shared, comparisons;
   DenseMap<unsigned, SmallVector<Value>> stores;
+
+  struct GlobalUses {
+    bool arithmetic = false, scan = false;
+    SmallVector<unsigned, 1> scalar;
+    SmallVector<unsigned, 1> signTests;
+  };
+  DenseMap<unsigned, GlobalUses> globals;
+  bool indirectWrite = false;
+
+  void observe(z::Get read) {
+    auto &uses = globals[read.getVariable()];
+    for (OpOperand &operand : read.getResult().getUses()) {
+      Operation *op = operand.getOwner();
+      if (op->getLoc() != read->getLoc())
+        continue;
+      if (operand.getOperandNumber() != 0) {
+        uses.scan |= isa<z::Scan>(op) && operand.getOperandNumber() == 1;
+        continue;
+      }
+      auto loc = dyn_cast<FileLineColLoc>(op->getLoc());
+      if (!loc)
+        continue;
+      bool scalar = isa<arith::MulIOp, z::Div, z::Rem>(op);
+      uses.arithmetic |= scalar;
+      if (auto print = dyn_cast<z::Print>(op))
+        scalar |= print.getKind() == z::PrintKind::Num;
+      if (auto cmp = dyn_cast<arith::CmpIOp>(op);
+          cmp && (cmp.getPredicate() == arith::CmpIPredicate::slt ||
+                  cmp.getPredicate() == arith::CmpIPredicate::sgt)) {
+        scalar = true;
+        if (literal(cmp.getRhs()) == 0)
+          uses.signTests.push_back(loc.getLine());
+      }
+      if (scalar)
+        uses.scalar.push_back(loc.getLine());
+    }
+  }
 
   void require(Value v, unsigned mask) {
     if (!v.getType().isInteger(16) ||
@@ -209,7 +247,7 @@ class Requirements {
   }
 
 public:
-  explicit Requirements(ModuleOp module, bool source = false)
+  explicit Requirements(ModuleOp module, z::Roles *source = nullptr)
       : symbols(module), source(source) {}
 
   static int literal(Value v) {
@@ -316,12 +354,23 @@ public:
     if (isa<func::ReturnOp>(op))
       return;
     if (source) {
-      if (isa<z::Setvar, z::Push>(op))
+      if (auto set = dyn_cast<z::Setvar>(op)) {
+        // Address-taken frames also use setvar for constant local slots.
+        int slot = literal(set.getVariable());
+        if (slot < 0)
+          indirectWrite = true;
+        else if (uint8_t(slot) >= 16)
+          stores[uint8_t(slot)].push_back(set.getValue());
+        return;
+      }
+      if (isa<z::Push>(op))
         return;
       if (isa<z::Loadw, z::Copy>(op))
         require(op->getOperand(0), WordAccess);
-      if (auto read = dyn_cast<z::Get>(op))
+      if (auto read = dyn_cast<z::Get>(op)) {
+        observe(read);
         return cell(read.getVariable(), read.getResult());
+      }
       if (auto write = dyn_cast<z::Set>(op)) {
         stores[write.getVariable()].push_back(write.getValue());
         return;
@@ -383,6 +432,26 @@ public:
         if (auto sys = dyn_cast<z::Sys>(op);
             sys && sys.getName() == "tokenise" && i < 2)
           role = Table;
+        bool stream = i == 1 && isa<z::Sys>(op) &&
+                      cast<z::Sys>(op).getName() == "output_stream";
+        if (stream || (role == Table && !isa<z::Proplen>(op))) {
+          StringRef access = "table-site";
+          if (isa<z::Loadb>(op) ||
+              (isa<z::Scan>(op) && literal(cast<z::Scan>(op).getForm()) == 1))
+            access = "byte-read";
+          else if (isa<z::Loadw>(op))
+            access = "word-read";
+          else if (isa<z::Storew>(op))
+            access = "word-write";
+          else if (stream && literal(op->getOperand(0)) == 3)
+            access = "capture-buffer";
+          else if (isa<z::Print>(op) && literal(operand) >= 0)
+            source->types[{"printed-table", unsigned(literal(operand)), 0}] =
+                Table;
+          if (auto loc = dyn_cast<FileLineColLoc>(op->getLoc()))
+            source->types[{access, loc.getLine(),
+                           isa<z::Storew, z::Storeb>(op) ? 0 : int(i)}] = Table;
+        }
         if (role == Table && !isa<z::Proplen>(op)) {
           role |= TableBase;
           if (isa<z::Loadb>(op))
@@ -403,6 +472,11 @@ public:
             print && print.getKind() == z::PrintKind::Object)
           role = Object;
       }
+      if (source && role == Object && i == 0)
+        if (auto read = operand.getDefiningOp<z::Get>();
+            read && read.getLoc() == op->getLoc())
+          if (auto loc = dyn_cast<FileLineColLoc>(op->getLoc()))
+            globals[read.getVariable()].scalar.push_back(loc.getLine());
       if (source)
         direct[operand] |= role;
       require(operand, role);
@@ -568,11 +642,45 @@ public:
   }
 
   /// Scalar, byte-element and word-element demands share the same SSA edges.
+  DenseSet<Value> returnedTables() const {
+    // A word returned from a table parameter belongs to the actual table
+    // at this call. Keep distinct callers of the same reader separate.
+    DenseSet<Value> sources;
+    for (auto &entry : exits) {
+      SmallVector<std::pair<Value, bool>> pending;
+      DenseSet<std::pair<Value, unsigned>> seen;
+      for (auto ret : entry.second)
+        for (Value value : ret.getOperands())
+          pending.emplace_back(value, false);
+      while (!pending.empty()) {
+        auto [v, base] = pending.pop_back_val();
+        if (!seen.insert({v, base}).second)
+          continue;
+        if (auto arg = dyn_cast<BlockArgument>(v);
+            arg && arg.getOwner()->isEntryBlock()) {
+          if (base)
+            sources.insert(arg);
+          continue;
+        }
+        if (auto load = v.getDefiningOp<z::Loadw>(); load && !base)
+          pending.emplace_back(load.getBase(), true);
+        else if (auto add = v.getDefiningOp<arith::AddIOp>(); add && base)
+          for (Value input : add->getOperands())
+            pending.emplace_back(input, true);
+        else if (!v.getDefiningOp<func::CallOp>() && !v.getDefiningOp<z::Get>())
+          for (Value input : copies.lookup(v))
+            pending.emplace_back(input, base);
+      }
+    }
+    return sources;
+  }
+
   void recover(ModuleOp module, const z::Solution &solution,
                const z::Equals &equals, z::Roles &out) {
     module.walk([&](Operation *op) { visit(op, solution); });
     for (auto fn : module.getOps<func::FuncOp>())
       frame(fn);
+    auto sources = returnedTables();
     // Only values passed to the selector count as calls to a method.
     guardedMethods(module, out);
     for (auto [subject, arg] : comparisons)
@@ -687,6 +795,11 @@ public:
     });
     DenseSet<Operation *> bound;
     DenseMap<unsigned, unsigned> properties;
+    DenseMap<unsigned, SmallVector<unsigned>> compared;
+    for (auto [subject, arg] : comparisons)
+      if (auto global = subject.getDefiningOp<z::Get>())
+        if (auto loc = dyn_cast<FileLineColLoc>(arg.getLoc()))
+          compared[global.getVariable()].push_back(loc.getLine());
     DenseSet<Value> readers;
     auto elements = [&](Value base, Value result) {
       if (auto global = base.getDefiningOp<z::Get>())
@@ -713,16 +826,35 @@ public:
            llvm::zip(call.getOperands(), target.getArguments())) {
         if (readers.contains(param) && call->getNumResults())
           elements(arg, call.getResult(0));
+        if (auto table = arg.getDefiningOp<z::Get>();
+            table && sources.contains(param))
+          for (auto set : call->getUsers())
+            if (auto dest = dyn_cast<z::Set>(set))
+              for (unsigned pc : compared.lookup(dest.getVariable()))
+                emit("comparison-table", pc, table.getVariable(), Table);
         unsigned use = direct.lookup(param) & (Text | Object);
         if ((use == Object || use == Text) &&
             arg.getDefiningOp<arith::ConstantOp>() && (get(arg) & Numeric))
           roles[arg] = use;
       }
     });
+    DenseSet<Value> numericStores;
     for (auto [key, v] : cells) {
-      if (key < 256)
-        emit("global", key, 0, get(v));
-      else {
+      if (key < 256) {
+        unsigned mask = get(v);
+        emit("global", key, 0, mask);
+        const auto &uses = globals[key];
+        // Relocation can change the sign of an immutable scan base.
+        if (uses.scan && !indirectWrite && !stores.count(key))
+          for (unsigned pc : uses.signTests)
+            emit("numeric-operand", pc, 0, Numeric);
+        if (mask & Address)
+          continue;
+        for (unsigned pc : uses.scalar)
+          emit("scalar-initial", pc, key, Numeric);
+        if (uses.arithmetic && stores.count(key))
+          numericStores.insert(stores[key].begin(), stores[key].end());
+      } else {
         unsigned use = properties.lookup(key - 256);
         unsigned mask = use & Address;
         if (!mask && (get(v) & Scalar) == Object)
@@ -748,6 +880,8 @@ public:
               if (use == Object || use == Property)
                 emit("comparison-context", loc.getLine(), index.getInt(), use);
             }
+            if (numericStores.contains(c.getResult()))
+              emit("numeric-operand", loc.getLine(), index.getInt(), Numeric);
             emit("literal", loc.getLine(), index.getInt(), mask);
           }
       }
@@ -855,6 +989,24 @@ public:
                get(i ? op->getOperand(0) : op->getResult(0)));
       }
     });
+    z::callbackArguments(
+        module, symbols, solution,
+        [&](Value arg) -> BlockArgument {
+          Sources sources;
+          if (sources.trace(equals.first(arg), UINT_MAX) &&
+              sources.globals.empty() && sources.substitutions.empty() &&
+              !sources.parentOf)
+            return sources.formal;
+          return {};
+        },
+        [&](Value arg) {
+          unsigned mask = get(arg) & Scalar;
+          if (mask == Numeric)
+            return z::CallbackUse::Numeric;
+          return !mask || mask == Routine ? z::CallbackUse::Compatible
+                                          : z::CallbackUse::Other;
+        },
+        out);
   }
 
   unsigned solve() {
@@ -908,7 +1060,7 @@ z::Roles::Roles(ModuleOp module, AnalysisManager &manager) {
 
   if (llvm::any_of(module.getOps<func::FuncOp>(),
                    [](func::FuncOp fn) { return fn->hasAttr("z.source"); }))
-    Requirements(module, true)
+    Requirements(module, this)
         .recover(module, solution, equalValues(manager), *this);
   Requirements requirements(module);
   for (auto fn : module.getOps<func::FuncOp>())

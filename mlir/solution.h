@@ -6,6 +6,7 @@
 #include "access.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace z {
 
@@ -19,6 +20,7 @@ struct Solution {
       std::tuple<llvm::SmallVector<std::string>, llvm::SmallVector<unsigned>,
                  bool, bool, bool, bool, std::string>;
   Key key;
+  llvm::DenseSet<unsigned> packedRoutines;
   Accesses memory;
 
   /// Only a complete dispatch has a targets list, possibly empty.

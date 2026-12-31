@@ -48,7 +48,7 @@ struct Symbols<'a> {
     tables: BTreeSet<u32>,
     pointers: BTreeSet<u32>,
     forms: BTreeSet<u32>,
-    shuffled: BTreeSet<u16>,
+
     text_tables: BTreeSet<u32>,
     byte_vectors: BTreeSet<u32>,
     rulebooks: BTreeSet<u32>,
@@ -305,7 +305,7 @@ impl<'a> Symbols<'a> {
             tables: BTreeSet::new(),
             pointers: BTreeSet::new(),
             forms: BTreeSet::new(),
-            shuffled: BTreeSet::new(),
+
             text_tables: BTreeSet::new(),
             byte_vectors: BTreeSet::new(),
             rulebooks: BTreeSet::new(),
@@ -355,9 +355,11 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn operand(&self, op: Op, i: usize, x: Operand) -> String {
+    fn operand(&self, ins: crate::Insn, i: usize, x: Operand) -> String {
+        let op = ins.op;
+        let address = self.found.types.table_sites.contains_key(&(ins.pc, i));
         use Op::*;
-        if (data::address_operand(op, i) || op == Add)
+        if (address || op == Add)
             && let Some(name) = self.grammar.as_ref().and_then(|g| g.table(x))
         {
             return format!(",{name}");
@@ -384,7 +386,7 @@ impl Writer<'_> {
                 | PrintChar | Random,
                 _,
             ) => return (n as i16).to_string(),
-            _ if data::address_operand(op, i) && u32::from(n) == self.story.layout().dictionary => {
+            _ if address && u32::from(n) == self.story.layout().dictionary => {
                 return if self.found.inform.is_some() {
                     ",IF-DICT".into()
                 } else {
@@ -447,20 +449,22 @@ impl Writer<'_> {
         i: usize,
         x: Operand,
     ) -> Option<String> {
-        let n = x.constant()?;
-        if line.insn.op == Op::Store
-            && i == 1
-            && let Some(v) = line.insn.operands()[0]
-                .constant()
-                .and_then(|v| u8::try_from(v).ok())
-            && self.found.types.arithmetic.contains(&v)
-            && !matches!(
-                self.found.types.globals[usize::from(v)],
-                Kind::Table | Kind::Routine | Kind::Text
-            )
-        {
+        let key = (line.insn.pc, i);
+        if self.found.types.numeric_operands.contains(&key) {
+            let n = match x {
+                Operand::Variable(v @ 16..=255) => {
+                    let n = self
+                        .story
+                        .memory()
+                        .word(self.story.layout().globals + 2 * u32::from(v - 16))
+                        .ok()?;
+                    self.found.tables.contains(&u32::from(n)).then_some(n)?
+                }
+                _ => x.constant()?,
+            };
             return Some((n as i16).to_string());
         }
+        let n = x.constant()?;
         // ZILF sorts the string pool, so the empty string is its lower bound.
         if i == 2 && self.found.string_bounds.contains(&line.insn.pc) {
             return Some(quote(""));
@@ -475,7 +479,6 @@ impl Writer<'_> {
             return Some("<GET 0 2>".into());
         }
         let actions = &self.found.actions;
-        let key = (line.insn.pc, i);
         if line.call.is_some() && line.call == actions.perform {
             if i == 1 {
                 plan.dispatcher.action_arguments += 1;
@@ -513,12 +516,6 @@ impl Writer<'_> {
             && let Some(name) = actions.action_name(line.insn.operands(), i, n)
         {
             return Some(plan.literal(line.insn, i, Kind::Action, n, format!(",ACT-{name}")));
-        }
-        if line.insn.op == Op::Je
-            && self.found.shuffled.contains(&n)
-            && let Ok((text, _)) = self.story.text(self.story.layout().string(n))
-        {
-            return Some(quote(&text));
         }
         let kind = self.found.types.literals.get(&key)?;
         let v3 = self.story.layout().version == 3;
@@ -574,24 +571,10 @@ impl Writer<'_> {
                 } else if let Some(s) = self.literal(plan, line, i, x) {
                     s
                 } else {
-                    self.operand(op, i, x)
+                    self.operand(ins, i, x)
                 }
             })
             .collect();
-        // The original sign of a fixed scan base can select the direction
-        // of address subtraction even when relocation changes its high bit.
-        if matches!(op, Jl | Jg)
-            && let [Operand::Variable(v), zero] = ins.operands()
-            && zero.constant() == Some(0)
-            && self.found.types.fixed_scans.contains(v)
-            && let Ok(n) = self
-                .story
-                .memory()
-                .word(self.story.layout().globals + 2 * u32::from(*v - 16))
-            && self.found.tables.contains(&u32::from(n))
-        {
-            args[0] = (n as i16).to_string();
-        }
         if alternatives != 0 && matches!(op, Add | Sub | And | Or | Mul) && args.len() == 2 {
             // Dropping a physical POP would change subsequent stack accesses.
             let keep = (0..2)
@@ -1180,12 +1163,24 @@ fn render(
     symbols.tables = tables.bounds;
     symbols.pointers = tables.pointers;
     symbols.forms = tables.forms;
-    symbols.shuffled = tables.shuffled;
+    if !tables.text_comparisons.is_empty() {
+        for line in symbols.code.iter().flat_map(|r| &r.code) {
+            let ins = line.insn;
+            for (i, operand) in ins.operands().iter().enumerate() {
+                if operand
+                    .constant()
+                    .is_some_and(|n| tables.text_comparisons.contains(&(ins.pc, n)))
+                {
+                    symbols.types.literals.insert((ins.pc, i), Kind::Text);
+                }
+            }
+        }
+    }
     symbols.text_tables = tables.text_tables;
     symbols.byte_vectors = tables.byte_vectors;
     symbols
         .types
-        .callback_arguments(symbols.code, story.layout(), |n| {
+        .bind_callbacks(facts, symbols.code, story.layout(), |n| {
             words.contains_key(&n) || symbols.tables.contains(&n)
         });
     symbols.name_callbacks(story, &tree);
@@ -1341,8 +1336,8 @@ fn render(
                 if ins.op != Op::Jump
                     && matches!(v, Operand::Large(_))
                     && ins.routine_place() != Some(i)
-                    && data::address_operand(ins.op, i)
-                    && writer.operand(ins.op, i, v).parse::<i16>().is_ok()
+                    && symbols.types.table_sites.contains_key(&(ins.pc, i))
+                    && writer.operand(ins, i, v).parse::<i16>().is_ok()
                 {
                     row.unnamed += 1;
                 }

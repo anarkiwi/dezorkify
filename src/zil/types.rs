@@ -36,10 +36,16 @@ pub(super) enum TableUse {
     Base,
     Byte,
     Word,
+    ByteRead,
+    WordWrite,
+    Capture,
 }
 
 #[derive(Default)]
 pub(super) struct Types {
+    pub table_sites: BTreeMap<(u32, usize), TableUse>,
+    pub printed: BTreeSet<u32>,
+    pub comparison_tables: BTreeSet<(u32, u8)>,
     pub induction_bases: BTreeSet<u32>,
     pub computed_bases: BTreeSet<u32>,
     pub dispatch: BTreeMap<(bool, u32), BTreeSet<u8>>,
@@ -63,117 +69,39 @@ pub(super) struct Types {
     pub methods: BTreeSet<u16>,
     pub indexed: BTreeSet<u16>,
     pub text_tables: BTreeSet<u8>,
-    pub arithmetic: BTreeSet<u8>,
-    pub fixed_scans: BTreeSet<u8>,
+    pub scalar_initials: BTreeSet<u8>,
+    pub numeric_operands: BTreeSet<(u32, usize)>,
     pub object_tables: BTreeSet<u8>,
     pub dynamic_address: bool,
     fields: BTreeMap<(u16, Option<u16>), Kind>,
 }
 
 impl Types {
-    /// Resolve a packed callback that is also a data address. Require the
-    /// same formal to receive only routine constants and at least one that
-    /// cannot be a data address. Zero is a null routine.
-    pub fn callback_arguments(
+    /// A callback witness must survive code selection and have no competing
+    /// data symbol. The SSA analysis establishes which literals it supports.
+    pub fn bind_callbacks(
         &mut self,
+        facts: &crate::Facts,
         code: &[Routine],
         layout: &crate::Layout,
         data: impl Fn(u32) -> bool,
     ) {
-        let packed: BTreeSet<_> = code
-            .iter()
-            .filter_map(|r| layout.packed_routine(r.address?))
-            .collect();
-        let mut numeric = BTreeSet::new();
-        let mut callbacks = BTreeSet::new();
-        let mut rejected = BTreeSet::new();
-        let mut collisions = Vec::new();
-        for line in code.iter().flat_map(|r| &r.code) {
-            let Some(target) = line.call else { continue };
-            for (index, arg) in line.insn.operands().iter().enumerate().skip(1) {
-                let Some(n) = arg.constant().filter(|&n| n != 0) else {
-                    continue;
-                };
-                let parameter = (target, index);
-                let site = (line.insn.pc, index);
-                let role = self.literals.get(&site);
-                if role == Some(&Kind::Number) {
-                    numeric.insert(parameter);
-                }
-                let candidate = matches!(
-                    role,
-                    None | Some(Kind::Unknown | Kind::Routine | Kind::Number)
-                );
-                if !packed.contains(&n) || !candidate {
-                    rejected.insert(parameter);
-                } else if data(u32::from(n)) {
-                    collisions.push((parameter, site));
-                } else {
-                    callbacks.insert(parameter);
-                }
-            }
-        }
-        // Trace unmodified formals through wrappers. A scan compares raw
-        // words, so its key can carry a callback despite a numeric constraint.
-        let mut keys = BTreeSet::new();
-        let mut callers = BTreeMap::<_, Vec<_>>::new();
-        for r in code.iter().filter(|r| {
-            r.code.iter().any(|l| {
-                l.insn.op == crate::Op::ScanTable
-                    || (l.call.is_some()
-                        && l.insn
-                            .operands()
-                            .iter()
-                            .skip(1)
-                            .any(|v| matches!(v, crate::Operand::Variable(1..=15))))
-            })
-        }) {
-            use crate::idioms::flow;
-            let body = r.code.iter().map(|l| (l.insn.pc, &l.insn)).collect();
-            let flow = flow::follow(&body, r.entry, flow::State::default(), None);
-            for l in &r.code {
-                let Some(state) = flow.before.get(&l.insn.pc) else {
-                    continue;
-                };
-                let parameter = |arg: &crate::Operand| {
-                    let crate::Operand::Variable(v @ 1..=15) = *arg else {
-                        return None;
-                    };
-                    (state.get(v) == [flow::Origin::Variable(v)].into())
-                        .then_some((r.start(), usize::from(v)))
-                };
-                let args = l.insn.operands();
-                if l.insn.op == crate::Op::ScanTable
-                    && let Some(p) = args.first().and_then(parameter)
-                {
-                    keys.insert(p);
-                }
-                if let Some(target) = l.call {
-                    for (i, arg) in args.iter().enumerate().skip(1) {
-                        if let Some(p) = parameter(arg) {
-                            callers.entry((target, i)).or_default().push(p);
-                        }
-                    }
-                }
-            }
-        }
-        let propagate = |set: &mut BTreeSet<(u32, usize)>, blocked: &BTreeSet<_>| {
-            let mut work: Vec<_> = set.iter().copied().collect();
-            while let Some(p) = work.pop() {
-                for &caller in callers.get(&p).into_iter().flatten() {
-                    if !blocked.contains(&caller) && set.insert(caller) {
-                        work.push(caller);
-                    }
-                }
-            }
+        let routine = |n| {
+            code.binary_search_by_key(&layout.routine(n), Routine::start)
+                .is_ok()
         };
-        propagate(&mut keys, &rejected);
-        rejected.extend(numeric.difference(&keys));
-        callbacks.retain(|p| !rejected.contains(p));
-        propagate(&mut callbacks, &rejected);
-        for (parameter, site) in collisions {
-            if callbacks.contains(&parameter) {
-                self.literals.insert(site, Kind::Routine);
+        for group in &facts.callbacks {
+            if group.sites.iter().all(|&(_, _, n)| routine(n))
+                && group
+                    .witnesses
+                    .iter()
+                    .any(|&n| routine(n) && !data(u32::from(n)))
+            {
+                for &(pc, index, n) in &group.sites {
+                    if data(u32::from(n)) {
+                        self.literals.insert((pc, index), Kind::Routine);
+                    }
+                }
             }
         }
     }
@@ -224,24 +152,7 @@ impl Types {
             ..Self::default()
         };
 
-        let mut writes = BTreeSet::new();
-        for ins in code.iter().flat_map(|r| &r.code).map(|l| &l.insn) {
-            writes.extend(crate::idioms::whole::written(ins));
-            if matches!(ins.op, crate::Op::Div | crate::Op::Mod | crate::Op::Mul)
-                && let [crate::Operand::Variable(v), ..] = ins.operands()
-                && *v >= 16
-            {
-                result.arithmetic.insert(*v);
-            }
-            if ins.op == crate::Op::ScanTable
-                && let [_, crate::Operand::Variable(v), ..] = ins.operands()
-                && *v >= 16
-            {
-                result.fixed_scans.insert(*v);
-            }
-        }
-        result.fixed_scans.retain(|v| !writes.contains(v));
-
+        let mut scalar_uses = BTreeMap::new();
         for (space, id, index, mask) in &facts.types {
             let kind = match mask {
                 1 => Kind::Routine,
@@ -255,12 +166,44 @@ impl Types {
             };
             let key = u16::try_from(*id);
             match space.as_str() {
+                "scalar-initial" if (16..=255).contains(index) && kind == Kind::Number => {
+                    scalar_uses.insert(*id, *index as u8);
+                }
+                "numeric-operand" if kind == Kind::Number => {
+                    result
+                        .numeric_operands
+                        .insert((*id, usize::try_from(*index).map_err(|_| "invalid operand")?));
+                }
                 "literal" => {
                     let key = (*id, usize::try_from(*index).map_err(|_| "invalid operand")?);
                     if *mask == (16 | 32) {
                         result.object_or_property.insert(key);
                     }
                     result.literals.insert(key, kind);
+                }
+                "printed-table" if kind == Kind::Table => {
+                    result.printed.insert(*id);
+                }
+                "table-site" | "byte-read" | "word-read" | "word-write" | "capture-buffer"
+                    if kind == Kind::Table =>
+                {
+                    let access = match space.as_str() {
+                        "byte-read" => TableUse::ByteRead,
+                        "word-read" => TableUse::Word,
+                        "word-write" => TableUse::WordWrite,
+                        "capture-buffer" => TableUse::Capture,
+                        _ => TableUse::Base,
+                    };
+                    result.table_sites.insert(
+                        (
+                            *id,
+                            usize::try_from(*index).map_err(|_| "invalid table operand")?,
+                        ),
+                        access,
+                    );
+                }
+                "comparison-table" if kind == Kind::Table && (16..=255).contains(index) => {
+                    result.comparison_tables.insert((*id, *index as u8));
                 }
                 "induction-base" => {
                     result.induction_bases.insert(*id);
@@ -414,6 +357,9 @@ impl Types {
         }
         for line in code.iter().flat_map(|r| &r.code) {
             let ins = line.insn;
+            if let Some(&global) = scalar_uses.get(&ins.pc) {
+                result.scalar_initials.insert(global);
+            }
             for (i, arg) in ins.operands().iter().enumerate() {
                 if arg.constant().is_some() {
                     result.literals.entry((ins.pc, i)).or_insert(
@@ -435,19 +381,34 @@ mod tests {
     use super::*;
     use crate::{Basis, Ground, Line, Story};
     fn infer(code: &[Routine]) -> Types {
-        let mut bytes = vec![0; 512];
-        bytes[0] = 3;
+        infer_with_data(3, code, |_| false)
+    }
+
+    fn analyze(version: u8, code: &[Routine]) -> (Story, crate::Facts) {
+        let mut bytes = vec![0; 1024];
+        bytes[0] = version;
         bytes[6..8].copy_from_slice(&(code[0].entry as u16).to_be_bytes());
         let story = Story::new(bytes).unwrap();
         let mut found = crate::disassemble(&story, &[], false);
         found.routines = code.to_vec();
         let facts = crate::mlir::recover(&story, &found).unwrap();
-        Types::read(code, &facts).unwrap()
+        (story, facts)
+    }
+
+    fn infer_with_data(version: u8, code: &[Routine], data: impl Fn(u32) -> bool) -> Types {
+        let (story, facts) = analyze(version, code);
+        let mut types = Types::read(code, &facts).unwrap();
+        types.bind_callbacks(&facts, code, story.layout(), data);
+        types
     }
 
     fn routine(at: u16, code: &[u8]) -> Routine {
+        in_version(3, at, code)
+    }
+
+    fn in_version(version: u8, at: u16, code: &[u8]) -> Routine {
         let mut bytes = vec![0; usize::from(at) + 1];
-        bytes[0] = 3;
+        bytes[0] = version;
         bytes.extend_from_slice(code);
         let story = Story::new(bytes).unwrap();
         let mut r = Routine {
@@ -474,11 +435,7 @@ mod tests {
 
     #[test]
     fn callback_words_require_consistent_callers() {
-        let mut bytes = vec![0; 1024];
-        bytes[0] = 3;
-        let story = Story::new(bytes).unwrap();
-        let words = BTreeMap::from([(256, "W?TO")]);
-        let kind = |second: u16, role: Kind| {
+        let kind = |second: u16, body: &[u8]| {
             let [hi, lo] = second.to_be_bytes();
             let caller = routine(
                 64,
@@ -486,26 +443,21 @@ mod tests {
             );
             let code = [
                 caller,
-                routine(128, &[0xb0]),
+                routine(128, body),
                 routine(512, &[0xb0]),
                 routine(514, &[0xb1]),
             ];
-            let mut types = Types::default();
-            types.literals.insert((65, 1), role);
-            types.callback_arguments(&code, story.layout(), |n| words.contains_key(&n));
-            types.literals[&(65, 1)]
+            let types = infer_with_data(3, &code, |n| n == 256);
+            types.literals.get(&(65, 1)).copied().unwrap_or_default()
         };
-        assert_eq!(kind(257, Kind::Unknown), Kind::Routine);
-        assert_eq!(kind(257, Kind::Number), Kind::Number);
-        assert_eq!(kind(256, Kind::Unknown), Kind::Unknown);
-        assert_eq!(kind(258, Kind::Unknown), Kind::Unknown);
+        assert_eq!(kind(257, &[0xb0]), Kind::Routine);
+        assert_eq!(kind(257, &[0xe6, 0xbf, 1, 0xb0]), Kind::Number);
+        assert_eq!(kind(256, &[0xb0]), Kind::Unknown);
+        assert_eq!(kind(258, &[0xb0]), Kind::Unknown);
     }
 
     #[test]
     fn callback_argument_must_survive_the_wrapper() {
-        let mut bytes = vec![0; 1024];
-        bytes[0] = 3;
-        let story = Story::new(bytes).unwrap();
         let role = |prefix: &[u8]| {
             let caller = routine(
                 64,
@@ -519,12 +471,49 @@ mod tests {
                 routine(512, &[0xb0]),
                 routine(514, &[0xb1]),
             ];
-            let mut types = Types::default();
-            types.callback_arguments(&code, story.layout(), |n| n == 256);
+            let types = infer_with_data(3, &code, |n| n == 256);
             types.literals.get(&(65, 1)).copied()
         };
         assert_eq!(role(&[]), Some(Kind::Routine));
-        assert_eq!(role(&[0x0d, 1, 0]), None);
+        // An indirect load makes locals addressable but preserves the argument.
+        assert_eq!(role(&[0xae, 2, 3]), Some(Kind::Routine));
+        assert_eq!(role(&[0x0d, 1, 0]), Some(Kind::Unknown));
+        // Only one predecessor leaves the incoming value unchanged.
+        assert_eq!(role(&[0xa0, 16, 0xc5, 0x0d, 1, 0]), Some(Kind::Unknown));
+    }
+
+    #[test]
+    fn callback_scan_key_follows_the_forwarded_ssa_value() {
+        let code = [
+            in_version(
+                5,
+                64,
+                &[
+                    0xe0, 0x5f, 32, 64, 0, // wrapper(64)
+                    0xe0, 0x5f, 48, 65, 0, // scan(65)
+                    0xe0, 0x5f, 32, 0, 0, // wrapper(null)
+                    0xb0,
+                ],
+            ),
+            in_version(
+                5,
+                128,
+                &[
+                    0x2d, 2, 1, // store L2 L1
+                    0xe0, 0x6f, 48, 2, 0, // scan(L2)
+                    0xb0,
+                ],
+            ),
+            in_version(5, 192, &[0xf7, 0xa7, 1, 16, 4, 2, 0xc1, 0xb1]),
+            in_version(5, 256, &[0xb0]),
+            in_version(5, 260, &[0xb1]),
+        ];
+        let t = infer_with_data(5, &code, |n| n == 64);
+        assert_eq!(t.literals[&(65, 1)], Kind::Routine);
+        assert_eq!(t.literals[&(70, 1)], Kind::Number);
+        assert_ne!(t.literals.get(&(75, 1)), Some(&Kind::Routine));
+        let t = infer_with_data(5, &code, |_| true);
+        assert_eq!(t.literals[&(65, 1)], Kind::Number);
     }
 
     #[test]
@@ -600,6 +589,77 @@ mod tests {
     }
 
     #[test]
+    fn scan_sign_requires_a_fixed_global_and_a_zero_comparison() {
+        let scan = |write: &[u8]| {
+            let mut code = vec![
+                0xf7, 0x65, 1, 16, 4, 1, 2, 0xc2, // scan_table 1 G0 4 1 -> L2
+                0x42, 16, 0, 0xc2, // jl G0 0
+                0x43, 16, 1, 0xc2, // jg G0 1
+                0xae, 1, 3, // load (L1) -> L3, addressable locals
+            ];
+            code.extend_from_slice(write);
+            code.push(0xb0);
+            infer_with_data(5, &[in_version(5, 64, &code)], |_| false).numeric_operands
+        };
+        assert_eq!(scan(&[0x0d, 1, 7]), [(73, 0)].into());
+        assert!(scan(&[0x0d, 16, 7]).is_empty());
+        assert!(scan(&[0x4d, 1, 7]).is_empty());
+    }
+
+    #[test]
+    fn discarded_code_cannot_force_a_numeric_initializer() {
+        let code = [
+            routine(64, &[0x54, 16, 4, 1, 0xb0]), // add G0 4 -> L1
+            routine(128, &[0xaa, 16, 0xb0]),      // print_obj G0
+        ];
+        let (_, facts) = analyze(3, &code);
+        assert!(
+            Types::read(&code, &facts)
+                .unwrap()
+                .scalar_initials
+                .contains(&16)
+        );
+        assert!(
+            Types::read(&code[..1], &facts)
+                .unwrap()
+                .scalar_initials
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn object_use_does_not_fix_the_initializer_of_a_different_slot() {
+        let r = routine(
+            64,
+            &[
+                0x2d, 16, 17, // store G0 G1
+                0xaa, 16, // print_obj G0
+                0xb0,
+            ],
+        );
+        let t = infer(&[r]);
+        assert_eq!(t.scalar_initials, [16].into());
+    }
+
+    #[test]
+    fn arithmetic_literals_require_a_scalar_destination() {
+        let r = routine(
+            64,
+            &[
+                0x0d, 16, 9, 0x56, 16, 3, 1, // store G0 9, mul G0 3 -> L1
+                0x0d, 17, 9, 0x57, 17, 2, 1, // store G1 9, div G1 2 -> L1
+                0x4f, 17, 0, 1, // loadw G1 0 -> L1
+                0x0d, 18, 9, 0xe6, 0xbf, 18, // store G2 9, print_num G2
+                0x0d, 19, 9, 0x58, 19, 2, 1, // store G3 9, mod G3 2 -> L1
+                0xb0,
+            ],
+        );
+        let t = infer(&[r]);
+        assert_eq!(t.numeric_operands, [(65, 1), (89, 1)].into());
+        assert_eq!(t.scalar_initials, [16, 18, 19].into());
+    }
+
+    #[test]
     fn definitions_do_not_share_a_local_type() {
         let r = routine(
             64,
@@ -648,6 +708,24 @@ mod tests {
             ],
         )]);
         assert_eq!(t.dispatch, [((true, 18), [17].into())].into());
+    }
+
+    #[test]
+    fn returned_table_words_are_specific_to_the_caller() {
+        let reader = routine(64, &[0x4f, 1, 0, 2, 0xab, 2]);
+        let caller = routine(
+            128,
+            &[
+                0xe0, 0x6f, 32, 16, 17, // call reader G16 -> G17
+                0xe0, 0x6f, 32, 18, 19, // call reader G18 -> G19
+                0x41, 17, 42, 0xc1, // je G17 42
+                0x41, 19, 42, 0xc1, // je G19 42
+                0x41, 20, 42, 0xc1, 0xb0, // je G20 42
+            ],
+        );
+        let types = infer(&[reader, caller]);
+        assert_eq!(types.comparison_tables, [(139, 16), (143, 18)].into());
+        assert_eq!(types.table_sites, [((65, 0), TableUse::Word)].into());
     }
 
     #[test]

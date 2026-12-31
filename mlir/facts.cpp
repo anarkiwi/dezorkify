@@ -559,6 +559,24 @@ void Writer::write(json::OStream &to) {
           });
         });
     });
+    if (told.roles && !told.roles->callbacks.empty())
+      to.attributeArray("callbacks", [&] {
+        for (auto &group : told.roles->callbacks)
+          to.object([&] {
+            to.attributeArray("sites", [&] {
+              for (auto [pc, index, word] : group.sites)
+                to.array([&] {
+                  to.value(pc);
+                  to.value(index);
+                  to.value(word);
+                });
+            });
+            to.attributeArray("witnesses", [&] {
+              for (auto word : group.witnesses)
+                to.value(word);
+            });
+          });
+      });
     if (told.roles && !told.roles->types.empty())
       to.attributeArray("types", [&] {
         for (auto &[key, mask] : told.roles->types) {

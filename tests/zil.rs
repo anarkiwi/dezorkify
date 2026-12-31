@@ -1791,6 +1791,23 @@ fn short_room_destinations_and_word_exit_callbacks() {
 }
 
 #[test]
+fn a_reassigned_scan_base_keeps_its_runtime_sign_test() {
+    let original = compile(
+        r#"<VERSION 5>
+<GLOBAL BASE <TABLE (BYTE) 10 20 30 40>>
+<ROUTINE GO ()
+  <COND (<INTBL? 30 ,BASE 4 1> <SETG BASE -1>)>
+  <COND (<L? ,BASE 0> <TELL "negative">)>
+  <QUIT>>"#,
+        5,
+    );
+    let story = Story::new(original).unwrap();
+    let source = zil(&story, &disassemble(&story, &[], true)).unwrap();
+    assert!(source.contains("<L? ,G"), "{source}");
+    assert_eq!(zap::play(&compile(&source, 5), ""), "negative");
+}
+
+#[test]
 fn signed_comparison_does_not_hide_a_scan_table_global() {
     let original = compile(
         r#"<VERSION 5>

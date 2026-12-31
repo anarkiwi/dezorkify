@@ -341,6 +341,12 @@ pub struct Initializer {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct Callback {
+    pub sites: Vec<(u32, usize, u16)>,
+    pub witnesses: Vec<u16>,
+}
+
+#[derive(Deserialize)]
 struct File {
     #[serde(rename = "version")]
     _version: [u32; 2],
@@ -356,6 +362,8 @@ struct File {
     routines: Vec<Routine>,
     #[serde(default)]
     roles: Vec<Initializer>,
+    #[serde(default)]
+    callbacks: Vec<Callback>,
     #[serde(default)]
     types: Vec<(String, u32, i32, u8)>,
     #[serde(default)]
@@ -417,6 +425,7 @@ pub struct Facts {
     pub about: About,
     /// Instruction ranges in file order for routines with operations.
     pub(crate) routines: BTreeMap<Option<u32>, Range<usize>>,
+    pub(crate) callbacks: Vec<Callback>,
     pub(crate) types: Vec<(String, u32, i32, u8)>,
     pub(crate) flow: BTreeMap<Option<u32>, Vec<Vec<u32>>>,
     pub(crate) frames: BTreeMap<Option<u32>, Frame>,
@@ -690,6 +699,7 @@ impl Facts {
         )?;
         let facts = Facts {
             about,
+            callbacks: file.callbacks,
             types: file.types,
             routines,
             flow,
