@@ -84,6 +84,7 @@ impl Types {
             .iter()
             .filter_map(|r| layout.packed_routine(r.address?))
             .collect();
+        let mut numeric = BTreeSet::new();
         let mut callbacks = BTreeSet::new();
         let mut rejected = BTreeSet::new();
         let mut collisions = Vec::new();
@@ -95,12 +96,15 @@ impl Types {
                 };
                 let parameter = (target, index);
                 let site = (line.insn.pc, index);
-                if !packed.contains(&n)
-                    || !matches!(
-                        self.literals.get(&site),
-                        None | Some(Kind::Unknown | Kind::Routine)
-                    )
-                {
+                let role = self.literals.get(&site);
+                if role == Some(&Kind::Number) {
+                    numeric.insert(parameter);
+                }
+                let candidate = matches!(
+                    role,
+                    None | Some(Kind::Unknown | Kind::Routine | Kind::Number)
+                );
+                if !packed.contains(&n) || !candidate {
                     rejected.insert(parameter);
                 } else if data(u32::from(n)) {
                     collisions.push((parameter, site));
@@ -109,45 +113,66 @@ impl Types {
                 }
             }
         }
-        callbacks.retain(|p| !rejected.contains(p));
-        // A scheduling wrapper can have just one caller. Only propagate a
-        // callback role when the formal reaches the inner call unchanged.
-        let wrappers: BTreeSet<_> = collisions
-            .iter()
-            .filter(|(p, _)| !callbacks.contains(p) && !rejected.contains(p))
-            .map(|((target, _), _)| *target)
-            .collect();
-        let mut forwarded = BTreeSet::new();
-        for r in code
-            .iter()
-            .filter(|r| wrappers.contains(&r.start()) && !r.code.is_empty())
-        {
+        // Trace unmodified formals through wrappers. A scan compares raw
+        // words, so its key can carry a callback despite a numeric constraint.
+        let mut keys = BTreeSet::new();
+        let mut callers = BTreeMap::<_, Vec<_>>::new();
+        for r in code.iter().filter(|r| {
+            r.code.iter().any(|l| {
+                l.insn.op == crate::Op::ScanTable
+                    || (l.call.is_some()
+                        && l.insn
+                            .operands()
+                            .iter()
+                            .skip(1)
+                            .any(|v| matches!(v, crate::Operand::Variable(1..=15))))
+            })
+        }) {
             use crate::idioms::flow;
-            let body = r
-                .code
-                .iter()
-                .map(|line| (line.insn.pc, &line.insn))
-                .collect();
+            let body = r.code.iter().map(|l| (l.insn.pc, &l.insn)).collect();
             let flow = flow::follow(&body, r.entry, flow::State::default(), None);
-            for line in &r.code {
-                let Some(target) = line.call else { continue };
-                let Some(state) = flow.before.get(&line.insn.pc) else {
+            for l in &r.code {
+                let Some(state) = flow.before.get(&l.insn.pc) else {
                     continue;
                 };
-                for (i, arg) in line.insn.operands().iter().enumerate().skip(1) {
-                    if let crate::Operand::Variable(v @ 1..=15) = *arg
-                        && callbacks.contains(&(target, i))
-                        && state.get(v) == [flow::Origin::Variable(v)].into()
-                    {
-                        forwarded.insert((r.start(), usize::from(v)));
+                let parameter = |arg: &crate::Operand| {
+                    let crate::Operand::Variable(v @ 1..=15) = *arg else {
+                        return None;
+                    };
+                    (state.get(v) == [flow::Origin::Variable(v)].into())
+                        .then_some((r.start(), usize::from(v)))
+                };
+                let args = l.insn.operands();
+                if l.insn.op == crate::Op::ScanTable
+                    && let Some(p) = args.first().and_then(parameter)
+                {
+                    keys.insert(p);
+                }
+                if let Some(target) = l.call {
+                    for (i, arg) in args.iter().enumerate().skip(1) {
+                        if let Some(p) = parameter(arg) {
+                            callers.entry((target, i)).or_default().push(p);
+                        }
                     }
                 }
             }
         }
+        let propagate = |set: &mut BTreeSet<(u32, usize)>, blocked: &BTreeSet<_>| {
+            let mut work: Vec<_> = set.iter().copied().collect();
+            while let Some(p) = work.pop() {
+                for &caller in callers.get(&p).into_iter().flatten() {
+                    if !blocked.contains(&caller) && set.insert(caller) {
+                        work.push(caller);
+                    }
+                }
+            }
+        };
+        propagate(&mut keys, &rejected);
+        rejected.extend(numeric.difference(&keys));
+        callbacks.retain(|p| !rejected.contains(p));
+        propagate(&mut callbacks, &rejected);
         for (parameter, site) in collisions {
-            if callbacks.contains(&parameter)
-                || (forwarded.contains(&parameter) && !rejected.contains(&parameter))
-            {
+            if callbacks.contains(&parameter) {
                 self.literals.insert(site, Kind::Routine);
             }
         }

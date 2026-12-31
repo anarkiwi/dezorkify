@@ -296,3 +296,13 @@ fn sweep_checks_local_operands_against_the_header() {
     assert!(!candidate(0));
     assert!(candidate(1));
 }
+
+#[test]
+fn recovery_follows_legacy_status_instructions_in_later_stories() {
+    let story = Story::new(story(5, &[0xbc, 0xba])).unwrap();
+    assert!(story.decode(CODE as u32).is_err());
+    let found = disassemble(&story, &[], false);
+    let body = &found.routines[0].code;
+    assert_eq!(body[0].insn.op, dezorkify::Op::Nop);
+    assert_eq!(body[1].insn.op, dezorkify::Op::Quit);
+}

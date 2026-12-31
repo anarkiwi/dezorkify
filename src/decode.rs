@@ -184,7 +184,7 @@ pub fn decode(memory: &[u8], layout: &Layout, pc: u32) -> Result<Insn, Error> {
 }
 
 pub(crate) fn decode_in(memory: Memory, layout: &Layout, pc: u32) -> Result<Insn, Error> {
-    decode_with(memory, layout, pc, |at| text_end(memory, at))
+    decode_with(memory, layout, pc, false, |at| text_end(memory, at))
 }
 
 /// Decode with a function that finds the end of inline text.
@@ -193,6 +193,7 @@ pub(crate) fn decode_with(
     memory: Memory,
     layout: &Layout,
     pc: u32,
+    recovery: bool,
     text_end: impl FnOnce(u32) -> Result<u32, Error>,
 ) -> Result<Insn, Error> {
     let mut at = pc;
@@ -217,6 +218,13 @@ pub(crate) fn decode_with(
         }
         0xc0..=0xdf => (opcode::TWO + (number & 31), None),
         0xe0..=0xff => (opcode::VAR + (number & 31), None),
+    };
+    // Some later stories retain the V3 status-line instruction. Recovery
+    // can follow its fallthrough without weakening strict instruction decoding.
+    let slot = if recovery && first == 0xbc && layout.version > 3 {
+        opcode::ZERO + 4
+    } else {
+        slot
     };
     let form = opcode::form(layout.version, slot).ok_or(ErrorKind::Opcode.at(pc))?;
     let has = |f| form.flags & f != 0;

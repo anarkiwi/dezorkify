@@ -390,8 +390,7 @@ public:
           if (isa<z::Loadw>(op))
             role |= ReadWord;
         }
-        if (isa<z::Set>(op) ||
-            (i == 0 && isa<z::Storew, z::Storeb, z::Scan>(op)) ||
+        if (isa<z::Set>(op) || (i == 0 && isa<z::Storew, z::Storeb>(op)) ||
             (i == 2 && isa<z::Setprop>(op)))
           continue;
         if (isa<z::Insert, z::Remove, z::Parent, z::Sibling, z::Child>(op))

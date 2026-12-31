@@ -291,7 +291,7 @@ impl<'a> Decoder<'a> {
     }
 
     fn decode(&self, pc: u32) -> Result<Insn, Error> {
-        decode_with(self.memory, self.layout, pc, |at| {
+        decode_with(self.memory, self.layout, pc, true, |at| {
             let end = self.ends.get(at as usize).copied().unwrap_or(0);
             let missing = ErrorKind::End.at(self.layout.length);
             (end != 0).then_some(end).ok_or(missing)

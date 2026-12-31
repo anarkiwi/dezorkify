@@ -414,11 +414,12 @@ fn scan_keys_can_be_packed_callbacks() {
 <GLOBAL ALIAS FIRST>
 <ROUTINE SECOND () <RFALSE>>
 <ROUTINE FIND-IT (KEY) <INTBL? .KEY ,QUEUE 2 132>>
+<ROUTINE LOOK-UP (KEY) <FIND-IT .KEY>>
 <ROUTINE GO ()
   <FIRST> <SECOND>
   <TELL N <GETB ,ALIAS 0>>
   <PUT ,QUEUE 0 ,FIRST>
-  <FIND-IT ,FIRST> <FIND-IT ,SECOND>
+  <LOOK-UP ,FIRST> <LOOK-UP ,SECOND>
   <QUIT>>"#,
         5,
     );
