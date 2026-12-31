@@ -24,10 +24,21 @@ def results(states):
 def working():
     """Whether a thread of this process makes machine code now."""
     for task in Path("/proc/self/task").iterdir():
-        name, _, rest = (task / "stat").read_text().partition(") ")
+        try:
+            name, _, rest = (task / "stat").read_text().partition(") ")
+        except FileNotFoundError:
+            continue
         if name.endswith("(translator") and rest.startswith("R"):
             return True
     return False
+
+
+def test_thread_exits_during_scan(tmp_path, monkeypatch):
+    current = tmp_path / "2"
+    current.mkdir()
+    (current / "stat").write_text("2 (translator) R 0")
+    monkeypatch.setattr(Path, "iterdir", lambda _: iter((tmp_path / "1", current)))
+    assert working()
 
 
 def states_with_work(path):
