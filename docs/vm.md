@@ -261,6 +261,29 @@ jq -c 'select(.state.random) | {move,input,random:.state.random}' moves.jsonl
 * `memory` lists maximal contiguous ranges of changed dynamic bytes in address order. For example, `{"address":512,"before":[0,3],"after":[1,0]}` replaces two bytes starting at decimal address 512. Apply each range to the previous prompt's memory. Writes reversed within the move leave no change.
 * `state` gives `before` and `after` for each changed component. These include `pc`, the `stack` of words including locals, `calls` from outermost to innermost with stack offsets, `random`, `pending`, `interrupted`, `line`, output `tables`, `screen` and upper window cells (`upper`). `undo` compares 64-bit hashes of the undo history. The trace omits saved undo images.
 
+Use `--inputs-json` with a file or standard input to read one serialized `Input` per line. The diff's `input` field retains that value. Supported forms are `{"line":"look"}`, `{"key":132}`, `{"ended":["look",129]}` and `"timeout"`. Key and terminator numbers are ZSCII codes. The VM rejects input that does not match the pending prompt. A timeout requires a running timer.
+
+#### Startup and execution
+
+Use `--coverage=FILE` to create a JSON report for the entire replay, including startup. The report counts routines, basic blocks, instructions and branch outcomes. `executed` lists all visited PCs, `undecoded` lists executed PCs absent from the disassembly, and `unvisited` lists routine entry PCs that never ran. The report works independently of `--trace` and does not overwrite existing files.
+
+Use `--diff --baseline` to include the first stop as move zero with `input: null`, an empty change list, and the initial values of all `state` fields. The `baseline` object includes the entire story file in `story` and its decoded `info` report. At the first stop, `dynamic` gives the live dynamic bytes, `globals` gives variables 16 through 255 in order and `objects` gives each live object by ID starting at 1, with null for unreadable entries. Apply subsequent changes to `dynamic`. Keep these files private since they contain the story.
+
+Use `--diff --trace` to include the baseline and an `execution` object on every row. `covered` lists PCs first visited during this interval in execution order. Compare the union with instruction PCs in the recovery IR to find unvisited code. `events` records ordered [observer](#observers) events. Each object has a single key.
+
+| Key | Value |
+| --- | --- |
+| `step` | PC before an instruction |
+| `read` | [PC, byte address, size, value] |
+| `write` | [PC, byte address, size, old value, new value] |
+| `reset` | PC that restarted or restored memory |
+| `call` | [PC, routine address, arguments] |
+| `leave` | [PC, resume address, result or null] |
+| `branch` | [PC, taken] |
+| `random` | [PC, signed range, result] |
+
+Completing pending input can generate events before the next `step`. A write followed by its reversal appears twice in the trace even when the change list is empty. Join a read's PC with the IR instruction and its byte address with a global, property or table in the same story. The hooks cover VM data accesses, excluding instruction fetches, stack and local reads, text decoding and cached dictionary probes. Events are buffered until each stop. Use a finite `--budget` for programs that might loop.
+
 ### Benchmarks and exploration
 
 `dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` measures the turns of a search. It plays the inputs once, then goes on breadth first from the states of the session with each of its lines, until there are enough states. `run_batch` runs every line from every state, the lines of a state next to each other, and the time includes the drop of the outcomes. It reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.

@@ -1,5 +1,6 @@
 //! The commands that run a story.
 mod diff;
+use super::roundtrip::coverage::Paths;
 
 use crate::{
     Config, Coverage, End, Exploration, InputError, Job, Machine, Mask, Observer, Program,
@@ -24,6 +25,9 @@ pub struct Run {
     /// Read the inputs from this file instead of standard input.
     #[arg(long, value_name = "FILE")]
     inputs: Option<PathBuf>,
+    /// Read one serialized Input per line, including special keys and timer expirations.
+    #[arg(long)]
+    inputs_json: bool,
     /// The seed of random numbers.
     #[arg(long, value_name = "N", default_value_t = 1)]
     seed: u32,
@@ -36,6 +40,15 @@ pub struct Run {
     /// Print a JSON state diff for each input, starting at the first prompt.
     #[arg(long)]
     diff: bool,
+    /// Include story data and the state at the first stop as move zero.
+    #[arg(long, requires = "diff")]
+    baseline: bool,
+    /// Include the baseline, ordered VM events and newly executed PCs.
+    #[arg(long, requires = "diff")]
+    trace: bool,
+    /// Save path coverage and executed PCs to a new JSON file.
+    #[arg(long, value_name = "FILE")]
+    coverage: Option<PathBuf>,
     #[arg(skip)]
     fit_line: bool,
 }
@@ -45,10 +58,14 @@ impl Run {
         Self {
             story: PathBuf::new(),
             inputs: Some(inputs),
+            inputs_json: false,
             seed,
             budget,
             json: true,
             diff: false,
+            baseline: false,
+            trace: false,
+            coverage: None,
             fit_line,
         }
     }
@@ -208,74 +225,98 @@ pub(super) fn observed(
         ..Config::default()
     };
     let mut machine = Machine::new(program.clone(), config);
-    let mut trace = diff::Trace::default();
+    let mut trace = diff::Trace::new(options);
+    let mut coverage = options.coverage.as_ref().map(|_| Paths::default());
     let mut buffer = String::new();
-    loop {
-        let stop = machine.run(observer, options.budget);
-        stopped(&machine);
-        let output = machine.take_output();
-        let timer = match stop {
-            Stop::Line { timer, .. } | Stop::Key { timer } => timer,
-            _ => None,
-        };
-        if options.json || options.diff {
-            let (room, typed) = match stop {
-                Stop::Line { room, typed, .. } => (Some(room), Some(typed)),
-                _ => (None, None),
-            };
-            let report = Report {
-                stop: name(stop),
-                pc: machine.pc(),
-                steps: machine.steps(),
-                text: output.text,
-                upper: output.upper,
-                windows: output.windows,
-                room,
-                typed,
-                timer: timer.map(|t| Timer {
-                    tenths: t.tenths,
-                    routine: t.routine,
-                }),
-                error: match stop {
-                    Stop::Fault(fault) => Some(fault.to_string()),
-                    _ => None,
+    let mut typed_input = None;
+    let result = (|| {
+        loop {
+            let stop = match &mut trace.execution {
+                Some(execution) => machine.run(execution, options.budget),
+                None => match &mut coverage {
+                    Some(paths) => machine.run(paths, options.budget),
+                    None => machine.run(observer, options.budget),
                 },
             };
-            if options.diff {
-                trace.stop(machine.snapshot(), &buffer, report, out)?;
+            stopped(&machine);
+            let output = machine.take_output();
+            let timer = match stop {
+                Stop::Line { timer, .. } | Stop::Key { timer } => timer,
+                _ => None,
+            };
+            if options.json || options.diff {
+                let (room, typed) = match stop {
+                    Stop::Line { room, typed, .. } => (Some(room), Some(typed)),
+                    _ => (None, None),
+                };
+                let report = Report {
+                    stop: name(stop),
+                    pc: machine.pc(),
+                    steps: machine.steps(),
+                    text: output.text,
+                    upper: output.upper,
+                    windows: output.windows,
+                    room,
+                    typed,
+                    timer: timer.map(|t| Timer {
+                        tenths: t.tenths,
+                        routine: t.routine,
+                    }),
+                    error: match stop {
+                        Stop::Fault(fault) => Some(fault.to_string()),
+                        _ => None,
+                    },
+                };
+                if options.diff {
+                    trace.stop(&mut machine, &buffer, typed_input.as_ref(), report, out)?;
+                } else {
+                    serde_json::to_writer(&mut *out, &report)?;
+                    writeln!(out)?;
+                }
             } else {
-                serde_json::to_writer(&mut *out, &report)?;
-                writeln!(out)?;
+                out.write_all(output.text.as_bytes())?;
             }
-        } else {
-            out.write_all(output.text.as_bytes())?;
+            out.flush()?;
+            if let Stop::Fault(fault) = stop {
+                return Err(fault.into());
+            }
+            buffer.clear();
+            if !matches!(stop, Stop::Line { .. } | Stop::Key { .. })
+                || inputs.read_line(&mut buffer)? == 0
+            {
+                return Ok(());
+            }
+            buffer.truncate(buffer.trim_end_matches(['\n', '\r']).len());
+            let line = buffer.as_str();
+            if options.inputs_json {
+                let input = serde_json::from_str(line)?;
+                machine.give(&input)?;
+                typed_input = Some(input);
+                continue;
+            }
+            if echo && !options.json && !options.diff {
+                writeln!(out, "{line}")?;
+            }
+            let line = match stop {
+                Stop::Line { room, .. } if options.fit_line => line
+                    .char_indices()
+                    .nth(usize::from(room))
+                    .map_or(line, |(end, _)| &line[..end]),
+                _ => line,
+            };
+            if let Some(input) = answer(&program, stop, line) {
+                machine.give(&input)?;
+            }
         }
-        out.flush()?;
-        if let Stop::Fault(fault) = stop {
-            return Err(fault.into());
-        }
-        buffer.clear();
-        if !matches!(stop, Stop::Line { .. } | Stop::Key { .. })
-            || inputs.read_line(&mut buffer)? == 0
-        {
-            return Ok(());
-        }
-        buffer.truncate(buffer.trim_end_matches(['\n', '\r']).len());
-        let line = buffer.as_str();
-        if echo && !options.json && !options.diff {
-            writeln!(out, "{line}")?;
-        }
-        let line = match stop {
-            Stop::Line { room, .. } if options.fit_line => line
-                .char_indices()
-                .nth(usize::from(room))
-                .map_or(line, |(end, _)| &line[..end]),
-            _ => line,
-        };
-        if let Some(input) = answer(&program, stop, line) {
-            machine.give(&input)?;
-        }
+    })();
+    if let (Some(path), Some(paths)) = (&options.coverage, coverage) {
+        let paths = trace.execution.map_or(paths, |e| e.paths);
+        let found = crate::disassemble(program.story(), &[], true);
+        let report = paths.detail(&found);
+        let mut file = File::create_new(path)?;
+        file.write_all(&serde_json::to_vec(&report)?)?;
     }
+    result
 }
 
 pub fn repeat(options: &Repeat, story: Story, out: &mut impl Write) -> Result<(), Box<dyn Error>> {

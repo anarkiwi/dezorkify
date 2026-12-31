@@ -3,8 +3,8 @@ use crate::{Disassembly, Machine, Observer, Pcs};
 use serde_json::{Value, json};
 
 #[derive(Default)]
-pub(super) struct Paths {
-    executed: Pcs,
+pub(in crate::cli) struct Paths {
+    pub(in crate::cli) executed: Pcs,
     outcomes: [Pcs; 2],
 }
 
@@ -23,7 +23,21 @@ impl Observer for Paths {
 }
 
 impl Paths {
-    pub(super) fn report(&self, found: &Disassembly) -> Value {
+    pub(in crate::cli) fn detail(&self, found: &Disassembly) -> Value {
+        let mut report = self.report(found);
+        report["unvisited"] = json!(
+            found
+                .routines
+                .iter()
+                .map(|r| r.entry)
+                .filter(|&pc| !self.executed.contains(pc))
+                .collect::<Vec<_>>()
+        );
+        report["executed"] = json!(self.executed.iter().collect::<Vec<_>>());
+        report
+    }
+
+    pub(in crate::cli) fn report(&self, found: &Disassembly) -> Value {
         let mut decoded = Pcs::default();
         let mut blocks = Pcs::default();
         let mut branches = Pcs::default();

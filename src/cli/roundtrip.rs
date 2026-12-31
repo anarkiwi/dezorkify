@@ -1,7 +1,7 @@
 //! Differential ZILF builds and deterministic replay of a local story corpus.
 mod benchmark;
 mod cache;
-mod coverage;
+pub(super) mod coverage;
 pub(super) mod quality;
 mod relax;
 pub(super) mod source;
