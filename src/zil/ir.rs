@@ -32,6 +32,9 @@ pub struct Options {
     pub sweep: bool,
     pub routines: Vec<u32>,
     pub experimental_inform: bool,
+    /// Include the initial V3 byte-addressable memory image.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub initial_memory: bool,
 }
 
 impl Default for Options {
@@ -40,6 +43,7 @@ impl Default for Options {
             sweep: true,
             routines: vec![],
             experimental_inform: false,
+            initial_memory: false,
         }
     }
 }
@@ -58,6 +62,8 @@ pub struct Ir {
     pub revision: &'static str,
     pub story: Identity,
     pub version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_memory: Option<InitialMemory>,
     pub options: Options,
     pub zil_sha256: String,
     pub dictionary: Vec<Word>,
@@ -75,6 +81,35 @@ pub struct Ir {
     pub dependencies: Dependencies,
     pub routines: Vec<Body>,
     pub synthetic: Vec<Span>,
+}
+
+/// Original V3 bytes before interpreter header updates or the first instruction.
+#[derive(Debug, Serialize)]
+pub struct InitialMemory {
+    pub initial_pc: u32,
+    pub globals: u32,
+    pub objects: u32,
+    pub static_base: u32,
+    pub high: u32,
+    pub bytes: Vec<u8>,
+}
+
+impl InitialMemory {
+    fn new(story: &Story) -> Result<Self, String> {
+        let layout = story.layout();
+        if layout.version != 3 {
+            return Err("initial memory requires a V3 story".into());
+        }
+        let end = layout.length.min(1 << 16) as usize;
+        Ok(Self {
+            initial_pc: layout.initial_pc,
+            globals: layout.globals,
+            objects: layout.objects,
+            static_base: layout.static_base,
+            high: layout.high,
+            bytes: story.bytes()[..end].to_vec(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -157,6 +192,10 @@ pub(crate) fn from_disassembly(
     found: &Disassembly,
     options: Options,
 ) -> Result<Recovery, String> {
+    let initial_memory = options
+        .initial_memory
+        .then(|| InitialMemory::new(story))
+        .transpose()?;
     let facts = super::analyze(story, found)?;
     let mut builder = Builder::default();
     let (text, metrics) = super::render(
@@ -176,7 +215,8 @@ pub(crate) fn from_disassembly(
     );
     let exits = crate::idioms::exit_evidence(story, found, &facts).map_err(|e| e.to_string())?;
     let mut ir = Ir {
-        schema: [1, 6],
+        schema: [1, 7],
+        initial_memory,
         outcomes: None,
         dependencies: Dependencies::default(),
         totals: totals::build(&builder.routines),
@@ -432,5 +472,22 @@ impl SourceMap {
             });
         }
         forms
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn initial_memory_respects_v3_byte_address_limit() {
+        let mut bytes = vec![0; 65538];
+        bytes[0] = 3;
+        bytes[65535] = 7;
+        bytes[65536] = 9;
+        let image = InitialMemory::new(&Story::new(bytes.clone()).unwrap()).unwrap();
+        assert_eq!(image.bytes, bytes[..65536]);
+        bytes[0] = 5;
+        assert!(InitialMemory::new(&Story::new(bytes).unwrap()).is_err());
     }
 }
