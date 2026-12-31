@@ -244,17 +244,6 @@ pub(super) fn soft_globals(found: &super::Symbols<'_>, limit: Option<u32>, requi
     used(found, limit, required) > 236
 }
 
-pub(super) fn address_operand(op: Op, i: usize) -> bool {
-    matches!(
-        (op, i),
-        (
-            Op::Loadw | Op::Loadb | Op::Storew | Op::Storeb | Op::PrintTable,
-            0
-        ) | (Op::CopyTable | Op::Sread | Op::Aread | Op::Tokenise, 0 | 1)
-            | (Op::ScanTable | Op::OutputStream, 1)
-    )
-}
-
 // Read-only tables may also occupy the space between two runs of code.
 fn pure_end(layout: &crate::Layout, found: &super::Symbols<'_>, at: u32) -> Option<u32> {
     let i = found
@@ -466,6 +455,13 @@ fn form_record(bytes: &[u8]) -> bool {
         && bytes[9] != 0
 }
 
+fn table_end(bounds: &BTreeSet<u32>, base: u32, limit: u32) -> u32 {
+    bounds
+        .range(base + 1..)
+        .next()
+        .map_or(limit, |&n| n.min(limit))
+}
+
 fn rotating_text(bytes: &[u8], found: &super::Symbols<'_>) -> bool {
     bytes.len() >= 6
         && 2 + 2 * usize::from(number(bytes)) == bytes.len()
@@ -520,7 +516,7 @@ pub(super) struct Tables {
     pub bounds: BTreeSet<u32>,
     pub pointers: BTreeSet<u32>,
     pub forms: BTreeSet<u32>,
-    pub shuffled: BTreeSet<u16>,
+    pub text_comparisons: BTreeSet<(u32, u16)>,
     pub text_tables: BTreeSet<u32>,
     pub byte_vectors: BTreeSet<u32>,
     pub rulebooks: BTreeSet<u32>,
@@ -587,14 +583,17 @@ pub(super) fn tables(
                 };
                 (*actual == Kind::Table).then_some(access)
             });
-            if !address_operand(ins.op, i)
-                && access.is_none()
-                && !(matches!(op, Operand::Large(_))
-                    && ins.op == Op::Store
-                    && found.types.literals.get(&(ins.pc, i)) == Some(&Kind::Table))
-            {
+            let Some(access) = access
+                .or_else(|| found.types.table_sites.get(&(ins.pc, i)).copied())
+                .or_else(|| {
+                    (ins.op == Op::Store
+                        && matches!(op, Operand::Large(_))
+                        && found.types.literals.get(&(ins.pc, i)) == Some(&Kind::Table))
+                    .then_some(TableUse::Base)
+                })
+            else {
                 continue;
-            }
+            };
             let at = match op {
                 Operand::Variable(v) if v >= 16 && u32::from(v) - 16 < used => {
                     memory.word(layout.globals + 2 * (u32::from(v) - 16))?
@@ -611,27 +610,23 @@ pub(super) fn tables(
                 {
                     text_tables.insert(at);
                 }
-                // Stream three stores a word count before the captured bytes.
-                if ins.op == Op::OutputStream
-                    && ins.operands()[0].constant() == Some(3)
-                    && dynamic.contains(&(at + 2))
-                {
-                    bounds.insert(at + 2);
-                }
-                if ins.op == Op::Loadb
-                    || access == Some(TableUse::Byte)
-                    || (ins.op == Op::ScanTable
-                        && ins.operands().get(3).and_then(|x| x.constant()) == Some(1))
-                {
-                    byte_vectors.insert(at);
-                } else if ins.op == Op::Storew {
-                    word_writes.insert(at);
-                }
-                if access == Some(TableUse::Byte) {
-                    byte_indexed.insert(at);
-                }
-                if ins.op == Op::Loadw || access == Some(TableUse::Word) {
-                    words.insert(at);
+                match access {
+                    TableUse::Capture if dynamic.contains(&(at + 2)) => {
+                        bounds.insert(at + 2);
+                    }
+                    TableUse::ByteRead | TableUse::Byte => {
+                        byte_vectors.insert(at);
+                        if access == TableUse::Byte {
+                            byte_indexed.insert(at);
+                        }
+                    }
+                    TableUse::WordWrite => {
+                        word_writes.insert(at);
+                    }
+                    TableUse::Word => {
+                        words.insert(at);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -772,10 +767,7 @@ pub(super) fn tables(
         let Some(limit) = pure_end(layout, found, base) else {
             continue;
         };
-        let end = bounds
-            .range(base + 1..)
-            .next()
-            .map_or(limit, |n| limit.min(*n));
+        let end = table_end(&bounds, base, limit);
         let mut next = None;
         let mark = children.len();
         for slot in (base..end.saturating_sub(1)).step_by(2) {
@@ -811,7 +803,7 @@ pub(super) fn tables(
         } else {
             pure_end(layout, found, at).unwrap()
         };
-        let end = bounds.range(at + 1..).next().map_or(end, |&n| n.min(end));
+        let end = table_end(&bounds, at, end);
         let data = memory.slice(at, end - at)?;
         if data.len() >= 6
             && 2 + 2 * usize::from(number(data)) == data.len()
@@ -1016,12 +1008,7 @@ pub(super) fn tables(
     }
     // An uncounted index can occupy a prefix of the following table.
     for base in bounds.range(dynamic.clone()).copied().collect::<Vec<_>>() {
-        let end = bounds
-            .range(base + 1..)
-            .next()
-            .copied()
-            .unwrap_or(dynamic.end)
-            .min(dynamic.end);
+        let end = table_end(&bounds, base, dynamic.end);
         if let Some((first, stride, count)) =
             record_prefix(memory.slice(base, end - base)?, base, dynamic.start)
             && count >= 3
@@ -1168,22 +1155,25 @@ pub(super) fn tables(
     } else {
         BTreeSet::new()
     };
-    let mut shuffled = BTreeSet::new();
-    for &base in bounds.range(dynamic.clone()) {
-        let end = bounds
-            .range(base + 1..)
-            .next()
-            .copied()
-            .unwrap_or(dynamic.end)
-            .min(dynamic.end);
+    let mut text_comparisons = BTreeSet::new();
+    for &(pc, global) in &found.types.comparison_tables {
+        let index = u32::from(global) - 16;
+        if index >= used {
+            continue;
+        }
+        let base = u32::from(memory.word(layout.globals + 2 * index)?);
+        if !dynamic.contains(&base) || !bounds.contains(&base) {
+            continue;
+        }
+        let end = table_end(&bounds, base, dynamic.end);
         let bytes = memory.slice(base, end - base)?;
         if rotating_text(bytes, found) {
-            shuffled.extend(words_in(&bytes[4..]));
+            text_comparisons.extend(words_in(&bytes[4..]).map(|n| (pc, n)));
         }
     }
     Ok(Tables {
         forms,
-        shuffled,
+        text_comparisons,
         rulebooks,
         bounds,
         pointers,
@@ -1215,12 +1205,7 @@ fn scalar_fields(
             .iter()
             .map(|&at| {
                 let stop = pure_end(layout, found, at).unwrap_or(layout.static_base);
-                found
-                    .tables
-                    .range(at + 1..)
-                    .next()
-                    .map_or(stop, |&n| n.min(stop))
-                    - at
+                table_end(&found.tables, at, stop) - at
             })
             .min()
             .unwrap();
@@ -1304,51 +1289,11 @@ fn globals(
     let layout = story.layout();
     let memory = story.memory();
     let values = memory.slice(layout.globals, used * 2)?;
-    // PRINTT consumes literal ZSCII bytes, even when pairs resemble packed addresses.
-    let printed: BTreeSet<_> = found
-        .code
-        .iter()
-        .flat_map(|r| &r.code)
-        .filter(|line| line.insn.op == Op::PrintTable)
-        .filter_map(|line| line.insn.operands().first()?.constant().map(u32::from))
-        .collect();
-    let numeric: BTreeSet<_> = found
-        .code
-        .iter()
-        .flat_map(|r| &r.code)
-        .filter_map(|l| match (l.insn.op, l.insn.operands()) {
-            (
-                Op::PrintNum
-                | Op::GetParent
-                | Op::GetChild
-                | Op::GetSibling
-                | Op::RemoveObj
-                | Op::PrintObj
-                | Op::TestAttr
-                | Op::SetAttr
-                | Op::ClearAttr
-                | Op::GetProp
-                | Op::GetPropAddr
-                | Op::PutProp
-                | Op::GetNextProp
-                | Op::Jl
-                | Op::Jg
-                | Op::Div
-                | Op::Mod
-                | Op::Mul,
-                [Operand::Variable(v), ..],
-            ) => Some(*v),
-            _ => None,
-        })
-        .collect();
+    let printed = &found.types.printed;
     let mut fields = scalar_fields(story, found, objects)?;
     let mut callbacks = BTreeSet::new();
     for &base in bounds.range(..layout.static_base) {
-        let end = bounds
-            .range(base + 1..layout.static_base)
-            .next()
-            .copied()
-            .unwrap_or(layout.static_base);
+        let end = table_end(bounds, base, layout.static_base);
         let data = memory.slice(base, end - base)?;
         if let Some((width, count)) = labels(data, |n| dictionary.contains_key(&u32::from(n))) {
             for offset in (0..width * count).step_by(width) {
@@ -1428,9 +1373,7 @@ fn globals(
             .and_then(|p| p.names.get(&u32::from(n)))
         {
             name.clone()
-        } else if numeric.contains(&((i + 16) as u8))
-            && !found.types.fixed_scans.contains(&((i + 16) as u8))
-        {
+        } else if found.types.scalar_initials.contains(&((i + 16) as u8)) {
             n.to_string()
         } else if bounds.contains(&u32::from(n))
             || found
@@ -1454,10 +1397,7 @@ fn globals(
         } else {
             layout.static_base
         };
-        let end = bounds
-            .range(from + 1..)
-            .next()
-            .map_or(stop, |&n| n.min(stop));
+        let end = table_end(bounds, from, stop);
         let bytes = memory.slice(from, end - from)?;
         let rotating_text = !pure && rotating_text(bytes, found);
         // A command record holds a callback, flag, optional help text and counted keyword.

@@ -4165,6 +4165,8 @@ void Analyzer::startup(Solution &solution) {
 }
 
 void Analyzer::collect(const z::Ends &tables, Solution &solution) {
+  for (auto entry : packed)
+    solution.packedRoutines.insert(uint16_t(entry.first));
   record = &solution.memory;
   Builder builder(module.getContext());
   if (!program.lost)
