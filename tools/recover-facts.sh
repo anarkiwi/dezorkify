@@ -23,7 +23,7 @@ recover() {
     file=$(mktemp "$destination/.facts.XXXXXXXX")
     trap 'rm -f -- "$file"' ERR
     "$DEZORKIFY" pcode "$story" |
-        (cd -- "$destination" && mlir-opt --mlir-disable-threading --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" \
+        (cd -- "$destination" && irbridge run --major 22 --plugin-env Z_PLUGIN -- mlir-opt --mlir-disable-threading \
             "--pass-pipeline=builtin.module(z-recover{facts=${file##*/} globals=false basis=false})" -o /dev/null)
     mv -- "$file" "$destination/$digest.json"
     printf '%s\0' "$story"

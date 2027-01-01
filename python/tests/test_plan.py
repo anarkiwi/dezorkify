@@ -1,6 +1,7 @@
 """Exercise fact discovery, paired substitutions and projection search."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -82,11 +83,11 @@ def test_profile_and_search(experiment, tmp_path):
     )
     assert not search["failures"]
     assert search["spent"] <= 1
-    assert set(
-        json.loads((tmp_path / "search/development/plan.json").read_bytes())["protocol"]["context"][
-            "profiles"
-        ]
-    ) == {"addresses"}
+    plan = json.loads((tmp_path / "search/development/plan.json").read_bytes())
+    context = plan["protocol"]["context"]
+    assert set(context["profiles"]) == {"addresses"}
+    manifest = Path(os.environ["Z_PLUGIN"]).resolve().with_suffix(".json")
+    assert context["irbridge"] == json.loads(manifest.read_bytes())["fingerprint"]
 
 
 @pytest.fixture(name="calls")

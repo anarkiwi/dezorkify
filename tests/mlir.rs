@@ -1,7 +1,6 @@
 //! The plugin with the dialect, and the verifier on the p-code of stories, also with slots promoted.
 //!
-//! `mlir/build.sh` makes the plugin, whose path is in `Z_PLUGIN`. `mlir-opt` and `FileCheck` of the same
-//! LLVM have to be on the path.
+//! `mlir/build.sh` writes the plugin and manifest. Set `Z_PLUGIN` to the plugin path.
 #[path = "common/exits.rs"]
 mod exits;
 #[path = "common/grammar.rs"]
@@ -39,11 +38,7 @@ use std::{
 const PROMOTE: &str = "--pass-pipeline=builtin.module(func.func(mem2reg))";
 
 fn mlir_opt() -> Command {
-    let plugin = std::env::var("Z_PLUGIN").expect("Z_PLUGIN is the path of the plugin");
-    let mut command = Command::new("mlir-opt");
-    command.arg(format!("--load-dialect-plugin={plugin}"));
-    command.arg(format!("--load-pass-plugin={plugin}"));
-    command
+    dezorkify::mlir_opt().unwrap()
 }
 
 /// The output of a command that has to succeed.
@@ -67,7 +62,8 @@ fn output(command: &mut Command) -> Vec<u8> {
 /// Give the output of `mlir-opt` to `FileCheck` with the comments of the file that have a prefix.
 fn check(file: &str, prefix: &str, options: &[&str]) {
     let found = output(mlir_opt().arg(file).args(options));
-    let mut check = Command::new("FileCheck")
+    let file_check = Path::new(mlir_opt().get_program()).with_file_name("FileCheck");
+    let mut check = Command::new(file_check)
         .args([file, "--check-prefix", prefix])
         .stdin(Stdio::piped())
         .spawn()
