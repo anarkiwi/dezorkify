@@ -19,10 +19,26 @@ fn word_roles_survive_the_roundtrip() {
         command.arg("zil").arg(game.join("input.z5"));
         command
     };
-    fs::write(dir.join("bad.so"), b"not an MLIR plugin").unwrap();
+    let plugin = std::path::PathBuf::from(std::env::var_os("Z_PLUGIN").unwrap())
+        .canonicalize()
+        .unwrap();
+    let manifest = fs::read_to_string(plugin.with_extension("json")).unwrap();
+    let stale = dir.join("stale.so");
+    fs::write(&stale, b"not an MLIR plugin").unwrap();
+    fs::write(
+        stale.with_extension("json"),
+        manifest.replace(plugin.to_str().unwrap(), stale.to_str().unwrap()),
+    )
+    .unwrap();
+    fs::write(dir.join("other.so"), b"unrelated").unwrap();
+    fs::write(dir.join("other.json"), manifest).unwrap();
     for (file, diagnostic) in [
         ("missing.so", "cannot locate Z_PLUGIN"),
-        ("bad.so", "mlir-opt z-recover failed"),
+        ("stale.so", "has changed"),
+        (
+            "other.so",
+            "expected local LLVM 22 and the selected Z_PLUGIN",
+        ),
     ] {
         let result = zil().env("Z_PLUGIN", dir.join(file)).output().unwrap();
         assert!(
@@ -36,6 +52,7 @@ fn word_roles_survive_the_roundtrip() {
     }
 
     let result = zil()
+        .env("PATH", dir)
         .arg("--metrics")
         .arg(dir.join("metrics.json"))
         .output()

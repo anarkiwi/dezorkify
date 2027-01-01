@@ -56,6 +56,8 @@ pub use machine::{
     Config, Fault, FaultKind, Frame, Input, InputError, Machine, Output, Stop, Timer,
 };
 pub use map::{Kind, Span};
+#[cfg(feature = "mlir")]
+pub use mlir::mlir_opt;
 pub use object::{Object, Objects, Property};
 pub use observer::{Coverage, Observer, Pcs};
 pub use opcode::Op;

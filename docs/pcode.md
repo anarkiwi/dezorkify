@@ -114,7 +114,7 @@ The pointers of all runs together can be more than 16 and stay a set, as they ar
 The pass is `z-analyze`, after `mem2reg`:
 
 ```
-mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" \
+irbridge run --major 22 --plugin-env Z_PLUGIN -- mlir-opt \
     '--pass-pipeline=builtin.module(func.func(mem2reg),z-analyze{open=19328,19336})' story.mlir
 ```
 
@@ -286,7 +286,7 @@ The LLVM 22 plugin registers `z-recover` as a module pipeline. On the output of 
 
 ```sh
 dezorkify pcode story.z5 > story.mlir
-mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" \
+irbridge run --major 22 --plugin-env Z_PLUGIN -- mlir-opt \
   '--pass-pipeline=builtin.module(z-recover{facts=a.json trace=true},z-recover{facts=b.json trace=true})' \
   --mlir-timing story.mlir -o /dev/null
 cmp a.json b.json

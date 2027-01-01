@@ -20,3 +20,4 @@ for job in $jobs; do
 done
 "${CXX:-g++}" -shared "$out/any.o" "$out/objects.o" "$out/basis.o" "$out/ends.o" "$out/equal.o" "$out/memory.o" "$out/roles.o" "$out/facts.o" "$out/loops.o" "$out/analyze.o" "$out/z.o" -o "$out/z.so" \
     -L"$llvm/lib" -lMLIR -lLLVM -Wl,--no-undefined
+irbridge resolve --major 22 --directory "$llvm/bin" --tool mlir-opt --plugin "$out/z.so" > "$out/z.json"

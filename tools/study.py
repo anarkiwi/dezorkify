@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from tempfile import mkdtemp
 
+from llvm_irbridge import Toolchain
 from stoneburner import digest, encode
 from stoneburner_mlir import Corpus, Rejected, Study, pipeline, pipelines
 
@@ -27,20 +28,19 @@ def prefix(stages):
     )
 
 
-def project(mlir, stages, ttl):
-    plugin = Path(os.environ["Z_PLUGIN"]).resolve()
-    cmd = [
+def project(bridge, mlir, stages, ttl):
+    result = bridge.run(
         "mlir-opt",
-        "--load-dialect-plugin",
-        plugin,
-        "--load-pass-plugin",
-        plugin,
-        "--mlir-disable-threading",
-        "--mlir-print-debuginfo",
-        "--pass-pipeline=" + pipeline(prefix(stages)),
-        "story.mlir",
-    ]
-    result = subprocess.run(cmd, cwd=mlir.parent, capture_output=True, timeout=ttl, check=True)
+        [
+            "--mlir-disable-threading",
+            "--mlir-print-debuginfo",
+            "--pass-pipeline=" + pipeline(prefix(stages)),
+            "story.mlir",
+        ],
+        b"",
+        cwd=mlir.parent,
+        timeout=ttl,
+    )
     return digest(result.stdout)
 
 
@@ -84,14 +84,18 @@ class Campaign:
             raise ValueError("need distinct story files")
         if not set(args.holdout) < self.stories.keys():
             raise ValueError("reserve a proper subset of titles for confirmation")
+        plugin = Path(os.environ["Z_PLUGIN"]).resolve(strict=True)
+        manifest = read(plugin.with_suffix(".json"))
+        self.bridge = Toolchain.from_manifest(manifest)
+        if self.bridge.major != 22 or self.bridge.plugins != (str(plugin),):
+            raise ValueError("expected LLVM 22 and the selected Z_PLUGIN")
         self.context = {
             "versions": {key: version(key) for key in ("stoneburner-mlir", "pystoneburner")},
             "evaluator": digest(self.exe.read_bytes()),
             "adapter": digest(Path(__file__).read_bytes()),
-            "plugin": digest(Path(os.environ["Z_PLUGIN"]).read_bytes()),
+            "irbridge": manifest["fingerprint"],
             "tools": {
-                tool: digest(Path(shutil.which(tool)).read_bytes())
-                for tool in ("mlir-opt", "zilf", "zapf")
+                tool: digest(Path(shutil.which(tool)).read_bytes()) for tool in ("zilf", "zapf")
             },
             "stories": self.stories,
             "holdout": sorted(args.holdout),
@@ -142,7 +146,7 @@ class Campaign:
         self.context["profiles"] = fingerprints
 
         def observe(name, stages):
-            return project(inputs[name], stages, args.ttl)
+            return project(self.bridge, inputs[name], stages, args.ttl)
 
         inventory = Corpus((), sorted(inputs), observe, args.projection_budget)
         yield ()

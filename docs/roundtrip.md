@@ -123,7 +123,7 @@ The pinned corpus uses routine hints for Enchanter and Planetfall and restored t
 
 ## Searching pass orders
 
-Install `stoneburner-mlir==0.3.0`. Set `Z_PLUGIN` to the absolute plugin path and put `dezorkify`, `mlir-opt`, `zilf` and `zapf` on PATH. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
+Install `stoneburner-mlir==0.3.0` and `llvm-irbridge==0.1.0`. Set `Z_PLUGIN` to the [built plugin](zil.md#mlir-setup) and put `dezorkify`, `zilf` and `zapf` on PATH. The study uses the optimizer and plugin from the adjacent `z.json` and records their irbridge fingerprint. Choose held-out title directories before examining results. Keep releases and translations together. The adapter rejects duplicate story bytes.
 
 ```sh
 dezorkify roundtrip games out/profile --stories-only --record-mlir --jobs 4

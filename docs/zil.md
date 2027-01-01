@@ -2,12 +2,15 @@
 
 ## MLIR setup
 
-The Rust library, both CLI installations and [round-trip tests](roundtrip.md) require LLVM 22 `mlir-opt` on `PATH` and the matching recovery plugin for ZIL. Follow the [Linux installation instructions](../README.md#linux-installation) even when using a prebuilt Python wheel. The wheel omits LLVM and the plugin.
+For ZIL recovery, follow the [Linux installation instructions](../README.md#linux-installation) even when using a prebuilt Python wheel. `mlir/build.sh` uses irbridge to check LLVM 22 and the plugin and writes `z.json` beside `z.so`. Keep both files in place. Rust reads the manifest on first use and launches the recorded optimizer directly. Only the build needs Python.
 
-To install the plugin system-wide after building it, run
+To install the plugin system-wide, regenerate its manifest for the installed path.
 
 ```sh
 sudo install -D -m 755 out/dialect/z.so /usr/local/lib/dezorkify/z.so
+irbridge resolve --major 22 --directory "$LLVM/bin" --tool mlir-opt \
+    --plugin /usr/local/lib/dezorkify/z.so > out/installed.json
+sudo install -m 644 out/installed.json /usr/local/lib/dezorkify/z.json
 unset Z_PLUGIN
 ```
 

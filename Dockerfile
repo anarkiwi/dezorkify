@@ -47,7 +47,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && apt-get update && apt-get install -y --no-install-recommends llvm-22-tools mlir-22-tools libmlir-22 \
     && rm -rf /var/lib/apt/lists/*
 ENV PATH=/usr/lib/llvm-22/bin:$PATH
-ENV Z_PLUGIN=/usr/local/lib/dezorkify/z.so
+ENV Z_DIR=/usr/local/lib/dezorkify
+ENV Z_PLUGIN=$Z_DIR/z.so
 
 FROM llvm-runtime AS llvm
 RUN apt-get update && apt-get install -y --no-install-recommends g++ clang-format-22 libmlir-22-dev llvm-22-dev \
@@ -55,7 +56,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ clang-forma
 
 FROM llvm AS dialect
 COPY mlir mlir
-RUN clang-format --style=LLVM --dry-run -Werror mlir/*.cpp mlir/*.h && mlir/build.sh /dialect
+RUN clang-format --style=LLVM --dry-run -Werror mlir/*.cpp mlir/*.h && mlir/build.sh "$Z_DIR"
 
 FROM llvm-runtime AS manifests
 COPY Cargo.toml Cargo.lock ./
@@ -71,7 +72,7 @@ ENV CARGO_PROFILE_RELEASE_LTO=off
 RUN cargo clippy --locked --workspace --all-targets && cargo llvm-cov --release --locked --no-report
 
 FROM manifests AS mlir
-COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
+COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
 ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
 COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
 COPY . .
@@ -91,7 +92,7 @@ COPY tests/ifarchive.tsv tests/
 RUN tools/ifarchive.sh /archive 3q4jekm4creceb58 4qfjt6y5pkan2220
 
 FROM infocom AS measure
-COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
+COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
 COPY --from=wheel /wheels /wheels
 RUN pip install --no-cache-dir --no-deps /wheels/*.whl
 RUN --network=none dezorkify roundtrip /archive /timing --stories-only --quality-only
@@ -103,7 +104,7 @@ COPY --from=measure /timing/report.json /archive.json
 
 FROM dependencies AS test
 RUN apt-get update && apt-get install -y --no-install-recommends z3 && rm -rf /var/lib/apt/lists/*
-COPY --from=dialect /dialect/z.so ${Z_PLUGIN}
+COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
 ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
 COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
 COPY . .

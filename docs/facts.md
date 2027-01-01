@@ -4,7 +4,7 @@ A file of facts has what the [analysis](pcode.md#analysis) of p-code found of on
 
 ```
 dezorkify pcode story.z5 > story.mlir
-mlir-opt --load-dialect-plugin="$Z_PLUGIN" --load-pass-plugin="$Z_PLUGIN" -o /dev/null \
+irbridge run --major 22 --plugin-env Z_PLUGIN -- mlir-opt -o /dev/null \
     '--pass-pipeline=builtin.module(func.func(mem2reg),z-analyze{globals=true basis=true facts=story.json})' story.mlir
 dezorkify facts story.z5 story.json 4b8c
 ```
