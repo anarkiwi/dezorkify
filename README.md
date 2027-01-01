@@ -10,7 +10,7 @@ For `zil` and `roundtrip`, also build the plugin from the matching checkout. On 
 
 ```sh
 sudo apt-get install g++ llvm-22-dev libmlir-22-dev mlir-22-tools
-python3 -m pip install llvm-irbridge==0.1.0
+python3 -m pip install llvm-irbridge==0.2.0
 export LLVM=/usr/lib/llvm-22
 mlir/build.sh out/dialect
 export Z_PLUGIN="$PWD/out/dialect/z.so"

@@ -1,5 +1,6 @@
 """Exercise fact discovery, paired substitutions and projection search."""
 
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,27 @@ def test_counterexample(experiment, tmp_path):
     assert set(out.rglob("report.json")) == set(reports)
 
 
+def test_native_pipeline_names(experiment, tmp_path):
+    result = invoke(
+        "study",
+        experiment,
+        tmp_path / "study",
+        "--pass=cse",
+        "--pass=z-recover",
+        "--depth=1",
+        "--budget=2",
+        "--seeds=1",
+        "--holdout=rules",
+    )
+    assert not result["failures"]
+    recovery = "z-recover{facts=facts.json globals=false basis=true}"
+    assert set(result["pipelines"].values()) == {
+        f"builtin.module({recovery})",
+        f"builtin.module(func.func(cse),{recovery})",
+        "builtin.module(z-recover{globals=false basis=false}," + recovery + ")",
+    }
+
+
 def test_profile_and_search(experiment, tmp_path):
     data = tmp_path / "profile"
     subprocess.run(
@@ -85,6 +107,7 @@ def test_profile_and_search(experiment, tmp_path):
     assert search["spent"] <= 1
     plan = json.loads((tmp_path / "search/development/plan.json").read_bytes())
     context = plan["protocol"]["context"]
+    assert context["versions"]["llvm-irbridge"] == version("llvm-irbridge")
     assert set(context["profiles"]) == {"addresses"}
     manifest = Path(os.environ["Z_PLUGIN"]).resolve().with_suffix(".json")
     assert context["irbridge"] == json.loads(manifest.read_bytes())["fingerprint"]
