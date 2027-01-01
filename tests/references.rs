@@ -186,6 +186,10 @@ fn solve_caller_guard_to_reach_an_indirect_table_call() {
 }
 
 fn explore_startup(story: &Story, ir: Value) -> Value {
+    explore_turns(story, ir, "0")
+}
+
+fn explore_turns(story: &Story, ir: Value, turns: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let story_path = dir.path().join("story");
     let ir_path = dir.path().join("ir.json");
@@ -196,7 +200,15 @@ fn explore_startup(story: &Story, ir: Value) -> Value {
         .arg(story_path)
         .arg("--references")
         .arg(ir_path)
-        .args(["--players", "1", "--turns", "0", "--rounds", "1", "--json"])
+        .args([
+            "--players",
+            "1",
+            "--turns",
+            turns,
+            "--rounds",
+            "1",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -389,4 +401,254 @@ fn key_comparison_supplies_input_without_memory_changes() {
     let way = &found["sites"][call.pc.to_string()][target.to_string()];
     assert_eq!(way["inputs"], json!([{"key":75}]));
     assert_eq!(way["changes"], json!([]));
+}
+
+#[test]
+fn property_and_word_index_share_a_caller_context() {
+    let story = Story::new(play::compile("joint-property", 5)).unwrap();
+    let code = disassemble(&story, &[], true);
+    let starts = |op| {
+        code.routines
+            .iter()
+            .find(|r| r.code.first().is_some_and(|l| l.insn.op == op))
+            .unwrap()
+    };
+    let main = starts(Op::CallVn);
+    let call = main.code[0].insn;
+    let dispatch = starts(Op::GetPropAddr);
+    let read = dispatch.code[0].insn.pc;
+    let load = dispatch.code[1].insn.pc;
+    let site = dispatch.code[2].insn.pc;
+    let objects = story.objects().unwrap();
+    let active = objects.iter().find(|o| o.name == "active").unwrap();
+    let hook = active.properties.iter().find(|p| p.data != [0; 4]).unwrap();
+    let target = story
+        .layout()
+        .routine(u16::from_be_bytes(hook.data[2..].try_into().unwrap()));
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[
+        {"id":main.address.unwrap(),"instructions":[
+            {"pc":call.pc,"call":{"targets":[dispatch.address.unwrap()]},
+             "origins":[[{"constant":call.operands()[0].constant().unwrap()}],[{"variable":16}],[{"variable":17}],[{"variable":18}]]}]},
+        {"id":dispatch.address.unwrap(),"instructions":[
+            {"pc":read,"origins":[[{"variable":1}],[{"variable":2}]]},
+            {"pc":load,"origins":[[{"result":read}],[{"variable":3}]]},
+            {"pc":site,"origins":[[{"result":load}]],"call":{"targets":null}}]},
+        {"id":target,"instructions":[]}
+    ]});
+    let found = explore_startup(&story, ir);
+    let way = &found["sites"][site.to_string()][target.to_string()];
+    assert_eq!(way["inputs"], json!([]), "{found}");
+    let changes = way["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    let step = changes[0]["step"].as_u64().unwrap();
+    let globals = story.layout().globals;
+    let mut vm = dezorkify::Machine::new(dezorkify::Program::new(story), Default::default());
+    assert_eq!(vm.run(&mut (), step), dezorkify::Stop::Budget);
+    assert_eq!(vm.pc(), call.pc);
+    let before = vm.snapshot();
+    for mask in 0..8 {
+        vm.restore(&before).unwrap();
+        for (i, value) in [active.id, u16::from(hook.id), 1].into_iter().enumerate() {
+            let address = globals + 2 * i as u32;
+            let change = changes.iter().find(|c| c["address"] == address).unwrap();
+            assert_eq!(change["turn"], 0);
+            assert_eq!(change["step"], step);
+            assert_eq!(change["old"], json!(vm.global(16 + i as u8).to_be_bytes()));
+            assert_eq!(change["new"], json!(value.to_be_bytes()));
+            if mask & (1 << i) != 0 {
+                vm.poke(address, &value.to_be_bytes()).unwrap();
+            }
+        }
+        let mut seen = dezorkify::Coverage::default();
+        assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
+        assert_eq!(seen.calls().contains(&(site, target)), mask == 7);
+    }
+}
+
+#[test]
+fn distinct_invocations_need_distinct_guards() {
+    let story = Story::new(play::compile("context-property", 5)).unwrap();
+    let code = disassemble(&story, &[], true);
+    let dispatch = code
+        .routines
+        .iter()
+        .find(|r| r.code.iter().any(|i| i.insn.op == Op::GetProp))
+        .unwrap();
+    let pcs: Vec<_> = dispatch.code.iter().map(|line| line.insn.pc).collect();
+    let (guard, read, site) = (pcs[0], pcs[1], pcs[2]);
+    let objects = story.objects().unwrap();
+    let active = objects.iter().find(|o| o.name == "active").unwrap();
+    let target = story.layout().routine(u16::from_be_bytes(
+        active.properties[0].data[..].try_into().unwrap(),
+    ));
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[
+        {"id":dispatch.address.unwrap(),"instructions":[
+            {"pc":guard,"origins":[[{"variable":1}]]},
+            {"pc":read,"origins":[[{"variable":2}],[{"constant":active.properties[0].id}]]},
+            {"pc":site,"origins":[[{"result":read}]],"guards":[{"pc":guard,"when":false}],"call":{"targets":null}}]},
+        {"id":target,"instructions":[]}
+    ]});
+    let found = explore_startup(&story, ir);
+    let way = &found["sites"][site.to_string()][target.to_string()];
+    let edits = way["changes"].as_array().unwrap();
+    assert_eq!(edits.len(), 2);
+    let mut vm = dezorkify::Machine::new(dezorkify::Program::new(story), Default::default());
+    let mut seen = dezorkify::Coverage::default();
+    assert_eq!(
+        vm.run(&mut seen, edits[0]["step"].as_u64().unwrap()),
+        dezorkify::Stop::Budget
+    );
+    assert!(seen.executed().any(|p| p == site));
+    assert!(seen.calls().iter().all(|&(pc, _)| pc != site));
+    for e in edits {
+        assert_eq!(e["step"], vm.steps());
+        let bytes: [u8; 2] = serde_json::from_value(e["new"].clone()).unwrap();
+        vm.poke(e["address"].as_u64().unwrap() as u32, &bytes)
+            .unwrap();
+    }
+    assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
+    assert!(seen.calls().contains(&(site, target)));
+}
+
+#[test]
+fn receiver_comes_from_a_word_written_before_input() {
+    let story = Story::new(play::compile("word-history", 5)).unwrap();
+    let code = disassemble(&story, &[], true);
+    let main = code
+        .routines
+        .iter()
+        .find(|r| r.code.first().is_some_and(|l| l.insn.op == Op::Storew))
+        .unwrap();
+    let [store, key, load, test, read, site, _] =
+        main.code.iter().map(|l| l.insn.pc).collect::<Vec<_>>()[..]
+    else {
+        panic!("unexpected word-history fixture")
+    };
+    let table = main.code[0].insn.operands()[0].constant().unwrap();
+    let objects = story.objects().unwrap();
+    let active = objects.iter().find(|o| o.name == "active").unwrap();
+    let hook = &active.properties[0];
+    let target = story
+        .layout()
+        .routine(u16::from_be_bytes(hook.data[..].try_into().unwrap()));
+    let guards = json!([{"pc":test,"when":false}]);
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[
+        {"id":main.address.unwrap(),"instructions":[
+            {"pc":store,"origins":[[{"constant":table}],[{"constant":0}],[{"variable":16}]]},
+            {"pc":key,"origins":[[{"constant":1}]]},
+            {"pc":load,"origins":[[{"constant":table}],[{"constant":0}]]},
+            {"pc":test,"origins":[[{"result":load}]]},
+            {"pc":read,"origins":[[{"result":load}],[{"constant":hook.id}]],"guards":guards},
+            {"pc":site,"origins":[[{"result":read}]],"call":{"targets":null},"guards":guards}]},
+        {"id":target,"instructions":[]}
+    ]});
+    let found = explore_turns(&story, ir, "1");
+    let way = &found["sites"][site.to_string()][target.to_string()];
+    let inputs: Vec<dezorkify::Input> = serde_json::from_value(way["inputs"].clone()).unwrap();
+    assert!(matches!(inputs.as_slice(), [dezorkify::Input::Key(_)]));
+    let [edit] = way["changes"].as_array().unwrap().as_slice() else {
+        panic!("expected one edit")
+    };
+    let address = story.layout().globals;
+    let mut vm = dezorkify::Machine::new(dezorkify::Program::new(story), Default::default());
+    assert_eq!(
+        vm.run(&mut (), edit["step"].as_u64().unwrap()),
+        dezorkify::Stop::Budget
+    );
+    assert_eq!(vm.pc(), store);
+    assert_eq!(edit["turn"], 0);
+    assert_eq!(edit["address"], address);
+    assert_eq!(edit["old"], json!(vm.global(16).to_be_bytes()));
+    assert_eq!(edit["new"], json!(active.id.to_be_bytes()));
+    let before = vm.snapshot();
+    for changed in [false, true] {
+        vm.restore(&before).unwrap();
+        if changed {
+            vm.poke(address, &active.id.to_be_bytes()).unwrap();
+        }
+        let mut seen = dezorkify::Coverage::default();
+        assert!(matches!(
+            vm.run(&mut seen, play::BUDGET),
+            dezorkify::Stop::Key { .. }
+        ));
+        vm.give(&inputs[0]).unwrap();
+        assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
+        assert!(seen.executed().any(|pc| pc == site));
+        assert_eq!(seen.calls().contains(&(site, target)), changed);
+    }
+}
+
+#[test]
+fn saturation_replays_both_targets_and_object_predicates() {
+    let story = Story::new(play::compile("saturate", 5)).unwrap();
+    let code = disassemble(&story, &[], true);
+    let main = code
+        .routines
+        .iter()
+        .find(|r| r.code.iter().any(|l| l.insn.op == Op::GetProp))
+        .unwrap();
+    let reader = main
+        .code
+        .iter()
+        .find(|l| l.insn.op == Op::GetProp)
+        .unwrap()
+        .insn
+        .pc;
+    let site = main
+        .code
+        .iter()
+        .find(|l| l.insn.op == Op::CallVn)
+        .unwrap()
+        .insn
+        .pc;
+    let targets: Vec<_> = story
+        .objects()
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o.name.as_str(), "plain" | "other"))
+        .map(|o| {
+            story.layout().routine(u16::from_be_bytes(
+                o.properties[0].data[..].try_into().unwrap(),
+            ))
+        })
+        .collect();
+    assert_eq!(targets.len(), 2);
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[{"id":main.address,"instructions":[{"pc":reader},{"pc":site,"origins":[[{"result":reader}]],"call":{"targets":null}}]},{"id":targets[0],"instructions":[]},{"id":targets[1],"instructions":[]}]});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("story");
+    let refs = dir.path().join("ir.json");
+    fs::write(&path, story.bytes()).unwrap();
+    fs::write(&refs, ir.to_string()).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .arg("explore")
+        .arg(path)
+        .arg("--references")
+        .arg(refs)
+        .arg("--saturate")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    for target in targets {
+        assert!(
+            report["edges"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([site, target]))
+        );
+    }
+    for line in main.code.iter().filter(|l| l.insn.branch.is_some()) {
+        for taken in [true, false] {
+            assert!(
+                report["branches"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!([line.insn.pc, taken]))
+            );
+        }
+    }
 }

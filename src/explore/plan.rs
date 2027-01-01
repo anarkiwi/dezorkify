@@ -88,6 +88,13 @@ struct PropertyScan {
     accepted: usize,
 }
 
+pub(super) struct Relation {
+    pub(super) history: bool,
+    pub(super) reader: Insn,
+    pub(super) load: Option<Insn>,
+    pub(super) fields: Vec<(u16, u8)>,
+}
+
 pub(super) struct Receiver {
     pub(super) site: u32,
     pub(super) reader: u32,
@@ -98,6 +105,10 @@ pub(super) struct Receiver {
 
 #[derive(Default)]
 pub(crate) struct References {
+    pub(super) updates: BTreeMap<u32, Vec<(u16, u8)>>,
+    pub(super) selectors: BTreeMap<u32, u8>,
+    pub(super) records: BTreeMap<u32, Vec<(u8, u16)>>,
+    pub(super) readers: BTreeMap<u32, Insn>,
     pub(super) calls: BTreeMap<u32, (u32, Vec<Side>)>,
     pub(super) callers: BTreeMap<u32, Vec<u32>>,
     pub(super) tested_calls: BTreeMap<u32, u32>,
@@ -108,6 +119,8 @@ pub(crate) struct References {
     pub(super) keys: BTreeMap<u32, BTreeSet<u8>>,
     pub(super) inputs: BTreeSet<String>,
     pub(super) probes: BTreeMap<u32, Probe>,
+    pub(super) relations: BTreeMap<u32, Relation>,
+    pub(super) routines: BTreeSet<u32>,
     pub(super) receivers: Vec<Receiver>,
     property_scans: BTreeMap<u32, PropertyScan>,
     candidates: BTreeMap<u32, BTreeSet<u32>>,
@@ -174,16 +187,15 @@ impl Slice<'_> {
         sources
     }
 
-    fn property(&self, pc: u32) -> Option<(Insn, usize)> {
+    fn property(&self, pc: u32) -> Option<(Insn, Option<Insn>)> {
         let (site, call) = self.code.get(&pc)?;
         let source = site.result(call.routine_place()?)?;
         let (load, insn) = self.code.get(&source)?;
         match insn.op {
-            Op::GetProp => Some((*insn, 0)),
+            Op::GetProp => Some((*insn, None)),
             Op::Loadw => {
                 let (_, address) = self.code.get(&load.result(0)?)?;
-                let index = insn.operands()[1].constant()?;
-                (address.op == Op::GetPropAddr).then_some((*address, 2 * usize::from(index)))
+                (address.op == Op::GetPropAddr).then_some((*address, Some(*insn)))
             }
             _ => None,
         }
@@ -276,6 +288,12 @@ impl References {
             }
         }
         for (node, insn) in slice.code.values() {
+            if node.call.is_some()
+                && let Some(reader) = insn.routine_place().and_then(|n| node.result(n))
+                && let Some((_, load)) = slice.code.get(&reader)
+            {
+                refs.readers.insert(reader, *load);
+            }
             if insn.op != Op::Je {
                 continue;
             }
@@ -365,10 +383,64 @@ impl References {
                 }
             }
         }
+        for routine in &ir.routines {
+            for node in &routine.instructions {
+                if let Some(load) = refs.readers.get(&node.pc)
+                    && load.op == Op::Loadw
+                    && let [Operand::Variable(v), offset] = load.operands()
+                    && *v != 0
+                    && let Some(index) = offset.constant()
+                {
+                    for b in &routine.instructions {
+                        if slice.code[&b.pc].1.branch.is_some() {
+                            refs.records.entry(b.pc).or_default().push((*v, index));
+                        }
+                    }
+                }
+            }
+        }
+        for (node, insn) in slice.code.values() {
+            if insn.op != Op::PutProp {
+                continue;
+            }
+            if let (Some(id), Some(key)) =
+                (insn.operands()[0].constant(), insn.operands()[1].constant())
+            {
+                for (&pc, (_, guards)) in &refs.calls {
+                    if let Some(reader) = slice.code[&pc]
+                        .0
+                        .result(0)
+                        .and_then(|p| refs.readers.get(&p))
+                        && reader.op == Op::GetProp
+                        && reader.operands()[1].constant() == Some(key)
+                    {
+                        for p in guards.iter().map(|g| g.pc).chain([reader.pc]) {
+                            refs.updates.entry(p).or_default().push((id, key as u8));
+                        }
+                    }
+                }
+            }
+            for guard in &node.guards {
+                if let Some((test, i)) = slice.code.get(&guard.pc)
+                    && i.op == Op::Je
+                {
+                    for (n, o) in i.operands().iter().enumerate() {
+                        if let Operand::Variable(v) = o
+                            && test.result(n).is_some_and(|p| {
+                                slice.code.get(&p).is_some_and(|(_, i)| i.op == Op::Loadw)
+                            })
+                        {
+                            refs.selectors.insert(i.pc, *v);
+                        }
+                    }
+                }
+            }
+        }
         if solve {
             refs.models = solve::models(&slice, &refs.dependencies(&Targets::new(), true))?;
         }
         refs.probes(story, &slice)?;
+        refs.routines = slice.routines;
         Ok(refs)
     }
 
@@ -401,7 +473,7 @@ impl References {
                     self.candidates.entry(pc).or_default().insert(addr);
                 }
             }
-            let Some((read, offset)) = slice.property(pc) else {
+            let Some((read, load)) = slice.property(pc) else {
                 continue;
             };
             let [receiver, key] = read.operands() else {
@@ -417,6 +489,8 @@ impl References {
                 .filter_map(|op| op.constant())
                 .filter_map(|k| literals.get(&u32::from(k)).copied())
                 .collect();
+            let mut fields = Vec::new();
+            let index = load.map_or(Some(0), |i| i.operands()[1].constant());
             let scan = self.property_scans.entry(pc).or_default();
             let mut receivers = BTreeSet::new();
             for object in &objects {
@@ -428,26 +502,33 @@ impl References {
                     {
                         continue;
                     }
-                    let Some(bytes) = field.data.get(offset..offset + 2) else {
+                    if field.data.len() / 2 <= usize::from(index.unwrap_or(0)) {
                         scan.short += 1;
                         continue;
-                    };
-                    let packed = u16::from_be_bytes([bytes[0], bytes[1]]);
-                    let target = story.layout().routine(packed);
-                    if packed == 0 {
-                        scan.null += 1;
+                    }
+                    fields.push((object.id, field.id));
+                    let mut valid = false;
+                    for (n, &word) in field.data.as_chunks::<2>().0.iter().enumerate() {
+                        if index.is_some_and(|k| usize::from(k) != n) {
+                            continue;
+                        }
+                        let packed = u16::from_be_bytes(word);
+                        let target = story.layout().routine(packed);
+                        if packed == 0 {
+                            scan.null += 1;
+                        } else if target >= story.layout().length {
+                            scan.outside_story += 1;
+                        } else if !slice.routines.contains(&target) {
+                            scan.unknown_routine += 1;
+                        } else {
+                            scan.accepted += 1;
+                            self.candidates.entry(pc).or_default().insert(target);
+                            valid = true;
+                        }
+                    }
+                    if !valid || index.is_none() {
                         continue;
                     }
-                    if target >= story.layout().length {
-                        scan.outside_story += 1;
-                        continue;
-                    }
-                    if !slice.routines.contains(&target) {
-                        scan.unknown_routine += 1;
-                        continue;
-                    }
-                    scan.accepted += 1;
-                    self.candidates.entry(pc).or_default().insert(target);
                     if key.constant().is_some() {
                         receivers.insert(object.id);
                     }
@@ -475,6 +556,30 @@ impl References {
                         .or_default()
                         .insert(object.id);
                 }
+            }
+            if !fields.is_empty() {
+                self.relations.insert(
+                    pc,
+                    Relation {
+                        history: slice.code[&read.pc]
+                            .0
+                            .origins
+                            .iter()
+                            .flatten()
+                            .any(|origin| {
+                                let Producer::Result(pc) = origin else {
+                                    return false;
+                                };
+                                slice
+                                    .code
+                                    .get(pc)
+                                    .is_some_and(|(_, i)| matches!(i.op, Op::Loadw | Op::GetProp))
+                            }),
+                        reader: read,
+                        load,
+                        fields,
+                    },
+                );
             }
             if !receivers.is_empty() {
                 for (reader, variable, parent) in slice.sources(read, self.calls[&pc].0) {
