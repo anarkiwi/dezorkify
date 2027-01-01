@@ -3,7 +3,6 @@
 import json
 import multiprocessing
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -78,8 +77,8 @@ def test_the_command_returns_its_status(story, monkeypatch, capfd):
 
 
 def blocks(name):
-    text = (ROOT / name).read_text()
-    return re.findall(r"^```python\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
+    _, *found = (ROOT / name).read_text().split("\n```python\n")
+    return [block.partition("\n```")[0] + "\n" for block in found]
 
 
 @pytest.mark.parametrize("name", ["README.md", "docs/python.md"])

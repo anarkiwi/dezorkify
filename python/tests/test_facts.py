@@ -1,7 +1,6 @@
 """Facts of a story from a file, on the example of its document."""
 
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -17,7 +16,7 @@ def fixture_example(play, tmp_path):
 
     def write(**changes):
         text = (ROOT / "docs" / "facts.md").read_text(encoding="utf-8")
-        found = json.loads(re.search(r"```json\n(.*?)```", text, re.S)[1])
+        found = json.loads(text.partition("```json\n")[2].partition("```")[0])
         found["story"]["sha256"] = play(5).sha256
         found["globals"]["columns"] += [[0, 0]] * (240 - len(found["globals"]["columns"]))
         path = tmp_path / "facts.json"

@@ -12,7 +12,6 @@ exit status 1.
 # pylint: disable=too-many-lines
 
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -1184,7 +1183,8 @@ def noticed(path: Path) -> str:
             # What the tests have started ends with them.
             os.killpg(run.pid, signal.SIGKILL)
             output, ends = run.communicate()[0], ["the time"]
-    failed = re.findall(r"^test (\w+) \.\.\. FAILED", output, re.M) + ends
+    lines = (line.split() for line in output.splitlines() if line.startswith("test "))
+    failed = [name for _, name, *rest in lines if rest == ["...", "FAILED"]] + ends
     return ", ".join(failed) or ("nothing" if run.returncode == 0 else "the compiler")
 
 
