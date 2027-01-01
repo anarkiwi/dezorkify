@@ -79,6 +79,23 @@ impl Probe {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct PropertyScan {
+    short: usize,
+    null: usize,
+    outside_story: usize,
+    unknown_routine: usize,
+    accepted: usize,
+}
+
+pub(super) struct Receiver {
+    pub(super) site: u32,
+    pub(super) reader: u32,
+    pub(super) variable: u8,
+    pub(super) parent: bool,
+    pub(super) objects: BTreeSet<u16>,
+}
+
 #[derive(Default)]
 pub(crate) struct References {
     calls: BTreeMap<u32, (u32, Vec<Side>)>,
@@ -87,6 +104,8 @@ pub(crate) struct References {
     pub(super) sites: Pcs,
     pub(super) inputs: BTreeSet<String>,
     pub(super) probes: BTreeMap<u32, Probe>,
+    pub(super) receivers: Vec<Receiver>,
+    property_scans: BTreeMap<u32, PropertyScan>,
     candidates: BTreeMap<u32, BTreeSet<u32>>,
 }
 
@@ -112,6 +131,43 @@ impl Slice<'_> {
             })
             .collect();
         predicate(insn.op, &values).map(|p| p == g.when)
+    }
+
+    /// Global reads supplying the receiver, before a local copy or a parent lookup.
+    fn sources(&self, read: Insn, owner: u32) -> Vec<(u32, u8, bool)> {
+        let Operand::Variable(v) = read.operands()[0] else {
+            return vec![];
+        };
+        if v >= 16 {
+            return vec![(read.pc, v, false)];
+        }
+        let mut sources = Vec::new();
+        for origin in self.code[&read.pc].0.origins.first().into_iter().flatten() {
+            match *origin {
+                Producer::Result(pc) => {
+                    if let Some((_, i)) = self.code.get(&pc)
+                        && i.op == Op::GetParent
+                        && let [Operand::Variable(g @ 16..)] = i.operands()
+                    {
+                        sources.push((pc, *g, true));
+                    }
+                }
+                Producer::Variable(g @ 16..) if owner < read.pc => {
+                    for (&pc, (_, i)) in self.code.range(owner..read.pc) {
+                        if (i.op == Op::Store
+                            && i.operands() == [Operand::Small(v), Operand::Variable(g)])
+                            || (v == 0
+                                && i.op == Op::Push
+                                && i.operands() == [Operand::Variable(g)])
+                        {
+                            sources.push((pc, g, false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        sources
     }
 
     fn property(&self, pc: u32) -> Option<(Insn, usize)> {
@@ -174,7 +230,7 @@ impl References {
             .sum::<usize>();
         serde_json::json!({
             "total":targets.len(),"covered":targets.values().filter(|v|!v.is_empty()).count(),
-            "sites":targets,"candidates":self.candidates,
+            "sites":targets,"candidates":self.candidates,"property_scans":self.property_scans,
             "candidate_edges":{"total":total,"covered":hits},
             "guard_sides":{"total":paths.len(),"covered":reached},
             "resolution":"open"
@@ -271,7 +327,7 @@ impl References {
             let Some((read, offset)) = slice.property(pc) else {
                 continue;
             };
-            let [Operand::Variable(variable @ 16..), key] = read.operands() else {
+            let [receiver, key] = read.operands() else {
                 continue;
             };
             let guards = &slice.code[&pc].0.guards;
@@ -284,6 +340,8 @@ impl References {
                 .filter_map(|op| op.constant())
                 .filter_map(|k| literals.get(&u32::from(k)).copied())
                 .collect();
+            let scan = self.property_scans.entry(pc).or_default();
+            let mut receivers = BTreeSet::new();
             for object in &objects {
                 for field in &object.properties {
                     if key.constant().is_some_and(|id| id != u16::from(field.id))
@@ -294,14 +352,31 @@ impl References {
                         continue;
                     }
                     let Some(bytes) = field.data.get(offset..offset + 2) else {
+                        scan.short += 1;
                         continue;
                     };
                     let packed = u16::from_be_bytes([bytes[0], bytes[1]]);
                     let target = story.layout().routine(packed);
-                    if packed == 0 || !slice.routines.contains(&target) {
+                    if packed == 0 {
+                        scan.null += 1;
                         continue;
                     }
+                    if target >= story.layout().length {
+                        scan.outside_story += 1;
+                        continue;
+                    }
+                    if !slice.routines.contains(&target) {
+                        scan.unknown_routine += 1;
+                        continue;
+                    }
+                    scan.accepted += 1;
                     self.candidates.entry(pc).or_default().insert(target);
+                    if key.constant().is_some() {
+                        receivers.insert(object.id);
+                    }
+                    let Operand::Variable(variable @ 16..) = receiver else {
+                        continue;
+                    };
                     let options = if key.constant().is_some() {
                         Some(&required)
                     } else {
@@ -322,6 +397,17 @@ impl References {
                         .entry(u16::from(field.id))
                         .or_default()
                         .insert(object.id);
+                }
+            }
+            if !receivers.is_empty() {
+                for (reader, variable, parent) in slice.sources(read, self.calls[&pc].0) {
+                    self.receivers.push(Receiver {
+                        site: pc,
+                        reader,
+                        variable,
+                        parent,
+                        objects: receivers.clone(),
+                    });
                 }
             }
         }

@@ -619,6 +619,18 @@ impl Explorer<'_> {
         found
     }
 
+    fn with_global(&self, turn: &Turn, step: u64, variable: u8, old: u16, value: u16) -> Turn {
+        let mut changed = turn.clone();
+        changed.way.changes.push(Change {
+            turn: turn.way.inputs.len(),
+            step,
+            address: global(self.program.story().layout(), variable).into(),
+            old: old.to_be_bytes().to_vec(),
+            new: value.to_be_bytes().to_vec(),
+        });
+        changed
+    }
+
     fn probe(
         &self,
         machine: &mut Machine,
@@ -646,14 +658,7 @@ impl Explorer<'_> {
             let step = at.step;
             let old = machine.global(variable);
             for &value in values.iter().filter(|&&value| value != old) {
-                let mut changed = turn.clone();
-                changed.way.changes.push(Change {
-                    turn: turn.way.inputs.len(),
-                    step,
-                    address: global(self.program.story().layout(), variable).into(),
-                    old: old.to_be_bytes().to_vec(),
-                    new: value.to_be_bytes().to_vec(),
-                });
+                let changed = self.with_global(turn, step, variable, old, value);
                 if let Some(done) = self.turn(machine, &changed) {
                     if probe.input_dependent {
                         found.add(&changed, &done, new);
@@ -663,6 +668,73 @@ impl Explorer<'_> {
                 }
             }
         }
+    }
+
+    /// Search the live inverse image of a property receiver. Only VM calls count.
+    fn receiver(&self, machine: &mut Machine, turns: &[Turn], probe: &plan::Receiver) -> Found {
+        let mut found = Found::default();
+        for turn in turns {
+            if self.plan.cancel.load(Relaxed) {
+                break;
+            }
+            let now = turn.way.inputs.len();
+            let step = turn
+                .way
+                .changes
+                .last()
+                .filter(|c| c.turn == now)
+                .map_or(0, |c| c.step);
+            let mut at = At {
+                reader: probe.reader,
+                step,
+            };
+            if !self.enter(machine, turn, &mut ())
+                || machine.run(&mut at, self.plan.budget) != Stop::Observer
+            {
+                continue;
+            }
+            let old = machine.global(probe.variable);
+            let values: Vec<_> = if probe.parent {
+                let table = machine.objects();
+                (1..=table.count())
+                    .filter(|&child| probe.objects.contains(&table.parent(child)))
+                    .collect()
+            } else {
+                probe.objects.iter().copied().collect()
+            };
+            let from = machine.snapshot();
+            let address = global(self.program.story().layout(), probe.variable).into();
+            for value in values {
+                if self.plan.cancel.load(Relaxed) {
+                    return found;
+                }
+                if value == old {
+                    continue;
+                }
+                if machine.restore(&from).is_err()
+                    || machine.poke(address, &value.to_be_bytes()).is_err()
+                {
+                    continue;
+                }
+                let mut calls = Calls {
+                    sites: self.references.map(|r| &r.sites),
+                    edges: BTreeSet::new(),
+                };
+                machine.run(&mut calls, self.plan.budget);
+                let mut hit = false;
+                for edge in calls.edges {
+                    hit |= edge.0 == probe.site;
+                    found.calls.entry(edge).or_insert_with(|| {
+                        self.with_global(turn, at.step, probe.variable, old, value)
+                            .way
+                    });
+                }
+                if hit {
+                    return found;
+                }
+            }
+        }
+        found
     }
 
     /// Change a turn so that it takes a side, and go on from there.
@@ -810,10 +882,24 @@ pub(crate) fn search(
         }
         other
     };
-    let add = |turns: &mut HashMap<Side, Vec<Turn>>, more: Vec<(Side, Turn)>| {
+    let mut retained = Vec::<Turn>::new();
+    let search = plan.rounds > 0 && references.is_some_and(|r| !r.receivers.is_empty());
+    if search {
+        retained.push(Turn {
+            from: explorer.machine().snapshot(),
+            way: Way {
+                seed: plan.config.seed.max(1),
+                ..Way::default()
+            },
+        });
+    }
+    let mut add = |turns: &mut HashMap<Side, Vec<Turn>>, more: Vec<(Side, Turn)>| {
         for (side, turn) in more {
             let turns = turns.entry(side).or_default();
             if turns.len() < WITNESSES {
+                if search && retained.last().is_none_or(|last| last.way != turn.way) {
+                    retained.push(turn.clone());
+                }
                 turns.push(turn);
             }
         }
@@ -897,6 +983,20 @@ pub(crate) fn search(
         })?;
         let more = keep(found, &mut targets, &mut sides);
         add(&mut turns, more);
+    }
+    if search && let Some(refs) = references {
+        let pending: Vec<_> = refs
+            .receivers
+            .iter()
+            .filter(|r| targets[&r.site].is_empty())
+            .collect();
+        if !pending.is_empty() {
+            retained.sort_by_key(|t| (t.way.changes.len(), t.way.inputs.len()));
+            let found = run(plan.rounds, pending.len(), &|machine, n| {
+                explorer.receiver(machine, &retained, pending[n])
+            })?;
+            keep(found, &mut targets, &mut sides);
+        }
     }
     let left = sides.keys().map(other).filter(|s| !sides.contains_key(s));
     Some((
