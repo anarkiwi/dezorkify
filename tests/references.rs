@@ -184,3 +184,84 @@ fn solve_caller_guard_to_reach_an_indirect_table_call() {
     assert!(seen.calls().contains(&(site, target.parse().unwrap())));
     assert!(vm.take_output().text.contains("selected"));
 }
+
+#[test]
+fn startup_receivers_follow_parent_and_local_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let story_path = dir.path().join("story");
+    let ir_path = dir.path().join("ir.json");
+    let story = Story::new(play::compile("receivers", 5)).unwrap();
+    fs::write(&story_path, story.bytes()).unwrap();
+    let objects = story.objects().unwrap();
+    let active = objects.iter().find(|o| o.name == "active").unwrap();
+    let hook = &active.properties[0];
+    let target = story
+        .layout()
+        .routine(u16::from_be_bytes(hook.data[..].try_into().unwrap()));
+    let code = disassemble(&story, &[], true);
+    let main = code
+        .routines
+        .iter()
+        .find(|r| r.code.first().is_some_and(|l| l.insn.op == Op::GetParent))
+        .unwrap();
+    let [parent, first, via_parent, copy, second, via_copy, _] =
+        main.code.iter().map(|l| l.insn.pc).collect::<Vec<_>>()[..]
+    else {
+        panic!("unexpected receiver fixture");
+    };
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[
+        {"id":target,"instructions":[]},
+        {"id":main.address.unwrap(),"instructions":[
+            {"pc":parent,"origins":[[{"variable":16}]]},
+            {"pc":first,"origins":[[{"result":parent}],[{"constant":hook.id}]]},
+            {"pc":via_parent,"origins":[[{"result":first}]],"call":{"targets":null}},
+            {"pc":copy,"origins":[[{"constant":1}],[{"variable":16}]]},
+            {"pc":second,"origins":[[{"variable":16}],[{"constant":hook.id}]]},
+            {"pc":via_copy,"origins":[[{"result":second}]],"call":{"targets":null}}
+        ]}
+    ]});
+    fs::write(&ir_path, ir.to_string()).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .arg("explore")
+        .arg(story_path)
+        .arg("--references")
+        .arg(ir_path)
+        .args(["--players", "1", "--turns", "0", "--rounds", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let found: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(found["covered"], 2);
+    let globals = story.layout().globals;
+    let program = dezorkify::Program::new(story);
+    for (site, reader, receiver) in [
+        (via_parent, parent, active.child),
+        (via_copy, copy, active.id),
+    ] {
+        assert_eq!(
+            found["property_scans"][site.to_string()],
+            json!({"accepted":1,"outside_story":1,"null":1,"short":0,"unknown_routine":0})
+        );
+        let way = &found["sites"][site.to_string()][target.to_string()];
+        assert_eq!(way["inputs"], json!([]));
+        assert_eq!(way["changes"].as_array().unwrap().len(), 1);
+        let change = &way["changes"][0];
+        assert_eq!(change["turn"], 0);
+        assert_eq!(change["address"], globals);
+        assert_eq!(change["new"], json!(receiver.to_be_bytes()));
+        let mut vm = dezorkify::Machine::new(program.clone(), Default::default());
+        let mut seen = dezorkify::Coverage::default();
+        assert_eq!(
+            vm.run(&mut seen, change["step"].as_u64().unwrap()),
+            dezorkify::Stop::Budget
+        );
+        assert_eq!(vm.pc(), reader);
+        vm.poke(globals, &receiver.to_be_bytes()).unwrap();
+        assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
+        assert!(seen.calls().contains(&(site, target)));
+    }
+}
