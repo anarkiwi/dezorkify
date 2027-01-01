@@ -49,8 +49,9 @@ def expected(debug):
 
 
 def _number(atom, prefix):
-    """The digits after ``prefix`` in an atom the decompiler numbered, else None."""
-    digits = atom.removeprefix(prefix) if isinstance(atom, str) else ""
+    """The digits after ``prefix`` in an atom such as ``O1-LOFT``, else None."""
+    atom = atom.partition("-")[0] if isinstance(atom, str) else ""
+    digits = atom.removeprefix(prefix)
     return digits if digits != atom and digits.isdecimal() else None
 
 
