@@ -185,13 +185,31 @@ fn solve_caller_guard_to_reach_an_indirect_table_call() {
     assert!(vm.take_output().text.contains("selected"));
 }
 
-#[test]
-fn startup_receivers_follow_parent_and_local_copy() {
+fn explore_startup(story: &Story, ir: Value) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let story_path = dir.path().join("story");
     let ir_path = dir.path().join("ir.json");
-    let story = Story::new(play::compile("receivers", 5)).unwrap();
     fs::write(&story_path, story.bytes()).unwrap();
+    fs::write(&ir_path, ir.to_string()).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
+        .arg("explore")
+        .arg(story_path)
+        .arg("--references")
+        .arg(ir_path)
+        .args(["--players", "1", "--turns", "0", "--rounds", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    serde_json::from_slice(&run.stdout).unwrap()
+}
+
+#[test]
+fn startup_receivers_follow_parent_and_local_copy() {
+    let story = Story::new(play::compile("receivers", 5)).unwrap();
     let objects = story.objects().unwrap();
     let active = objects.iter().find(|o| o.name == "active").unwrap();
     let hook = &active.properties[0];
@@ -220,21 +238,7 @@ fn startup_receivers_follow_parent_and_local_copy() {
             {"pc":via_copy,"origins":[[{"result":second}]],"call":{"targets":null}}
         ]}
     ]});
-    fs::write(&ir_path, ir.to_string()).unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_dezorkify"))
-        .arg("explore")
-        .arg(story_path)
-        .arg("--references")
-        .arg(ir_path)
-        .args(["--players", "1", "--turns", "0", "--rounds", "1", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let found: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let found = explore_startup(&story, ir);
     assert_eq!(found["covered"], 2);
     let globals = story.layout().globals;
     let program = dezorkify::Program::new(story);
@@ -264,4 +268,125 @@ fn startup_receivers_follow_parent_and_local_copy() {
         assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
         assert!(seen.calls().contains(&(site, target)));
     }
+}
+
+#[test]
+fn table_argument_then_guard_then_receiver() {
+    let story = Story::new(play::compile("prerequisites", 5)).unwrap();
+    let code = disassemble(&story, &[], true);
+    let routine = |op| {
+        code.routines
+            .iter()
+            .find(|r| r.code.iter().any(|line| line.insn.op == op))
+            .unwrap()
+    };
+    let main = routine(Op::Call2n);
+    let call = main
+        .code
+        .iter()
+        .find(|l| l.insn.op == Op::Call2n)
+        .unwrap()
+        .insn;
+    let dispatch = routine(Op::Loadw);
+    let check = routine(Op::TestAttr);
+    let zero = check.code[0].insn.pc;
+    let attr = check.code[1].insn.pc;
+    let relation = check.code[2].insn.pc;
+    let before = dispatch.code[0].insn.pc;
+    let test = dispatch.code[1].insn.pc;
+    let load = dispatch.code[2].insn;
+    let table = load.operands()[0].constant().unwrap();
+    let resolve = |data: &[u8]| {
+        story
+            .layout()
+            .routine(u16::from_be_bytes(data[..2].try_into().unwrap()))
+    };
+    let noop = resolve(&story.bytes()[usize::from(table)..]);
+    let gated = routine(Op::GetProp);
+    let guard = gated.code[0].insn;
+    let read = gated.code[1].insn.pc;
+    let site = gated.code[2].insn.pc;
+    let objects = story.objects().unwrap();
+    let active = objects.iter().find(|o| o.name == "active").unwrap();
+    let hook = &active.properties[0];
+    let target = resolve(&hook.data);
+    let guards = json!([{"pc":guard.pc,"when":true}]);
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[
+        {"id":main.address.unwrap(),"instructions":[
+            {"pc":call.pc,"origins":[[{"constant":call.operands()[0].constant().unwrap()}],[{"variable":16}]],
+             "call":{"targets":[dispatch.address.unwrap()]}}]},
+        {"id":check.address.unwrap(),"instructions":[
+            {"pc":zero},
+            {"pc":attr,"guards":[{"pc":zero,"when":false}]},
+            {"pc":relation,"guards":[{"pc":zero,"when":false},{"pc":attr,"when":true}]}]},
+        {"id":dispatch.address.unwrap(),"instructions":[
+            {"pc":before,"call":{"targets":[check.address.unwrap()]}},
+            {"pc":test,"origins":[[{"result":before}]]},
+            {"pc":load.pc,"origins":[[{"constant":table}],[{"variable":1}]]},
+            {"pc":dispatch.code[3].insn.pc,"origins":[[{"result":load.pc}]],"guards":[{"pc":test,"when":true}],
+             "call":{"targets":[noop,gated.address.unwrap()]}}]},
+        {"id":noop,"instructions":[]},
+        {"id":gated.address.unwrap(),"instructions":[
+            {"pc":guard.pc,"origins":[[{"variable":17}],[{"constant":31337}]]},
+            {"pc":read,"origins":[[{"variable":18}],[{"constant":hook.id}]],"guards":guards},
+            {"pc":site,"origins":[[{"result":read}]],"call":{"targets":null},"guards":guards}]},
+        {"id":target,"instructions":[]}
+    ]});
+    let found = explore_startup(&story, ir);
+    let way = &found["sites"][site.to_string()][target.to_string()];
+    assert_eq!(way["inputs"], json!([]), "{found}");
+    let changes = way["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5);
+    let globals = story.layout().globals;
+    let mut vm = dezorkify::Machine::new(dezorkify::Program::new(story), Default::default());
+    let mut seen = dezorkify::Coverage::default();
+    for (change, (pc, address, value)) in changes.iter().zip([
+        (call.pc, globals, 1),
+        (attr, globals + 6, active.id),
+        (relation, globals + 8, active.parent),
+        (guard.pc, globals + 2, 31337),
+        (read, globals + 4, active.id),
+    ]) {
+        assert_eq!(change["turn"], 0);
+        assert_eq!(change["address"], address);
+        assert_eq!(change["new"], json!(value.to_be_bytes()));
+        let steps = change["step"].as_u64().unwrap() - vm.steps();
+        assert_eq!(vm.run(&mut seen, steps), dezorkify::Stop::Budget);
+        assert_eq!(vm.pc(), pc);
+        vm.poke(address, &value.to_be_bytes()).unwrap();
+    }
+    assert_eq!(vm.run(&mut seen, play::BUDGET), dezorkify::Stop::Quit);
+    assert!(seen.calls().contains(&(site, target)));
+    assert!(vm.take_output().text.contains("handled"));
+}
+
+#[test]
+fn key_comparison_supplies_input_without_memory_changes() {
+    let story = Story::new(play::compile("key-guard", 5)).unwrap();
+    let code = disassemble(&story, &[], true);
+    let main = code
+        .routines
+        .iter()
+        .find(|r| r.code.iter().any(|l| l.insn.op == Op::ReadChar))
+        .unwrap();
+    let [key, test, load, call, _] = main.code.iter().map(|l| l.insn).collect::<Vec<_>>()[..]
+    else {
+        panic!("unexpected key fixture")
+    };
+    let addr = usize::from(load.operands()[0].constant().unwrap());
+    let target = story.layout().routine(u16::from_be_bytes(
+        story.bytes()[addr..addr + 2].try_into().unwrap(),
+    ));
+    let ir = json!({"story":{"sha256":story.sha256()},"routines":[
+        {"id":main.address.unwrap(),"instructions":[
+            {"pc":key.pc},
+            {"pc":test.pc,"origins":[[{"result":key.pc}],[{"constant":75}]]},
+            {"pc":load.pc},
+            {"pc":call.pc,"origins":[[{"result":load.pc}]],"call":{"targets":null},"guards":[{"pc":test.pc,"when":true}]}
+        ]},{"id":target,"instructions":[]}
+    ]});
+    let found = explore_startup(&story, ir);
+    let way = &found["sites"][call.pc.to_string()][target.to_string()];
+    assert_eq!(way["inputs"], json!([{"key":75}]));
+    assert_eq!(way["changes"], json!([]));
 }
