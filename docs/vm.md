@@ -337,6 +337,23 @@ Each witness starts with the report seed. An `Input` action runs to a prompt and
 
 The second command checks the story hash and runs a separate transcript with one JSON input per line. It reports the final score and stop, then fails if any observed PC, branch outcome, call edge, callee or edge at an initially open site is missing. Verify the expected ending separately. The comparison checks sets across synthetic paths, without requiring a single witness to reproduce the order of events.
 
+### Bounded score planning
+
+```sh
+cargo run --release --example solve -- STORY ir.json --coverage coverage.json \
+  --states 1000 --turns 40 --score 10 --query plan.smt2 > candidate.inputs
+```
+
+The example needs Z3 on PATH and a version 3 story with a score and a line prompt. The story hash must match the IR and optional saturation report. The target is a minimum status score. A game may use a separate victory condition. Only the hash and observed call edges are read from the report. No solution file or state edits are accepted.
+
+The sampler grounds verbs, prepositions and directions from the IR. It picks object names using dictionary references, restricts arguments to the current object tree and objects guarding exits, and uses recovered slot attributes when available. With no syntax it tries dictionary entries individually. It expands prompts with new world facts or call edges. It also tests earlier changes followed by previously observed command suffixes to expose new locations or new pairs of objects satisfying grammar slots. `--states` limits the prompts expanded when supplied and `--turns` bounds both sampling depth and the plan.
+
+Each sampled turn supplies guards on observed world bytes, effects, a score delta and a terminal flag. The projection includes location, object attributes, parents, properties and globals guarding exits. Commands that reset the VM are excluded. The planner combines observed rules symbolically. Each turn selects one applicable rule and carries unmodified cells forward. After reaching the goal the only choice is to stop. The action numbers in the SMT-LIB comments map to input text.
+
+If each positive rule consumes a fact that no rule restores, the generator groups mutually exclusive rewards by that fact. Summing the largest gain in each group bounds the achievable score. When this bound excludes the goal, the query contains just the necessary score inequalities. Otherwise the query encodes the bounded transition sequence.
+
+Only commands verified by replay in a fresh VM are written to stdout. A missing transition, an untracked parser flag, a random draw or a timer can cause a missed plan or a replay failure. An unsatisfiable result applies only to the sampled model. Run `cargo test --example solve` for the independent-action composition and bound checks.
+
 ## Checks
 
 | Check | Source of truth |
