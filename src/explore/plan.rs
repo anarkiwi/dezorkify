@@ -98,10 +98,14 @@ pub(super) struct Receiver {
 
 #[derive(Default)]
 pub(crate) struct References {
-    calls: BTreeMap<u32, (u32, Vec<Side>)>,
-    callers: BTreeMap<u32, Vec<u32>>,
+    pub(super) calls: BTreeMap<u32, (u32, Vec<Side>)>,
+    pub(super) callers: BTreeMap<u32, Vec<u32>>,
+    pub(super) tested_calls: BTreeMap<u32, u32>,
+    pub(super) returns: BTreeMap<(u32, bool), Vec<Vec<Side>>>,
+    pub(super) tables: BTreeMap<u32, (Insn, BTreeSet<u32>)>,
     pub(super) models: BTreeMap<Side, solve::Model>,
     pub(super) sites: Pcs,
+    pub(super) keys: BTreeMap<u32, BTreeSet<u8>>,
     pub(super) inputs: BTreeSet<String>,
     pub(super) probes: BTreeMap<u32, Probe>,
     pub(super) receivers: Vec<Receiver>,
@@ -271,8 +275,52 @@ impl References {
                 slice.code.insert(node.pc, (node, insn));
             }
         }
+        for (node, insn) in slice.code.values() {
+            if insn.op != Op::Je {
+                continue;
+            }
+            for n in 0..insn.operands().len() {
+                if let Some(reader) = node.result(n)
+                    && slice
+                        .code
+                        .get(&reader)
+                        .is_some_and(|(_, i)| i.op == Op::ReadChar)
+                {
+                    let operands = insn.operands();
+                    let compared = if n == 0 {
+                        &operands[1..]
+                    } else {
+                        &operands[..1]
+                    };
+                    let keys = compared
+                        .iter()
+                        .filter_map(|op| u8::try_from(op.constant()?).ok())
+                        .filter(|&k| k != 0);
+                    refs.keys.entry(reader).or_default().extend(keys);
+                }
+            }
+        }
         for routine in &ir.routines {
-            for node in routine.instructions.iter().filter(|n| n.call.is_some()) {
+            for node in &routine.instructions {
+                let op = slice.code[&node.pc].1;
+                if op.op == Op::Jz
+                    && let Some(call) = node.result(0)
+                    && slice.code.get(&call).is_some_and(|(n, _)| n.call.is_some())
+                {
+                    refs.tested_calls.insert(node.pc, call);
+                }
+                let result = match op.op {
+                    Op::Rfalse => Some(false),
+                    Op::Rtrue | Op::PrintRet => Some(true),
+                    Op::Ret => op.operands()[0].constant().map(|x| x != 0),
+                    _ => op.branch.and_then(|b| match b.to {
+                        crate::Target::Return(v) => Some(v),
+                        _ => None,
+                    }),
+                };
+                if node.call.is_none() && result.is_none() {
+                    continue;
+                }
                 let mut guards = Vec::new();
                 for g in &node.guards {
                     let b = slice
@@ -285,7 +333,36 @@ impl References {
                         taken: b.when == g.when,
                     });
                 }
+                if let Some(value) = result {
+                    if op.branch.is_some() {
+                        guards.push(Side {
+                            pc: node.pc,
+                            taken: true,
+                        });
+                    }
+                    if !guards.is_empty() {
+                        refs.returns
+                            .entry((routine.id, value))
+                            .or_default()
+                            .push(guards);
+                    }
+                    continue;
+                }
                 refs.calls.insert(node.pc, (routine.id, guards));
+                if let Some(Call {
+                    targets: StaticTargets::Known(targets),
+                }) = &node.call
+                    && let Some(source) = slice.code[&node.pc]
+                        .1
+                        .routine_place()
+                        .and_then(|n| node.result(n))
+                    && let Some((_, load)) = slice.code.get(&source)
+                    && load.op == Op::Loadw
+                    && load.operands()[1].constant().is_none()
+                {
+                    refs.tables
+                        .insert(node.pc, (*load, targets.iter().copied().collect()));
+                }
             }
         }
         if solve {

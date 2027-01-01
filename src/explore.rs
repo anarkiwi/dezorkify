@@ -3,6 +3,7 @@
 //! Players first give random lines. For a side of a branch that none took, a turn that comes to the
 //! branch runs again. It is traced which cells of memory the test comes from, and one is changed just
 //! before the instruction that reads it, until the branch goes the other way. Play goes on from there.
+mod descent;
 mod plan;
 pub(crate) use plan::References;
 
@@ -187,10 +188,10 @@ struct Shadow {
     test: Cells,
 }
 
-/// Follows where values come from, up to a branch. What it misses is only a cell less to try.
+/// Follow values to a branch condition or a table index.
 struct Trace<'a> {
     program: &'a Program,
-    branch: u32,
+    goal: u32,
     count: u64,
     frames: Vec<Shadow>,
     now: Option<Insn>,
@@ -315,6 +316,10 @@ impl Observer for Trace<'_> {
             };
             self.given.push(cells);
         }
+        if pc == self.goal && insn.op == Op::Loadw {
+            self.found = self.given[1].clone();
+            return false;
+        }
         self.count += 1;
         true
     }
@@ -361,7 +366,7 @@ impl Observer for Trace<'_> {
             let constants = insn.operands().iter().filter_map(|o| o.constant());
             cell.hints.extend(constants);
         }
-        if pc == self.branch {
+        if pc == self.goal {
             self.found.clone_from(&test);
         }
         self.top().test = test;
@@ -519,8 +524,8 @@ impl Explorer<'_> {
         })
     }
 
-    /// The cells that a branch comes from in a turn, after its last change.
-    fn cells(&self, machine: &mut Machine, turn: &Turn, branch: u32) -> Cells {
+    /// Memory sources of the requested operand after the last change in the turn.
+    fn cells(&self, machine: &mut Machine, turn: &Turn, goal: u32, directed: bool) -> Cells {
         if machine.restore(&turn.from).is_err() {
             return Vec::new();
         }
@@ -532,7 +537,7 @@ impl Explorer<'_> {
         };
         let mut trace = Trace {
             program: self.program,
-            branch,
+            goal,
             count: 0,
             frames: machine.frames().into_iter().map(shadow).collect(),
             now: None,
@@ -549,7 +554,7 @@ impl Explorer<'_> {
         trace.found.retain(|cell| {
             last.is_none_or(|last| last.step < cell.step)
                 && dynamic.contains(&cell.address)
-                && !self.fixed.iter().any(|f| f.contains(&cell.address))
+                && (directed || !self.fixed.iter().any(|f| f.contains(&cell.address)))
         });
         trace.found
     }
@@ -737,17 +742,14 @@ impl Explorer<'_> {
         found
     }
 
-    /// Change a turn so that it takes a side, and go on from there.
-    fn force(
+    fn redirect(
         &self,
         machine: &mut Machine,
         turn: &Turn,
         side: Side,
-        known: &BTreeMap<Side, Reached>,
         model: Option<&plan::Model>,
-    ) -> Found {
-        let mut found = Found::default();
-        let cells = self.cells(machine, turn, side.pc);
+    ) -> Option<(Turn, Done)> {
+        let cells = self.cells(machine, turn, side.pc, model.is_some());
         let change = |cell: &Cell, new| Change {
             turn: turn.way.inputs.len(),
             step: cell.step,
@@ -763,20 +765,18 @@ impl Explorer<'_> {
                 .contains(side.pc)
                 .then_some((candidate, done))
         };
-        let reached = if let Some(model) = model {
+        if let Some(model) = model {
             let mut changes = Vec::new();
             for (&v, &value) in model {
                 let address = u32::from(global(self.program.story().layout(), v));
-                let Some(cell) = cells.iter().find(|c| c.address == address && c.size == 2) else {
-                    return found;
-                };
+                let cell = cells.iter().find(|c| c.address == address && c.size == 2)?;
                 if cell.value != value {
                     changes.push(change(cell, cell.bytes(value)));
                 }
             }
             changes.sort_by_key(|c| c.step);
             if changes.is_empty() {
-                return found;
+                return None;
             }
             attempt(&changes)
         } else {
@@ -785,7 +785,20 @@ impl Explorer<'_> {
                     .into_iter()
                     .find_map(|new| attempt(&[change(cell, new)]))
             })
-        };
+        }
+    }
+
+    /// Change a turn so that it takes a side, and go on from there.
+    fn force(
+        &self,
+        machine: &mut Machine,
+        turn: &Turn,
+        side: Side,
+        known: &BTreeMap<Side, Reached>,
+        model: Option<&plan::Model>,
+    ) -> Found {
+        let mut found = Found::default();
+        let reached = self.redirect(machine, turn, side, model);
         if let Some((turn, done)) = reached {
             let mut seen = BTreeSet::new();
             let mut new = |side| !known.contains_key(&side) && seen.insert(side);
@@ -883,7 +896,7 @@ pub(crate) fn search(
         other
     };
     let mut retained = Vec::<Turn>::new();
-    let search = plan.rounds > 0 && references.is_some_and(|r| !r.receivers.is_empty());
+    let search = plan.rounds > 0 && references.is_some_and(|r| !r.sites.is_empty());
     if search {
         retained.push(Turn {
             from: explorer.machine().snapshot(),
@@ -920,7 +933,7 @@ pub(crate) fn search(
         }
         if round == 1
             && let Some(r) = references
-            && !r.inputs.is_empty()
+            && (!r.inputs.is_empty() || !r.keys.is_empty())
         {
             let mut fresh = Machine::new(
                 program.clone(),
@@ -931,24 +944,33 @@ pub(crate) fn search(
             );
             let prompt = fresh.run(&mut (), plan.budget);
             let from = fresh.snapshot();
-            let words: Vec<_> = r.inputs.iter().collect();
-            let found = run(round, words.len(), &|machine, n| {
+            let inputs: Vec<_> = match prompt {
+                Stop::Line { .. } => r.inputs.iter().cloned().map(Input::Line).collect(),
+                Stop::Key { .. } => r
+                    .keys
+                    .get(&fresh.pc())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .map(Input::Key)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let found = run(round, inputs.len(), &|machine, n| {
                 let mut found = Found::default();
-                if matches!(prompt, Stop::Line { .. }) {
-                    let turn = Turn {
-                        from: from.clone(),
-                        way: Way {
-                            seed: seed(0),
-                            inputs: vec![Input::Line(words[n].clone())],
-                            changes: vec![],
-                        },
-                    };
-                    if let Some(done) = explorer.turn(machine, &turn) {
-                        let mut seen = BTreeSet::new();
-                        let mut new = |side| seen.insert(side);
-                        found.add(&turn, &done, &mut new);
-                        explorer.probe(machine, &turn, &mut found, &mut new);
-                    }
+                let turn = Turn {
+                    from: from.clone(),
+                    way: Way {
+                        seed: seed(0),
+                        inputs: vec![inputs[n].clone()],
+                        changes: vec![],
+                    },
+                };
+                if let Some(done) = explorer.turn(machine, &turn) {
+                    let mut seen = BTreeSet::new();
+                    let mut new = |side| seen.insert(side);
+                    found.add(&turn, &done, &mut new);
+                    explorer.probe(machine, &turn, &mut found, &mut new);
                 }
                 found
             })?;
@@ -997,6 +1019,13 @@ pub(crate) fn search(
             })?;
             keep(found, &mut targets, &mut sides);
         }
+    }
+    if search
+        && let Some(refs) = references
+        && targets.values().any(BTreeMap::is_empty)
+    {
+        let found = explorer.descend(refs, &mut retained, &targets, &step)?;
+        keep(vec![found], &mut targets, &mut sides);
     }
     let left = sides.keys().map(other).filter(|s| !sides.contains_key(s));
     Some((
