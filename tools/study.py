@@ -9,12 +9,13 @@ import shutil
 import subprocess
 from tempfile import mkdtemp
 
-from llvm_irbridge import Toolchain
+from llvm_irbridge import MLIR, Pass, Toolchain
 from stoneburner import digest, encode
 from stoneburner_mlir import Corpus, Rejected, Study, pipeline, pipelines
 
 METRICS = dict.fromkeys(("exact", "built", "output", "objects", "prefix"), "max")
-RECOVERY = ("z-recover{facts=facts.json globals=false basis=true}",)
+RECOVERY = (Pass("z-recover", facts="facts.json", globals=False, basis=True).render(),)
+RECOVER_PREFIX = Pass("z-recover", globals=False, basis=False).render()
 
 
 def read(path):
@@ -22,10 +23,7 @@ def read(path):
 
 
 def prefix(stages):
-    return tuple(
-        "z-recover{globals=false basis=false}" if s == "z-recover" else f"func.func({s})"
-        for s in stages
-    )
+    return tuple(RECOVER_PREFIX if s == "z-recover" else MLIR.function(s).render() for s in stages)
 
 
 def project(bridge, mlir, stages, ttl):
@@ -34,7 +32,7 @@ def project(bridge, mlir, stages, ttl):
         [
             "--mlir-disable-threading",
             "--mlir-print-debuginfo",
-            "--pass-pipeline=" + pipeline(prefix(stages)),
+            MLIR.module(*prefix(stages)).flag(),
             "story.mlir",
         ],
         b"",
@@ -90,7 +88,9 @@ class Campaign:
         if self.bridge.major != 22 or self.bridge.plugins != (str(plugin),):
             raise ValueError("expected LLVM 22 and the selected Z_PLUGIN")
         self.context = {
-            "versions": {key: version(key) for key in ("stoneburner-mlir", "pystoneburner")},
+            "versions": {
+                key: version(key) for key in ("llvm-irbridge", "stoneburner-mlir", "pystoneburner")
+            },
             "evaluator": digest(self.exe.read_bytes()),
             "adapter": digest(Path(__file__).read_bytes()),
             "irbridge": manifest["fingerprint"],
