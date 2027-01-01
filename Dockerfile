@@ -61,7 +61,7 @@ RUN clang-format --style=LLVM --dry-run -Werror mlir/*.cpp mlir/*.h && mlir/buil
 FROM llvm-runtime AS manifests
 COPY Cargo.toml Cargo.lock ./
 COPY python/Cargo.toml python/
-RUN mkdir -p src python/src tests examples/solve && touch src/lib.rs python/src/lib.rs tests/mlir.rs && echo 'fn main() {}' >src/main.rs && cp src/main.rs examples/solve/main.rs && cargo fetch --locked
+RUN mkdir -p src python/src tests && touch src/lib.rs python/src/lib.rs tests/mlir.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
 
 FROM manifests AS sources
 COPY . .

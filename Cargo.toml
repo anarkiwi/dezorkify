@@ -19,10 +19,6 @@ description = "Parser, decoder, disassembler and virtual machine for Z-machine s
 # Tests of p-code with `mlir-opt`.
 mlir = []
 
-[[example]]
-name = "solve"
-test = true
-
 [[test]]
 name = "mlir"
 required-features = ["mlir"]
