@@ -337,6 +337,20 @@ Each witness starts with the report seed. An `Input` action runs to a prompt and
 
 The second command checks the story hash and runs a separate transcript with one JSON input per line. It reports the final score and stop, then fails if any observed PC, branch outcome, call edge, callee or edge at an initially open site is missing. Verify the expected ending separately. The comparison checks sets across synthetic paths, without requiring a single witness to reproduce the order of events.
 
+### Backward score analysis
+
+```sh
+cargo run --release --example solve -- STORY ir.json --backward --score 100 > goals.json
+```
+
+This mode reads the static IR without playing a turn. It treats the signed V3 score as an exact assignment target. Optional `--coverage coverage.json` adds observed call edges to the graph. An open call stays open even if some targets have been observed.
+
+Start with `roots`, the PCs assigning the requested literal. When no such assignment exists, the slice starts from all known score writers and leaves `roots` empty. The slice follows operand and return origins, necessary predicates, incoming paths, callers, callee returns and possible writers of read regions. Follow `dependencies[pc]` for instruction edges and `reads[pc]` through `region_writers[id]` for shared memory edges. Region IDs refer to `dependencies.regions` in the IR. The graph combines alternatives across contexts. A path in it does not establish reachability. `guards` records predicate truth, which can differ from the direction of a branch.
+
+The `obligations` section separates the immediate predicates from that transitive graph. It reports arithmetic contribution candidates and the sum of positive initial values counted once. This sum is neither an upper bound nor a proof of collectability. A property may be rewritten or inaccessible. For a guarded unit increment in a recovered traversal, the report lists initial attribute matches. A recursive child traversal with a constant container can also yield candidate placements and removals. The `bindings` on a placement join a two-argument syntax handler with the operand roles of a move. Verify the handler guards, parser acceptance and the order of actions separately.
+
+Check `open_regions`, `open_calls`, `missing_pcs`, `unknown_operands` and `unclassified_writers` before using these candidates. Aliasing follows recorded byte overlaps and compatible object, attribute, link and table selectors. Arbitrary indirect writes and effects of unobserved calls can introduce additional dependencies. Backward analysis emits evidence, without passing a plan to Z3 or changing the sampled forward model.
+
 ### Bounded score planning
 
 ```sh
