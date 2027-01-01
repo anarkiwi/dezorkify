@@ -310,15 +310,32 @@ With at least one directed round, a receiver pass revisits startup and retained 
 
 For outstanding sites the explorer recursively follows static callers until it finds an entered routine or an executed indexed dispatch. It uses a worklist to handle cycles. A missing branch outcome can be tried from a retained turn that observed the opposite outcome. At an indexed call the VM supplies the table base and contents. The search finds the target in the contiguous prefix of known routine entries and traces the index back through local values and caller arguments to a global read. If this change causes a prior call to block the dispatch, the search follows zero tests into the observed callee and works back from the required return value. Object attribute and parent conditions use the live object table. A selector change must produce the requested call edge. The explorer replays successful turns, tries newly exposed receivers and revisits the prerequisites until no new turn satisfies a pending goal.
 
-This pass works within a turn and uses observed routine entries and branch outcomes across retained contexts. It can miss a path that needs a different invocation of the same routine, an entry beyond a table gap, or a later input.
+A property call can require a specific combination of receiver, selector and word index. The search visits each execution of its reader separately. It joins live property data with field lengths permitted by the IR and the set of known routine addresses. It follows copies through locals, the stack, call arguments, returns and parent lookups. Edits to a single global at one instruction must agree. A candidate counts only when replay observes the corresponding target at the requested call PC.
+
+If a different invocation took a required branch, the search also checks individual occurrences of supported guards on the outstanding call. It keeps their turn and instruction position, checks the branch on replay and avoids repeating a guard along one path. Earlier turns can supply an operand through a word read. For a direct IR dependency on a word or property read, the explorer replays the prefix and tracks global values copied by word stores or property writes. Overlapping writes invalidate the recorded source. An edit in an earlier turn requires rebuilding the prompt snapshot.
+
+The caller search can still miss paths through unretained contexts, computed addresses, table gaps and inputs that were never tried. The memory trace covers observed writes only. It cannot establish absence of other writers.
 
 The JSON report separates five kinds of evidence.
 
 * `covered`, `total` and `sites`. Each call PC maps observed routine addresses to witnesses with the seed, inputs and timed byte changes. Both address keys are decimal. An empty map means no call was observed there.
 * `candidates` and `candidate_edges`. These describe initial property and constant table candidates and the number observed at the corresponding PCs. A candidate may be infeasible or change during play.
-* `property_scans`. Per call PC, count initial fields compatible with the selector and supported length guards. A field can be too short for the word, null, outside the story after unpacking, absent from the IR routine list, or accepted. Counts refer to fields, so several may name one routine. A variable selector admits all field numbers. An empty candidate set leaves possible later writes open.
+* `property_scans`. Per call PC, count initial fields compatible with the selector and supported length guards. A field can be too short for the word, null, outside the story after unpacking, absent from the IR routine list, or accepted. A variable word index counts each complete candidate word separately. Several fields or words can name one routine. A variable selector admits all field numbers. An empty candidate set leaves possible later writes open.
 * `guard_sides`. The counts refer to distinct required branch outcomes on the paths to each site, including alternative callers. Coverage counts outcomes retained for further branch exploration.
 * `resolution` remains open. A forced state may be impossible during ordinary play. Full site coverage cannot exclude additional targets. The results are evidence for analysis and leave the input IR intact.
+
+### Compare exploration with a transcript
+
+```sh
+dezorkify explore STORY --references ir.json --saturate --budget 5000 > coverage.json
+cargo run --example coverage-subset -- STORY coverage.json transcript.inputs
+```
+
+The first command needs only the story and its static IR. It rejects `--inputs`. The worklist starts at VM startup, uses individual dictionary words or keys at the first prompt and reuses inputs observed to reach dispatch readers after new handler writes. It tries alternative predicate operands, object attributes and parent relations, property receivers and selectors, and table indices. The VM executes the branches and calls. The search memoizes instruction addresses with extra context for live record targets, table comparisons, updated properties and calls whose return point has yet to execute. Exhausting this worklist can still leave reachable paths uncovered.
+
+Each witness starts with the report seed. An `Input` action runs to a prompt and supplies input. A `Set` or `Object` action runs to an absolute instruction count and checks the PC. `Set` checks the old value and replaces a global, local or stack top. `Object` updates an attribute or moves an object in the tree. The budget limits each prompt run and the suffix after the last action. The report includes the union of instruction PCs excluding a first visit that faults, branch outcomes and call edges. It counts witnesses ending in faults or budget stops separately, retaining events up to the stop. The explorer replays all retained paths from startup and requires the same union before writing JSON.
+
+The second command checks the story hash and runs a separate transcript with one JSON input per line. It reports the final score and stop, then fails if any observed PC, branch outcome, call edge, callee or edge at an initially open site is missing. Verify the expected ending separately. The comparison checks sets across synthetic paths, without requiring a single witness to reproduce the order of events.
 
 ## Checks
 

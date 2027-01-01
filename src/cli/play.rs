@@ -119,6 +119,9 @@ pub struct Bench {
 
 #[derive(Args)]
 pub struct Explore {
+    /// Explore data-dependent control flow and replay the witnesses as JSON.
+    #[arg(long, requires = "references", conflicts_with = "inputs")]
+    saturate: bool,
     /// Seek a VM call at every unresolved call PC in this story's ZIL IR.
     #[arg(long, value_name = "IR")]
     references: Option<PathBuf>,
@@ -646,8 +649,28 @@ pub fn explore(
     let sites = options
         .references
         .as_deref()
-        .map(|p| crate::explore::References::read(&story, open(p)?, options.rounds != 0))
+        .map(|p| {
+            crate::explore::References::read(
+                &story,
+                open(p)?,
+                !options.saturate && options.rounds != 0,
+            )
+        })
         .transpose()?;
+    if options.saturate {
+        let report = crate::explore::saturate::search(
+            &Program::new(story),
+            &plan,
+            sites.as_ref().unwrap(),
+            |done, total| {
+                bar.set_length(total);
+                bar.set_position(done);
+            },
+        )?;
+        bar.finish_and_clear();
+        serde_json::to_writer(out, &report)?;
+        return Ok(());
+    }
     let found = crate::explore::search(
         &Program::new(story),
         &plan,

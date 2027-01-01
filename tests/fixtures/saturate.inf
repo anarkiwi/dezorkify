@@ -1,0 +1,15 @@
+Property hook;
+Attribute marked;
+[ first; print "first^"; ];
+[ second; print "second^"; ];
+Object plain "plain" with hook first;
+Object other "other" with hook second;
+Global receiver = plain;
+[ Main fn;
+    @get_prop receiver hook -> fn;
+    @call_vn fn;
+    if (plain has marked) print "marked^";
+    if (plain in other) print "moved^";
+    if (child(other)) print "child^";
+    quit;
+];

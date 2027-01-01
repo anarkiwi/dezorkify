@@ -1,0 +1,17 @@
+Property spare;
+Property hook;
+[ handler; print "dispatched^"; ];
+Object plain "plain" with spare 0 0, hook 0 0;
+Object active "active" with spare 0 0, hook 0 handler;
+Global receiver = plain;
+Global selector = spare;
+Global position = 0;
+[ dispatch obj field idx;
+    @get_prop_addr obj field -> sp;
+    @loadw sp idx -> sp;
+    @call_vn sp;
+];
+[ Main;
+    @call_vn dispatch receiver selector position;
+    quit;
+];

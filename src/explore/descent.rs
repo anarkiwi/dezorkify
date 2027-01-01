@@ -14,6 +14,7 @@ struct Evidence {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Goal {
     Guard(Side),
+    Context(Side),
     Call(u32, u32),
 }
 
@@ -47,10 +48,12 @@ impl Evidence {
                     pc: side.pc,
                     taken: !side.taken,
                 };
-                if !self.branches.contains_key(&side)
-                    && let Some(turns) = self.branches.get(&opposite)
-                {
-                    goals.insert(Goal::Guard(side), turns.as_slice());
+                if let Some(turns) = self.branches.get(&opposite) {
+                    if !self.branches.contains_key(&side) {
+                        goals.insert(Goal::Guard(side), turns.as_slice());
+                    } else if missing.contains(&pc) {
+                        goals.insert(Goal::Context(side), turns.as_slice());
+                    }
                 }
             }
             if self.entered.contains(owner) {
@@ -241,6 +244,7 @@ impl Explorer<'_> {
         let mut found = Found::default();
         let mut tried = BTreeMap::<Goal, usize>::new();
         let initial = turns.len();
+        let mut paths = vec![BTreeSet::new(); initial];
         let mut next = 0;
         while !missing.is_empty() {
             for (n, turn) in turns.iter().enumerate().skip(next) {
@@ -254,6 +258,18 @@ impl Explorer<'_> {
                 }
                 machine.run(&mut trace, self.plan.budget);
                 evidence.record(refs, n, &trace.0, &trace.1);
+                for &site in &missing {
+                    if let Some(relation) = refs.relations.get(&site)
+                        && trace.0.executed().any(|pc| pc == relation.reader.pc)
+                        && let Some((target, candidate)) =
+                            self.joint(&mut machine, turn, refs, site, relation)
+                    {
+                        found.calls.entry((site, target)).or_insert(candidate.way);
+                    }
+                }
+                for &(pc, _) in found.calls.keys() {
+                    missing.remove(&pc);
+                }
                 if n < initial {
                     continue;
                 }
@@ -289,10 +305,25 @@ impl Explorer<'_> {
                     *cursor += 1;
                     let turn = &turns[n];
                     let result = match goal {
+                        Goal::Context(side) => {
+                            if paths[n].contains(&side) {
+                                continue;
+                            }
+                            let alternatives = self.contexts(&mut machine, turn, side);
+                            if alternatives.is_empty() {
+                                continue;
+                            }
+                            let mut path = paths[n].clone();
+                            path.insert(side);
+                            paths.extend(std::iter::repeat_n(path, alternatives.len()));
+                            turns.extend(alternatives);
+                            break;
+                        }
                         Goal::Guard(side) => self.prerequisite(&mut machine, turn, refs, side),
                         Goal::Call(pc, target) => self.select(&mut machine, turn, refs, pc, target),
                     };
                     if let Some(candidate) = result {
+                        paths.push(paths[n].clone());
                         turns.push(candidate);
                         break;
                     }

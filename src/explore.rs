@@ -4,7 +4,9 @@
 //! branch runs again. It is traced which cells of memory the test comes from, and one is changed just
 //! before the instruction that reads it, until the branch goes the other way. Play goes on from there.
 mod descent;
+mod joint;
 mod plan;
+pub(crate) mod saturate;
 pub(crate) use plan::References;
 
 use crate::{
@@ -134,6 +136,8 @@ pub(crate) fn answer(program: &Program, stop: Stop, line: &str) -> Option<Input>
 /// Where a value was read, in the instruction after so many of the turn.
 #[derive(Clone)]
 struct Cell {
+    turn: usize,
+    parent: bool,
     step: u64,
     address: u32,
     size: u8,
@@ -192,6 +196,9 @@ struct Shadow {
 struct Trace<'a> {
     program: &'a Program,
     goal: u32,
+    exact: bool,
+    turn: usize,
+    words: BTreeMap<u32, Cell>,
     count: u64,
     frames: Vec<Shadow>,
     now: Option<Insn>,
@@ -224,6 +231,8 @@ impl Trace<'_> {
                 local.cloned().unwrap_or_default()
             }
             _ => vec![Cell {
+                turn: self.turn,
+                parent: false,
                 step: self.count,
                 address: global(self.program.story().layout(), variable).into(),
                 size: 2,
@@ -250,6 +259,35 @@ impl Trace<'_> {
 
     /// What the value of the instruction that just ran comes from.
     fn result(&mut self, op: Op) -> Cells {
+        if self.exact {
+            return match op {
+                Op::Store | Op::Load | Op::Push | Op::Ret => {
+                    self.given.last().cloned().unwrap_or_default()
+                }
+                Op::Loadw | Op::GetProp => self
+                    .read
+                    .as_ref()
+                    .filter(|read| read.size == 2)
+                    .and_then(|read| {
+                        self.words
+                            .get(&read.address)
+                            .filter(|cell| cell.value == read.value)
+                    })
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+                Op::GetParent => self.given[0]
+                    .iter()
+                    .filter(|cell| !cell.parent)
+                    .cloned()
+                    .map(|mut cell| {
+                        cell.parent = true;
+                        cell
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        }
         let mut all = Vec::new();
         if matches!(op, Op::Loadb | Op::Loadw | Op::GetProp) {
             join(&mut all, self.read.as_slice());
@@ -316,6 +354,10 @@ impl Observer for Trace<'_> {
             };
             self.given.push(cells);
         }
+        if self.exact {
+            self.count += 1;
+            return pc != self.goal;
+        }
         if pc == self.goal && insn.op == Op::Loadw {
             self.found = self.given[1].clone();
             return false;
@@ -326,12 +368,37 @@ impl Observer for Trace<'_> {
 
     fn read(&mut self, _: u32, address: u32, size: u8, value: u16) {
         self.read = Some(Cell {
+            turn: self.turn,
+            parent: false,
             step: self.count.saturating_sub(1),
             address,
             size,
             value,
             hints: Vec::new(),
         });
+    }
+
+    fn write(&mut self, _: u32, address: u32, size: u8, _: u16, new: u16) {
+        if !self.exact {
+            return;
+        }
+        for at in address.saturating_sub(1)..address + u32::from(size) {
+            self.words.remove(&at);
+        }
+        if size == 2
+            && matches!(self.now.map(|i| i.op), Some(Op::Storew | Op::PutProp))
+            && let Some([cell]) = self.given.get(2).map(Vec::as_slice)
+            && !cell.parent
+            && cell.value == new
+        {
+            self.words.insert(address, cell.clone());
+        }
+    }
+
+    fn reset(&mut self, _: u32) {
+        self.words.clear();
+        self.frames.clear();
+        self.now = None;
     }
 
     fn call(&mut self, _: u32, _: u32, arguments: &[u16]) {
@@ -356,6 +423,9 @@ impl Observer for Trace<'_> {
     }
 
     fn branch(&mut self, pc: u32, _: bool) {
+        if self.exact {
+            return;
+        }
         let Some(insn) = self.now else { return };
         let mut test = Vec::new();
         if insn.op == Op::TestAttr {
@@ -495,8 +565,12 @@ impl Explorer<'_> {
         if given.is_err() {
             return false;
         }
-        let (now, mut step) = (turn.way.inputs.len(), 0);
-        for change in turn.way.changes.iter().filter(|c| c.turn == now) {
+        Self::apply(machine, observer, &turn.way, turn.way.inputs.len())
+    }
+
+    fn apply<O: Observer>(machine: &mut Machine, observer: &mut O, way: &Way, now: usize) -> bool {
+        let mut step = 0;
+        for change in way.changes.iter().filter(|c| c.turn == now) {
             if machine.run(observer, change.step - step) != Stop::Budget
                 || machine.poke(change.address, &change.new).is_err()
             {
@@ -524,18 +598,17 @@ impl Explorer<'_> {
         })
     }
 
-    /// Memory sources of the requested operand after the last change in the turn.
-    fn cells(&self, machine: &mut Machine, turn: &Turn, goal: u32, directed: bool) -> Cells {
-        if machine.restore(&turn.from).is_err() {
-            return Vec::new();
-        }
+    fn trace(&self, machine: &Machine, goal: u32) -> Trace<'_> {
         let shadow = |frame: crate::Frame| Shadow {
             locals: vec![Vec::new(); frame.locals.len()],
             stack: vec![Vec::new(); frame.stack.len()],
             store: frame.store,
             test: Vec::new(),
         };
-        let mut trace = Trace {
+        Trace {
+            exact: false,
+            turn: 0,
+            words: BTreeMap::new(),
             program: self.program,
             goal,
             count: 0,
@@ -544,7 +617,15 @@ impl Explorer<'_> {
             given: Vec::new(),
             read: None,
             found: Vec::new(),
-        };
+        }
+    }
+
+    /// Memory sources of the requested operand after the last change in the turn.
+    fn cells(&self, machine: &mut Machine, turn: &Turn, goal: u32, directed: bool) -> Cells {
+        if machine.restore(&turn.from).is_err() {
+            return Vec::new();
+        }
+        let mut trace = self.trace(machine, goal);
         if self.enter(machine, turn, &mut trace) {
             machine.run(&mut trace, self.plan.budget);
         }
