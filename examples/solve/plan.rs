@@ -193,7 +193,8 @@ pub(super) fn solve<'a>(
     opts: &Options,
 ) -> Result<Vec<Step<'a>>> {
     let rules: Vec<_> = table.iter().collect();
-    let mut out = BufWriter::new(fs::File::create(&opts.query)?);
+    let query = opts.query.as_ref().ok_or("missing --query")?;
+    let mut out = BufWriter::new(fs::File::create(query)?);
     generate(
         &mut out,
         &initial.memory(),
@@ -208,7 +209,7 @@ pub(super) fn solve<'a>(
         opts.turns,
         table.keys().map(|r| r.gain).max()
     );
-    let run = Command::new("z3").arg("-smt2").arg(&opts.query).output()?;
+    let run = Command::new("z3").arg("-smt2").arg(query).output()?;
     let answers = String::from_utf8(run.stdout)?;
     let mut lines = answers.lines();
     match lines.next() {

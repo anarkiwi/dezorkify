@@ -1,4 +1,7 @@
 //! Compile observed VM turns into a bounded symbolic planning problem.
+mod backward;
+#[cfg(test)]
+mod backward_tests;
 mod grammar;
 mod plan;
 #[cfg(test)]
@@ -24,15 +27,18 @@ struct Options {
     /// Minimum signed V3 status score.
     #[arg(long)]
     score: i16,
+    /// Trace prerequisites for an exact score assignment and emit JSON.
+    #[arg(long, conflicts_with_all=["turns","states","query"])]
+    backward: bool,
     /// Maximum commands in the model.
-    #[arg(long)]
+    #[arg(long, default_value_t = 0)]
     turns: usize,
     /// Maximum prompt states to expand. Omit for worklist exhaustion.
     #[arg(long)]
     states: Option<usize>,
     /// Write the standalone SMT-LIB query.
-    #[arg(long)]
-    query: PathBuf,
+    #[arg(long, required_unless_present = "backward")]
+    query: Option<PathBuf>,
     #[arg(long, default_value_t = 1_000_000)]
     budget: u64,
     #[arg(long, default_value_t = 1)]
@@ -226,21 +232,23 @@ fn sample(
     Some((world.observe(before, m, &reads, end)?, reads))
 }
 
+fn edges(opts: &Options, sha256: &str) -> Result<BTreeSet<(u32, u32)>> {
+    let Some(path) = &opts.coverage else {
+        return Ok(BTreeSet::new());
+    };
+    let data: Coverage = serde_json::from_slice(&fs::read(path)?)?;
+    if data.sha256 != sha256 {
+        return Err("coverage hash mismatch".into());
+    }
+    Ok(data.edges)
+}
 fn collect(
     m: &mut Machine,
     grammar: &grammar::Grammar,
     world: &World,
     opts: &Options,
 ) -> Result<BTreeMap<Rule, String>> {
-    let mut remaining = if let Some(path) = &opts.coverage {
-        let data: Coverage = serde_json::from_slice(&fs::read(path)?)?;
-        if data.sha256 != grammar.sha256 {
-            return Err("coverage hash mismatch".into());
-        }
-        data.edges
-    } else {
-        BTreeSet::new()
-    };
+    let mut remaining = edges(opts, &grammar.sha256)?;
     let mut edges = VecDeque::new();
     let initial = m.snapshot();
     let mut queue = VecDeque::from([(initial.clone(), Path::new())]);
@@ -419,7 +427,16 @@ fn solve(opts: &Options) -> Result<Vec<Input>> {
         .collect())
 }
 fn main() -> Result<()> {
-    for input in solve(&Options::parse())? {
+    let opts = Options::parse();
+    if opts.backward {
+        let story = Story::new(fs::read(&opts.story)?)?;
+        let ir = serde_json::from_slice(&fs::read(&opts.ir)?)?;
+        let observed = edges(&opts, &story.sha256())?;
+        let report = backward::analyze(&story, &ir, &observed, opts.score)?;
+        serde_json::to_writer(std::io::stdout().lock(), &report)?;
+        return Ok(());
+    }
+    for input in solve(&opts)? {
         println!("{}", serde_json::to_string(&input)?)
     }
     Ok(())
