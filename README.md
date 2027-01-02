@@ -94,6 +94,8 @@ cargo test --release -- --include-ignored
 pytest -n auto --dist=worksteal
 ```
 
+Local tests keep ZILF builds of fixtures under `.cache/zilf`. Set `DEZORKIFY_ZILF_CACHE` to another directory, or to an empty string to compile every time.
+
 `docker build --target test .` builds the plugin and runs the regular tests. `docker build --target mlir .` runs the checks of the plugin.
 
 ## License
