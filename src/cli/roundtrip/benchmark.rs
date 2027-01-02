@@ -1,4 +1,4 @@
-//! Title-level outcomes for automatic recovery.
+//! Title-level outcomes of the supplied builds.
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -11,17 +11,6 @@ pub(super) fn compiler(header: &[u8]) -> String {
         b"ZAPF" => "ZAPF".into(),
         _ => "unknown".into(),
     }
-}
-
-pub(super) fn errors(log: &str) -> BTreeMap<&str, usize> {
-    let mut counts = BTreeMap::new();
-    for code in log
-        .lines()
-        .filter_map(|line| line.strip_prefix("[error ")?.split_once(']').map(|p| p.0))
-    {
-        *counts.entry(code).or_default() += 1;
-    }
-    counts
 }
 
 pub(super) fn exact(game: &Value) -> bool {
@@ -69,7 +58,6 @@ fn divergence(run: &Value) -> Option<&'static str> {
 #[derive(Default, Serialize)]
 struct Totals {
     games: usize,
-    emitted: usize,
     built: usize,
     exact: usize,
 }
@@ -78,7 +66,6 @@ pub(super) fn report(games: &Value, baseline: &Value) -> Value {
     let mut total = Totals::default();
     let mut versions = BTreeMap::<String, Totals>::new();
     let mut compilers = BTreeMap::<&str, Totals>::new();
-    let mut diagnostics = BTreeMap::<&str, usize>::new();
     let mut causes = BTreeMap::<_, usize>::new();
     let mut gained = vec![];
     let mut lost = vec![];
@@ -95,14 +82,8 @@ pub(super) fn report(games: &Value, baseline: &Value) -> Value {
             compilers.entry(compiler).or_default(),
         ] {
             counts.games += 1;
-            counts.emitted += usize::from(r["routines"].is_number());
             counts.built += usize::from(r["built"] == true);
             counts.exact += usize::from(success);
-        }
-        if let Some(errors) = r["diagnostics"].as_object() {
-            for code in errors.keys() {
-                *diagnostics.entry(code).or_default() += 1;
-            }
         }
         if let Some(runs) = r["runs"].as_object() {
             for cause in runs.values().filter_map(divergence) {
@@ -117,7 +98,7 @@ pub(super) fn report(games: &Value, baseline: &Value) -> Value {
             }
         }
     }
-    json!({"total":total,"versions":versions,"compilers":compilers,"diagnostics":diagnostics,
+    json!({"total":total,"versions":versions,"compilers":compilers,
         "first_divergence":causes,"gained":gained,"lost":lost})
 }
 
@@ -127,20 +108,21 @@ mod tests {
 
     #[test]
     fn title_requires_all_runs_and_state() {
-        let good = json!({"replays":1,"version":5,"compiler":"Inform 6.32","recovered":{"built":true,"routines":3,"runs":{"a":{"pass":true,"objects":{"mismatches":[]}}}}});
+        let good = json!({"replays":1,"version":5,"compiler":"Inform 6.32","recovered":{"built":true,"runs":{"a":{"pass":true,"objects":{"mismatches":[]}}}}});
         let mut bad = good.clone();
         bad["recovered"]["runs"]["a"]["objects"]["mismatches"] = json!([1]);
         let mut partial = good.clone();
         partial["replays"] = json!(2);
         assert!(!exact(&partial));
         let old = json!({"a":good,"b":bad});
-        let new = json!({"a":bad,"b":good,"c":{"recovered":{"diagnostics":errors("[error MDL0440] twice\n[error MDL0440] more")}}});
+        let new = json!({"a":bad,"b":good,"c":{"recovered":{"built":false}}});
         let result = report(&new, &old);
         assert_eq!(result["gained"], json!(["b"]));
         assert_eq!(result["lost"], json!(["a"]));
         assert_eq!(result["versions"]["5"]["exact"], 1);
         assert_eq!(result["first_divergence"]["object_state"], 1);
-        assert_eq!(result["diagnostics"]["MDL0440"], 1);
+        assert_eq!(result["total"]["games"], 3);
+        assert_eq!(result["total"]["built"], 2);
     }
 
     #[test]

@@ -33,13 +33,7 @@ public:
     return found ? found : value;
   }
 
-  /// Bit i admits operand i as an equivalent expression for the result.
-  unsigned alternatives(mlir::Operation *op) const {
-    return choices.lookup(op);
-  }
-
 private:
-  llvm::DenseMap<mlir::Operation *, unsigned> choices;
   llvm::DenseMap<mlir::Value, mlir::Value> firsts;
 };
 

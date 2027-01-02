@@ -11,8 +11,6 @@ mod make;
 mod play;
 #[path = "mlir/recovery.rs"]
 mod recovery;
-#[path = "mlir/relocation.rs"]
-mod relocation;
 #[path = "mlir/roles.rs"]
 mod roles;
 #[path = "common/shadow.rs"]

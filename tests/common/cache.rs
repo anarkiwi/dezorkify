@@ -1,4 +1,4 @@
-//! Successful ZILF builds in a private, content-addressed directory.
+//! Successful ZILF builds of test fixtures in a private, content-addressed directory.
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -11,7 +11,7 @@ use std::{
 
 type Files = BTreeMap<String, [u8; 32]>;
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -49,14 +49,14 @@ fn files(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 /// The lock covers lookup, compilation and publication, including across test processes.
-pub(crate) struct Entry {
+pub struct Entry {
     _lock: File,
     root: PathBuf,
     before: Vec<String>,
 }
 
 impl Entry {
-    pub(crate) fn open(dir: &Path, args: &[&str], input: impl Fn(&str) -> bool) -> Option<Self> {
+    pub fn open(dir: &Path, args: &[&str], input: impl Fn(&str) -> bool) -> Option<Self> {
         let root = env::var_os("DEZORKIFY_ZILF_CACHE").unwrap_or_else(|| ".cache/zilf".into());
         if root.is_empty() {
             return None;
@@ -83,7 +83,7 @@ impl Entry {
         })
     }
 
-    pub(crate) fn restore(&self, dir: &Path) -> io::Result<bool> {
+    pub fn restore(&self, dir: &Path) -> io::Result<bool> {
         let entry = self.root.join("build");
         let Ok(data) = fs::read(entry.join("manifest")) else {
             return Ok(false);
@@ -107,7 +107,7 @@ impl Entry {
         Ok(true)
     }
 
-    pub(crate) fn save(self, dir: &Path) -> io::Result<()> {
+    pub fn save(self, dir: &Path) -> io::Result<()> {
         let temp = tempfile::tempdir_in(&self.root)?;
         let artifacts = temp.path().join("outputs");
         fs::create_dir(&artifacts)?;

@@ -1,5 +1,5 @@
 //! What the analysis of p-code found, read from its file (docs/facts.md).
-use crate::{Disassembly, Op, Story, pcode};
+use crate::Story;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value as Json, from_slice};
 use std::{
@@ -254,23 +254,6 @@ struct Routine {
     address: Option<u32>,
     /// The address of each instruction, and the facts of its operations.
     code: Vec<Vec<u32>>,
-    #[serde(default)]
-    flow: Vec<Vec<u32>>,
-    arity: Option<usize>,
-    #[serde(default)]
-    checked: usize,
-    #[serde(default)]
-    irreducible: bool,
-    #[serde(default)]
-    frame: Vec<FrameSite>,
-    #[serde(default)]
-    string_bounds: Vec<[u32; 3]>,
-    #[serde(default)]
-    checked_loads: Vec<[u32; 3]>,
-    #[serde(default)]
-    selects: Vec<[u32; 4]>,
-    #[serde(default)]
-    load_bases: Vec<u32>,
     #[serde(flatten)]
     others: Others,
 }
@@ -341,12 +324,6 @@ pub struct Initializer {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Callback {
-    pub sites: Vec<(u32, usize, u16)>,
-    pub witnesses: Vec<u16>,
-}
-
-#[derive(Deserialize)]
 struct File {
     #[serde(rename = "version")]
     _version: [u32; 2],
@@ -362,10 +339,6 @@ struct File {
     routines: Vec<Routine>,
     #[serde(default)]
     roles: Vec<Initializer>,
-    #[serde(default)]
-    callbacks: Vec<Callback>,
-    #[serde(default)]
-    types: Vec<(String, u32, i32, u8)>,
     #[serde(default)]
     globals: Globals,
     #[serde(flatten)]
@@ -397,40 +370,11 @@ pub struct About {
     pub unknown: Vec<String>,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct FrameSite {
-    pc: u32,
-    pub live: u16,
-    pub ordered: bool,
-    pub unused_result: bool,
-    pub pops: usize,
-    pub alternatives: u8,
-    pub inputs: Vec<u32>,
-    pub required: bool,
-    pub explicit_stack: bool,
-    pub users: Vec<u32>,
-}
-
-pub(crate) struct Frame {
-    pub checked: usize,
-    pub irreducible: bool,
-    pub sites: BTreeMap<u32, FrameSite>,
-    pub checked_loads: Vec<[u32; 3]>,
-    pub selects: Vec<[u32; 4]>,
-    pub load_bases: Vec<u32>,
-}
-
 /// The facts of a story.
 pub struct Facts {
     pub about: About,
     /// Instruction ranges in file order for routines with operations.
     pub(crate) routines: BTreeMap<Option<u32>, Range<usize>>,
-    pub(crate) callbacks: Vec<Callback>,
-    pub(crate) types: Vec<(String, u32, i32, u8)>,
-    pub(crate) flow: BTreeMap<Option<u32>, Vec<Vec<u32>>>,
-    pub(crate) frames: BTreeMap<Option<u32>, Frame>,
-    pub(crate) string_bounds: Vec<[u32; 3]>,
-    pub(crate) arities: BTreeMap<u32, usize>,
     roles: Vec<Initializer>,
     values: Vec<Value>,
     needs: Vec<Arc<Needs>>,
@@ -550,74 +494,7 @@ impl Facts {
 
         let (mut places, mut operations) = (Vec::new(), Vec::new());
         let mut routines = BTreeMap::new();
-        let mut flow = BTreeMap::new();
-        let mut arities = BTreeMap::new();
-        let mut frames = BTreeMap::new();
-        let mut string_bounds = Vec::new();
-        for Routine {
-            address,
-            code,
-            flow: rows,
-            arity,
-            checked,
-            irreducible,
-            frame,
-            string_bounds: bounds,
-            checked_loads,
-            selects,
-            load_bases,
-            ..
-        } in file.routines
-        {
-            if !rows.is_empty() {
-                check(rows.iter().all(|row| (2..=4).contains(&row.len())), || {
-                    "invalid source control flow".into()
-                })?;
-                if version >= [1, 4] {
-                    let count = frame.len();
-                    let sites: BTreeMap<_, _> =
-                        frame.into_iter().map(|site| (site.pc, site)).collect();
-                    check(
-                        checked <= 7
-                            && count == sites.len()
-                            && sites.len() == rows.len()
-                            && selects.iter().all(|row| {
-                                row.iter().all(|pc| sites.contains_key(pc))
-                                    && row[1] < row[2].min(row[3])
-                                    && row[2].max(row[3]) < row[0]
-                            })
-                            && checked_loads
-                                .iter()
-                                .all(|[pc, _, width]| sites.contains_key(pc) && *width <= 2)
-                            && sites.iter().all(|(pc, s)| {
-                                s.alternatives <= 3
-                                    && s.pops <= 9
-                                    && s.inputs.len() <= s.pops
-                                    && s.inputs.iter().all(|p| p < pc && sites.contains_key(p))
-                            })
-                            && rows.iter().all(|row| sites.contains_key(&row[0]))
-                            && bounds.iter().all(|b| sites.contains_key(&b[0])),
-                        || "invalid MLIR source frame".into(),
-                    )?;
-                    frames.insert(
-                        address,
-                        Frame {
-                            checked,
-                            irreducible,
-                            sites,
-                            checked_loads,
-                            selects,
-                            load_bases,
-                        },
-                    );
-                    string_bounds.extend(bounds);
-                }
-                flow.insert(address, rows);
-            }
-            if let (Some(target), Some(count)) = (address, arity) {
-                check(count <= 7, || "invalid direct call arity".into())?;
-                arities.insert(target, count);
-            }
+        for Routine { address, code, .. } in file.routines {
             let name = || address.map_or("the start".into(), |a| format!("routine {a:x}"));
             let range = places.len()..places.len() + code.len();
             check(routines.insert(address, range).is_none(), || {
@@ -699,13 +576,7 @@ impl Facts {
         )?;
         let facts = Facts {
             about,
-            callbacks: file.callbacks,
-            types: file.types,
             routines,
-            flow,
-            frames,
-            string_bounds,
-            arities,
             roles,
             values,
             needs,
@@ -746,88 +617,6 @@ impl Facts {
 
     pub(crate) fn roots(&self) -> Vec<u32> {
         self.routines.keys().flatten().copied().collect()
-    }
-
-    /// A dispatch without a basis rests on the assumptions of the whole solve.
-    pub(crate) fn proven(&self, needs: Option<&Needs>) -> bool {
-        if !self.about.unknown.is_empty() || !self.about.options.open.is_empty() {
-            return false;
-        }
-        let assumptions = match needs {
-            Some(n) if n.proven && n.others.is_empty() => &n.assumptions,
-            Some(_) => return false,
-            None => &self.about.assumes,
-        };
-        assumptions
-            .iter()
-            .all(|a| matches!(a.as_str(), "LEGAL" | "FOUND"))
-    }
-
-    /// Check the lift backing each initializer and return the extra parameter
-    /// slots required by proven indirect calls. Shared tails belong to every
-    /// routine that can reach them.
-    pub(crate) fn checked_arities(
-        &self,
-        found: &Disassembly,
-    ) -> Result<BTreeMap<u32, usize>, String> {
-        let routines: BTreeMap<_, _> = found.routines.iter().map(|r| (r.address, r)).collect();
-        if self.about.dezorkify != env!("CARGO_PKG_VERSION")
-            || self.about.story.sha256 != found.sha256
-            || routines.keys().ne(self.routines.keys())
-        {
-            return Err("facts do not match this lift".into());
-        }
-        let code = pcode::instructions(found);
-        if routines.keys().ne(self.flow.keys()) {
-            return Err("missing MLIR instruction graph".into());
-        }
-        let instruction = |routine: Option<u32>, pc| {
-            let places = &self.places[self.routines.get(&routine)?.clone()];
-            places.binary_search_by_key(&pc, |p| p.pc).ok()?;
-            code.get(&pc)
-        };
-        for src in self.roles.iter().flat_map(|init| &init.sources) {
-            if !matches!(
-                (
-                    src.name.as_str(),
-                    instruction(src.routine, src.pc).map(|i| i.op)
-                ),
-                (
-                    "z.loadw",
-                    Some(Op::Loadw | Op::Pull | Op::PushStack | Op::PopStack)
-                ) | ("z.prop", Some(Op::GetProp))
-                    | ("z.get", Some(_))
-            ) {
-                return Err(format!("invalid role source at {:x}", src.pc));
-            }
-        }
-        let mut arity = BTreeMap::<u32, usize>::new();
-        for op in self
-            .operations()
-            .filter(|op| op.name() == "z.dispatch" && !op.never())
-        {
-            let Some(targets) = op.targets().filter(|_| self.proven(op.needs())) else {
-                continue;
-            };
-            let Some(call) = instruction(op.routine, op.pc) else {
-                return Err(format!("invalid dispatch at {:x}", op.pc));
-            };
-            // Timed input dispatches its interrupt routine without arguments.
-            if call.routine_place() != Some(0) {
-                continue;
-            }
-            let arguments = call.operands().len().saturating_sub(1);
-            for &target in targets {
-                if let Some(routine) = routines.get(&Some(target))
-                    && routine.entry != found.initial_pc
-                    && arguments > routine.locals.len()
-                {
-                    let count = arity.entry(target).or_default();
-                    *count = (*count).max(arguments);
-                }
-            }
-        }
-        Ok(arity)
     }
 
     /// Original words with their use sites and optional assumption basis.

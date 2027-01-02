@@ -94,5 +94,6 @@ fn compare_external() {
             .success()
     );
     assert_eq!(report("missing")["summary"]["recovered"]["total"], 4);
-    assert!(!run("quality", &["--quality-only"]).status.success());
+    assert!(!run("again", &["--seeds", "1,1"]).status.success());
+    assert!(!dir.join("again").exists());
 }

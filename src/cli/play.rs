@@ -122,7 +122,7 @@ pub struct Explore {
     /// Explore data-dependent control flow and replay the witnesses as JSON.
     #[arg(long, requires = "references", conflicts_with = "inputs")]
     saturate: bool,
-    /// Seek a VM call at every unresolved call PC in this story's ZIL IR.
+    /// Seek a VM call at every unresolved call PC in a file of instruction origins and guards.
     #[arg(long, value_name = "IR")]
     references: Option<PathBuf>,
     pub story: PathBuf,

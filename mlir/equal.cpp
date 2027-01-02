@@ -83,16 +83,6 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
   // The operation, its attributes, its operands and the version that it reads.
   using Key = std::pair<uintptr_t, SmallVector<const void *, 5>>;
   std::map<Key, Value> known;
-  // Keep expression equalities separate from the solver's memory versions.
-  // These identities only remove operators. SSA dominance order closes each
-  // class before its users, with block arguments as opaque leaves.
-  DenseMap<Value, Value> roots;
-  auto root = [&](Value value) {
-    auto leader = first(value);
-    auto representative = roots.lookup(leader);
-    return representative ? representative : leader;
-  };
-  bool source = body.getParentOp()->hasAttr("z.source");
   SmallVector<MemoryVersion> versions{{nullptr, nullptr, 0}};
   DenseMap<Block *, unsigned> exits;
   SmallVector<std::pair<Operation *, unsigned>> reads;
@@ -134,27 +124,6 @@ void Equals::add(Region &body, DominanceInfo &dominance) {
         firsts[value] = earlier;
       else
         earlier = value;
-      if (!source || !value.getType().isInteger(16) ||
-          !isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
-               arith::OrIOp>(op))
-        continue;
-      unsigned mask = 0;
-      auto left = root(op.getOperand(0)), right = root(op.getOperand(1));
-      if (left == right && isa<arith::AndIOp, arith::OrIOp>(op))
-        mask = 3;
-      auto neutral = arith::getNeutralElement(&op);
-      for (unsigned i : {0u, 1u}) {
-        auto c = op.getOperand(i).getDefiningOp<arith::ConstantIntOp>();
-        if (!c || c.getLoc() != op.getLoc() || !c->hasAttr("z.operand"))
-          continue;
-        if (isa<arith::SubIOp>(op) ? i == 1 && c.value() == 0
-                                   : neutral && c.getValue() == *neutral)
-          mask |= 1u << (1 - i);
-      }
-      if (mask) {
-        choices[&op] = mask;
-        roots[value] = mask & 1 ? left : right;
-      }
     }
     exits[block] = version;
     if (!body.hasOneBlock())

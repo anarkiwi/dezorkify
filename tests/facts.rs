@@ -476,36 +476,12 @@ fn an_origin_uses_the_operation_order_of_its_own_routine() {
 }
 
 #[test]
-fn source_frames_bind_inputs_to_earlier_producers() {
-    let mut file = with("/version", json!([1, 4]));
-    let r = &mut file["routines"][0];
-    r["flow"] = json!([[100, 100, 101], [101, 100]]);
-    r["frame"] = json!([
-        [100, 0, false, false, 0, 0, [], false, false, []],
-        [101, 0, true, false, 1, 0, [100], false, false, []]
-    ]);
-    read(&file).unwrap();
-    for (field, value) in [
-        ("checked", json!(8)),
-        ("checked_loads", json!([[100, 128, 3]])),
-        (
-            "frame",
-            json!([
-                [100, 0, false, false, 0, 0, [], false, false, []],
-                [101, 0, true, false, 1, 0, [101], false, false, []]
-            ]),
-        ),
-        (
-            "frame",
-            json!([
-                [100, 0, false, false, 0, 0, [], false, false, []],
-                [100, 0, true, false, 0, 0, [], false, false, []]
-            ]),
-        ),
-    ] {
-        let mut invalid = file.clone();
-        invalid["routines"][0][field] = value;
-        assert!(matches!(read(&invalid), Err(FactsError::Damaged(_))));
+fn rows_of_an_instruction_graph_have_no_place() {
+    for minor in [2, 4, 5] {
+        let mut file = with("/version", json!([1, minor]));
+        read(&file).unwrap();
+        file["routines"][0]["flow"] = json!([[100, 100, 101], [101, 100]]);
+        assert!(matches!(read(&file), Err(FactsError::Damaged(_))));
     }
 }
 

@@ -20,7 +20,6 @@ struct Solution {
       std::tuple<llvm::SmallVector<std::string>, llvm::SmallVector<unsigned>,
                  bool, bool, bool, bool, std::string>;
   Key key;
-  llvm::DenseSet<unsigned> packedRoutines;
   Accesses memory;
 
   /// Only a complete dispatch has a targets list, possibly empty.

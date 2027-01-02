@@ -50,13 +50,3 @@ pub fn interpret(story: &Story, facts: &Facts) -> Result<Idioms, Error> {
         grammar,
     })
 }
-
-/// Interpret exit readers against the disassembly used for emission.
-pub(crate) fn exit_evidence(
-    story: &Story,
-    found: &crate::Disassembly,
-    facts: &Facts,
-) -> Result<Exits, Error> {
-    let whole = whole::Whole::new(story, found, facts);
-    exits::find(&whole, &words::Words::new(&whole)?)
-}

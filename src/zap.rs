@@ -1,5 +1,6 @@
 //! A story of version 3 as assembly for ZAPF, the assembler of ZILF (docs/zap.md).
 pub(crate) mod names;
+mod region;
 mod shown;
 pub(crate) mod trace;
 
@@ -236,7 +237,7 @@ impl<'a> Writer<'a> {
             !routine.code.is_empty()
                 && (routine.basis == Basis::Decoded || kinds.all(|kind| *kind == Kind::Data))
         };
-        let code = if packed && let Ok(range) = crate::zil::packed_code(story, found) {
+        let code = if packed && let Some(range) = region::packed_code(story, found) {
             &found.routines[range]
         } else {
             &found.routines[..]

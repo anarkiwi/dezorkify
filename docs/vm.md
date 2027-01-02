@@ -269,7 +269,7 @@ Use `--coverage=FILE` to create a JSON report for the entire replay, including s
 
 Use `--diff --baseline` to include the first stop as move zero with `input: null`, an empty change list, and the initial values of all `state` fields. The `baseline` object includes the entire story file in `story` and its decoded `info` report. At the first stop, `dynamic` gives the live dynamic bytes, `globals` gives variables 16 through 255 in order and `objects` gives each live object by ID starting at 1, with null for unreadable entries. Apply subsequent changes to `dynamic`. Keep these files private since they contain the story.
 
-Use `--diff --trace` to include the baseline and an `execution` object on every row. `covered` lists PCs first visited during this interval in execution order. Compare the union with instruction PCs in the recovery IR to find unvisited code. `events` records ordered [observer](#observers) events. Each object has a single key.
+Use `--diff --trace` to include the baseline and an `execution` object on every row. `covered` lists PCs first visited during this interval in execution order. Compare the union with the instruction PCs of the disassembly to find unvisited code. `events` records ordered [observer](#observers) events. Each object has a single key.
 
 | Key | Value |
 | --- | --- |
@@ -296,7 +296,20 @@ Completing pending input can generate events before the next `step`. A write fol
 dezorkify explore STORY --references ir.json --json
 ```
 
-Supply the ZIL IR for the same story. The command checks its SHA-256 and counts distinct PCs with null `call.targets`. Empty target lists are excluded. It reads instruction origins, guards and call edges. Labels and the exit, syntax and dispatch annotations are unnecessary. No solution inputs are needed.
+Supply a JSON file of instruction origins, guards and call edges for the same story. dezorkify reads this file and has no command that writes one. The command checks its SHA-256 and counts distinct PCs with null `call.targets`. Empty target lists are excluded. No solution inputs are needed.
+
+```json
+{"story":{"sha256":"<story digest>"},
+ "routines":[{"id":2112,"instructions":[
+  {"pc":2120,"call":{"targets":null},"origins":[[{"result":2116}],[{"constant":0}]],
+   "guards":[{"pc":2113,"when":true}]},
+  {"pc":2116,"origins":[[{"variable":16}],[{"cell":2117}]]}]}]}
+```
+
+* `routines[].id` is the address of a routine, and `instructions[].pc` that of an instruction in it. Other attributes are ignored.
+* `call.targets` is null for a call whose targets are not known, and otherwise lists the addresses of the routines that it can call.
+* `origins` has one list for each encoded operand, in order: the candidates that reach it within the routine. Each is a `constant`, a `variable` number, the `result` of the instruction at a PC or the `cell` at a byte address. A list that is empty or has several candidates is unknown.
+* `guards` lists branch outcomes that every path from the routine entry to the instruction has. `when` is the outcome of the predicate, also where the branch jumps on false.
 
 Use `--rounds 0` for ordinary play alone. For directed exploration, install the Z3 command-line solver on `PATH` (Debian package `z3`). The search uses the following constraints.
 
@@ -322,7 +335,7 @@ The JSON report separates five kinds of evidence.
 * `candidates` and `candidate_edges`. These describe initial property and constant table candidates and the number observed at the corresponding PCs. A candidate may be infeasible or change during play.
 * `property_scans`. Per call PC, count initial fields compatible with the selector and supported length guards. A field can be too short for the word, null, outside the story after unpacking, absent from the IR routine list, or accepted. A variable word index counts each complete candidate word separately. Several fields or words can name one routine. A variable selector admits all field numbers. An empty candidate set leaves possible later writes open.
 * `guard_sides`. The counts refer to distinct required branch outcomes on the paths to each site, including alternative callers. Coverage counts outcomes retained for further branch exploration.
-* `resolution` remains open. A forced state may be impossible during ordinary play. Full site coverage cannot exclude additional targets. The results are evidence for analysis and leave the input IR intact.
+* `resolution` remains open. A forced state may be impossible during ordinary play. Full site coverage cannot exclude additional targets. The results are evidence for analysis and leave the input file intact.
 
 ### Compare exploration with a transcript
 
@@ -331,15 +344,11 @@ dezorkify explore STORY --references ir.json --saturate --budget 5000 > coverage
 cargo run --example coverage-subset -- STORY coverage.json transcript.inputs
 ```
 
-The first command needs only the story and its static IR. It rejects `--inputs`. The worklist starts at VM startup, uses individual dictionary words or keys at the first prompt and reuses inputs observed to reach dispatch readers after new handler writes. It tries alternative predicate operands, object attributes and parent relations, property receivers and selectors, and table indices. The VM executes the branches and calls. The search memoizes instruction addresses with extra context for live record targets, table comparisons, updated properties and calls whose return point has yet to execute. Exhausting this worklist can still leave reachable paths uncovered.
+The first command needs only the story and the file of origins and guards. It rejects `--inputs`. The worklist starts at VM startup, uses individual dictionary words or keys at the first prompt and reuses inputs observed to reach dispatch readers after new handler writes. It tries alternative predicate operands, object attributes and parent relations, property receivers and selectors, and table indices. The VM executes the branches and calls. The search memoizes instruction addresses with extra context for live record targets, table comparisons, updated properties and calls whose return point has yet to execute. Exhausting this worklist can still leave reachable paths uncovered.
 
 Each witness starts with the report seed. An `Input` action runs to a prompt and supplies input. A `Set` or `Object` action runs to an absolute instruction count and checks the PC. `Set` checks the old value and replaces a global, local or stack top. `Object` updates an attribute or moves an object in the tree. The budget limits each prompt run and the suffix after the last action. The report includes the union of instruction PCs excluding a first visit that faults, branch outcomes and call edges. It counts witnesses ending in faults or budget stops separately, retaining events up to the stop. The explorer replays all retained paths from startup and requires the same union before writing JSON.
 
 The second command checks the story hash and runs a separate transcript with one JSON input per line. It reports the final score and stop, then fails if any observed PC, branch outcome, call edge, callee or edge at an initially open site is missing. Verify the expected ending separately. The comparison checks sets across synthetic paths, without requiring a single witness to reproduce the order of events.
-
-### Score planning
-
-[Invisisolver](https://github.com/anarkiwi/invisisolver) consumes the recovered IR for transition analysis, replay checks and bounded score planning.
 
 ## Checks
 
