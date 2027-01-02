@@ -1,6 +1,6 @@
 # Story decoder
 
-Specification of the parser, decoder and disassembler for Z-machine story files of versions 3 to 8. The reference is the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html), cited below as S.
+Specification of the parser, decoder and disassembler for Z-machine story files of versions 1 to 8. The reference is the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html), cited below as S.
 
 ## Provenance
 
@@ -22,6 +22,8 @@ impl Story {
     pub fn layout(&self) -> &Layout;
     pub fn decode(&self, pc: u32) -> Result<Insn, Error>;
     pub fn text(&self, address: u32) -> Result<(String, u32), Error>; // the text and the address after it
+    pub fn words(&self, address: u32) -> Result<Vec<u16>, Error>;     // the same text as the file has it
+    pub fn abbreviations(&self) -> Vec<Result<String, Error>>;        // one for each entry of the table
     pub fn objects(&self) -> Result<Vec<Object>, Error>;
     pub fn dictionary(&self) -> Result<Vec<Word>, Error>;
 }
@@ -69,11 +71,11 @@ pub struct Error { pub address: u32, pub kind: ErrorKind }   // std::error::Erro
 ## Rules
 
 1. One table holds the opcodes: the versions that have each, its name, and whether it stores, branches or has inline text. It is `zmachine::OPCODES` of [retrochipmap](https://github.com/anarkiwi/retrochipmap), which also has the header's addresses, the sizes of object entries and dictionary words, the alphabets and the default Unicode table. Nothing else in the crate tests for an opcode's version. The version tests for addresses, object entries and text live in `Layout` or beside the table that they read.
-2. Names are those of the Inform column in S 14, for the version of the story: `call` in version 3 and `call_vs` from 4, `sread` to version 4 and `aread` from 5, `not` for both encodings, `pop` to version 4 and `catch` from 5.
+2. Names are those of the Inform column in S 14, for the version of the story: `call` to version 3 and `call_vs` from 4, `sread` to version 4 and `aread` from 5, `not` for both encodings, `pop` to version 4 and `catch` from 5.
 3. An opcode that the version does not have is an error. S 14.2.1 lets an interpreter ignore extended opcodes from 29. The decoder accepts 29 in version 6 only and rejects the other undefined ones. In version 4 it recognizes the operandless EXT 21 emitted by Infocom’s `CLEAN-STACK?` as `pop`.
 4. Operand types follow S 4.4. An omitted type ends the list. A given operand after an omitted one is an error. `call_vs2` and `call_vn2` have two bytes of types.
 5. Branches follow S 4.7. Offsets 0 and 1 return. `decode` accepts a target outside the story when it fits a `u32`, and descent lists it in `errors`.
-6. Text follows S 3 with abbreviations, alphabet tables from version 5, ten-bit ZSCII and the Unicode table. An abbreviation inside an abbreviation is an error. Text that ends inside a multi-character construction is legal and the construction is dropped. ZSCII 13 is `\n`. Version 3 and 4 text also preserves embedded ZSCII 9 as `\t` for compatibility with Infocom stories.
+6. Text follows S 3 with the alphabets, shifts, locks and abbreviations of the version, alphabet tables from version 5, ten-bit ZSCII and the Unicode table. S 3.3.1 forbids an abbreviation inside an abbreviation, published stories have them, and they are read as any other: an abbreviation starts in the first alphabet without a lock, and the text around it goes on as it was. Only an abbreviation that contains itself is an error, and so is a text that expands more abbreviations than a story of its length can name. The words of a text are always there as the file has them, whether or not they can be read. A field of the header that S 11.1 gives to a later version is not read: versions 1 and 2 have no length and no checksum, and version 1 no abbreviations. Text that ends inside a multi-character construction is legal and the construction is dropped. ZSCII 13 is `\n`. Version 3 and 4 text also preserves embedded ZSCII 9 as `\t` for compatibility with Infocom stories.
 7. The number of objects is not stored. Entries end where the lowest property table begins. An object table without entries is legal.
 8. Property sizes follow S 12.4. In versions 4 and later a second size byte of 0 means 64.
 9. The dictionary may be unsorted with a negative count, S 13. Its words have a fixed size and need no end bit.
@@ -129,7 +131,7 @@ All addresses are decimal byte addresses.
 
 ```json
 {
-  "schema": 1, "version": 5, "sha256": "...", "initial_pc": 1557,
+  "schema": 2, "version": 5, "sha256": "...", "initial_pc": 1557,
   "routines": [{
     "address": 1564, "entry": 1565, "locals": [0, 0], "basis": "decoded",
     "code": [{
@@ -137,7 +139,7 @@ All addresses are decimal byte addresses.
       "operands": [{"variable": 1}, {"small": 2}, {"large": 300}],
       "store": 0,
       "branch": {"when": true, "to": 1600},
-      "text": null, "call": null, "successors": [1569]
+      "text": null, "words": null, "call": null, "successors": [1569]
     }]
   }],
   "unresolved": [{"pc": 1600, "op": "call_vs"}],
@@ -149,13 +151,13 @@ All addresses are decimal byte addresses.
 }
 ```
 
-`address` is the routine header, or null for the code at the initial PC when that has none. `locals` has the initial values, all 0 from version 5. `branch.to` is an address, `"rtrue"` or `"rfalse"`. `text` is the inline text, or the string that `print_paddr` or `print_addr` names with a constant. `call` is the address of a routine called by a constant. `routines` is in order of address and `code` in order of `pc`. Keys of `globals` are variable numbers from 16. An operand that names a variable by its number in a constant counts as a use of that variable: read for `load`, write for `store` and `pull` before version 6, both for `inc`, `dec`, `inc_chk` and `dec_chk`.
+`address` is the routine header, or null for the code at the initial PC when that has none. `locals` has the initial values, all 0 from version 5. `branch.to` is an address, `"rtrue"` or `"rfalse"`. `text` is the inline text, or the string that `print_paddr` or `print_addr` names with a constant, and `words` has the 16-bit words of that text as the file encodes them, to the one with the end bit. A text that cannot be read has `words` and a null `text`, and its error is in `errors` if the instruction is reached. `call` is the address of a routine called by a constant. `routines` is in order of address and `code` in order of `pc`. Keys of `globals` are variable numbers from 16. An operand that names a variable by its number in a constant counts as a use of that variable: read for `load`, write for `store` and `pull` before version 6, both for `inc`, `dec`, `inc_chk` and `dec_chk`.
 
 ### JSON of `audit`
 
 ```json
 {
-  "schema": 1, "version": 5, "sha256": "...", "length": 5120,
+  "schema": 2, "version": 5, "sha256": "...", "length": 5120,
   "bytes": {"header": 64, "table": 900, "data": 300, "routine": 2000, "text": 1800, "padding": 56, "unexplained": 0},
   "spans": [{"address": 0, "length": 64, "kind": "header"}],
   "conflicts": [{
@@ -173,7 +175,7 @@ All addresses are decimal byte addresses.
 
 ```json
 {
-  "schema": 1, "version": 5, "release": 1, "serial": "261226", "length": 5120,
+  "schema": 2, "version": 5, "release": 1, "serial": "261226", "length": 5120,
   "checksum": {"header": 1, "computed": 1},
   "initial_pc": 1557,
   "map": {"high": 0, "static": 0, "dictionary": 0, "objects": 0, "globals": 0, "abbreviations": 0},
@@ -184,16 +186,19 @@ All addresses are decimal byte addresses.
 }
 ```
 
-A part that cannot be read is null and its error is in `errors`, and the other parts are still shown. The checksum covers the bytes from 64 to the length.
+A part that cannot be read is null and its error is in `errors`, and the other parts are still shown. `abbreviations` has an item for each entry of the table, which is null for an entry that cannot be read, with an error for each. A story without a table has an empty list. The checksum covers the bytes from 64 to the length.
 
 ## Checks
 
 | Check | Source of truth |
 | --- | --- |
-| `tests/decode.rs` | Instructions encoded by hand, and every opcode of retrochipmap's table of S 14 |
+| `tests/decode.rs` | Instructions encoded by hand, every opcode of retrochipmap's table of S 14, and text of every version |
+| `tests/early.rs` | Stories of versions 1 and 2 written by hand, as Inform 6 compiles neither: text, and a line divided into words of a dictionary that S 3.7.1 encodes |
 | `tests/fixtures.rs` | A program that Inform 6 compiles for every version, against `txd`, and version 7 against version 8 because `txd` cannot open version 7 |
 | `tests/stories.rs` | Stories that `tests/stories.toml` pins and pyfixturecache keeps, against `txd`, and the routines that a run calls against the listing. Run `fixturecache fetch tests/stories.toml` first. No story file is committed |
 | `tests/audit.rs` | Programs that Inform 6 compiles, clean and with one planted conflict of each type |
 | `tests/damage.rs` | Property tests on damaged stories |
 
 `txd` also lists code that no path leads to, such as what follows `quit`, which `disasm` leaves out. It calls `aread` and `sread` both `read`, and lists a routine as data when it has an opcode of Standard 1.0 or later.
+
+`python tools/compare_reports.py OLD NEW DIRECTORY...` runs `info`, `disasm` and `audit` of two binaries on every story under the directories and lists where their JSON differs, without the keys that `--ignore` names. `python tools/compare_bench.py OLD NEW STORY -- OPTIONS` runs `bench` of both in turn and gives the median rates and their ratio.

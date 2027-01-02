@@ -70,6 +70,11 @@ impl Program {
         self.0.story().text(address).map_err(invalid)
     }
 
+    /// The words of the text at an address of the file as it has them.
+    fn words(&self, address: u32) -> PyResult<Vec<u16>> {
+        self.0.story().words(address).map_err(invalid)
+    }
+
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         objects(py, &Info::new(self.0.story()).map_err(invalid)?)
     }

@@ -6,7 +6,7 @@ const TABLE: usize = 0x80;
 
 /// The address of the entry of an object and the bytes of an entry.
 fn entry(version: u8, id: usize) -> (usize, usize) {
-    let (defaults, size) = if version == 3 { (62, 9) } else { (126, 14) };
+    let (defaults, size) = if version <= 3 { (62, 9) } else { (126, 14) };
     (TABLE + defaults + (id - 1) * size, size)
 }
 
@@ -15,7 +15,7 @@ fn entry(version: u8, id: usize) -> (usize, usize) {
 fn program(version: u8, code: &[u8]) -> Arc<Program> {
     let mut story = vec![0; 0x500];
     let first = entry(version, 4).0;
-    let head = |id: u8, size: u8| (size - 1) << if version == 3 { 5 } else { 6 } | id;
+    let head = |id: u8, size: u8| (size - 1) << if version <= 3 { 5 } else { 6 } | id;
     let word = |n: usize| (n as u16).to_be_bytes();
     let parts: [(usize, &[u8]); 13] = [
         (0, &[version]),
@@ -45,7 +45,7 @@ fn links(objects: &Objects) -> Vec<[u16; 3]> {
 
 #[test]
 fn objects_are_those_of_the_state() {
-    for version in [3, 5] {
+    for version in [1, 2, 3, 5] {
         let [high, low] = (entry(version, 4).0 as u16 + 2).to_be_bytes();
         // insert_obj 1 2; insert_obj 3 2; set_attr 1 9; put_prop 1 5 0x77; storeb the name; quit
         let mut code = vec![0xce, 0x5f, 1, 2, 0xce, 0x5f, 3, 2, 0xcb, 0x5f, 1, 9];
@@ -55,7 +55,7 @@ fn objects_are_those_of_the_state() {
         let start = m.snapshot();
         assert_eq!(m.run(&mut (), 100), Stop::Quit);
         let end = m.snapshot();
-        let flags = if version == 3 { 4 } else { 6 };
+        let flags = if version <= 3 { 4 } else { 6 };
 
         let old = start.objects(&program).unwrap();
         assert_eq!(links(&old), [[0; 3]; 5]);
@@ -90,7 +90,7 @@ fn objects_are_those_of_the_state() {
 
 #[test]
 fn tables_that_are_overwritten_have_nothing() {
-    for version in [3, 5] {
+    for version in [1, 2, 3, 5] {
         let program = program(version, &[0xba]);
         let mut m = Machine::new(program, Config::default());
         let (at, size) = entry(version, 1);

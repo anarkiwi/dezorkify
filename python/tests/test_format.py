@@ -70,3 +70,22 @@ def test_tables_have_the_shape_of_the_version(story, play, number):
         assert form.address(packed, offset) == routine["address"]
     main = word(z.HEADER_INITIAL_PC)
     assert info["initial_pc"] == (form.address(main, offset) + 1 if form.packed_main else main)
+
+
+@pytest.mark.parametrize("number", range(3, 9))
+def test_words_are_the_text_as_the_file_has_it(story, play, number):
+    data, program = story("play", number).read_bytes(), play(number)
+    code = [insn for routine in program.disasm()["routines"] for insn in routine["code"]]
+    inline = [insn for insn in code if insn["op"] in ("print", "print_ret")]
+    for insn in inline:
+        held = struct.pack(f">{len(insn['words'])}H", *insn["words"])
+        assert data[insn["next"] - len(held) : insn["next"]] == held
+        assert insn["words"][-1] & z.TEXT_END and not any(
+            w & z.TEXT_END for w in insn["words"][:-1]
+        )
+        assert program.words(insn["next"] - len(held)) == insn["words"]
+    assert len(inline) > 3
+    assert all((insn["text"] is None) == (insn["words"] is None) for insn in code)
+    assert len(program.info()["abbreviations"]) == z.version(number).abbreviations
+    with pytest.raises(ValueError, match="the story ends here"):
+        program.words(len(data))

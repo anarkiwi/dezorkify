@@ -628,7 +628,7 @@ impl Shared {
     /// The addresses in this are good as long as `Native` is there, without which no code runs.
     fn tables(&self, places: &Places) -> Tables {
         let find = match self.story.layout().version {
-            3 => Find {
+            ..=3 => Find {
                 address: find::<true, false>,
                 value: find::<true, true>,
                 scan,

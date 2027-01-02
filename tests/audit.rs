@@ -489,7 +489,7 @@ fn command_line() {
     let bad = run(&planted.bytes, &["--json"]);
     assert_eq!(bad.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&bad.stdout).unwrap();
-    assert_eq!(report["schema"], 1);
+    assert_eq!(report["schema"], 2);
     assert_eq!(report["bytes"]["header"], 64);
     assert_eq!(report["spans"][0]["kind"], "header");
     let conflict = &report["conflicts"][0];

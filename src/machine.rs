@@ -662,10 +662,10 @@ impl Machine {
         }
     }
 
-    /// The score that the status line shows, in a version 3 story that keeps score (S 8.2.3.1).
+    /// The score that the status line shows, in a story to version 3 that keeps score (S 8.2.3.1).
     pub fn score(&self) -> Option<i16> {
         let time = self.program.story().bytes()[1] & 2 != 0;
-        (self.layout.version == 3 && !time).then(|| self.global(17) as i16)
+        (self.layout.version <= 3 && !time).then(|| self.global(17) as i16)
     }
 
     /// The routines that run, outermost first.

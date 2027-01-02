@@ -10,7 +10,6 @@ use crate::{
     layout::{Error, HEADER},
     map::{Kind, Map},
     opcode::flag,
-    text::ABBREVIATIONS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -212,7 +211,8 @@ impl<'a> Writer<'a> {
             labels.entry(at).or_default().push(name);
         }
         let entry = |n| memory.word(layout.abbreviations + 2 * n);
-        let entries = (0..ABBREVIATIONS).map(|n| entry(n).map(|at| layout.string(at)));
+        let count = u32::from(layout.format().abbreviations);
+        let entries = (0..count).map(|n| entry(n).map(|at| layout.string(at)));
         let entries = entries.collect::<Result<Vec<u32>, _>>()?;
         // An entry that no text uses can lead anywhere.
         let read = |&at: &u32| Some((at, story.text(at).ok()?));

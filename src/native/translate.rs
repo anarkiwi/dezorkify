@@ -1228,7 +1228,7 @@ impl Build<'_, '_> {
     /// The parent, the sibling or the child, by number.
     fn relative(&mut self, state: &mut State, object: Value, which: i64) -> Value {
         let value = match self.region.layout.version {
-            3 => {
+            ..=3 => {
                 let place = self.object(state, object, 4 + which);
                 let value = self.b.ins().uload8(types::I64, TRUSTED, place, 0);
                 state.bounds.push((value, 0xff));
@@ -1240,7 +1240,7 @@ impl Build<'_, '_> {
             }
         };
         let value = self.unless_none(object, value);
-        if self.region.layout.version == 3 {
+        if self.region.layout.version <= 3 {
             state.bounds.push((value, 0xff));
         }
         value
@@ -1249,7 +1249,7 @@ impl Build<'_, '_> {
     /// The place of the byte with an attribute and its bit. An attribute out of range is left to the
     /// interpreter.
     fn attribute(&mut self, state: &mut State, object: Value, number: Value) -> (Value, Value) {
-        let count = if self.region.layout.version == 3 {
+        let count = if self.region.layout.version <= 3 {
             32
         } else {
             48
@@ -1270,7 +1270,7 @@ impl Build<'_, '_> {
         let none = self.b.ins().icmp_imm_s(IntCC::Equal, object, 0);
         self.fail(none);
         let version = self.region.layout.version;
-        let place = self.object(state, object, if version == 3 { 7 } else { 12 });
+        let place = self.object(state, object, if version <= 3 { 7 } else { 12 });
         let table = self.word_at(place);
         let find = &self.region.tables.find;
         let find = if value { find.value } else { find.address };
@@ -1654,7 +1654,7 @@ impl Build<'_, '_> {
                 let before = self.cut(before);
                 let byte = self.near_byte(before);
                 let size = match self.region.layout.version {
-                    3 => self.b.ins().ushr_imm_s(byte, 5),
+                    ..=3 => self.b.ins().ushr_imm_s(byte, 5),
                     _ => {
                         let long = self.b.ins().band_imm_s(byte, 0x80);
                         let short = self.b.ins().ushr_imm_s(byte, 6);
@@ -1725,7 +1725,7 @@ impl Build<'_, '_> {
             }
             // For object 0 this reads what is before the first, and nothing comes of it.
             Op::PrintObj => {
-                let place = if self.region.layout.version == 3 {
+                let place = if self.region.layout.version <= 3 {
                     7
                 } else {
                     12

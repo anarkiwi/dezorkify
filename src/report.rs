@@ -3,7 +3,7 @@ use crate::{
     Disassembly, Error, Insn, Object, Operand, Routine, Story, Target, Word,
     decode::Branch,
     descend::{Line, SCHEMA, message},
-    layout::HEADER,
+    layout::{HEADER, field},
 };
 use serde::Serialize;
 use std::{
@@ -25,7 +25,8 @@ pub struct Info {
     pub map: Map,
     pub objects: Option<Vec<Object>>,
     pub dictionary: Option<Vec<Word>>,
-    pub abbreviations: Option<Vec<String>>,
+    /// The text of each entry of the table, or none for one that `errors` has.
+    pub abbreviations: Vec<Option<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<Unread>,
 }
@@ -60,10 +61,12 @@ impl Story {
     pub(crate) fn checksum(&self) -> Checksum {
         let body = &self.bytes()[HEADER as usize..self.layout().length as usize];
         Checksum {
-            header: self
-                .memory()
-                .word(retrochipmap::zmachine::HEADER_CHECKSUM)
-                .unwrap_or(0),
+            header: field(
+                self.memory(),
+                self.layout().version,
+                retrochipmap::zmachine::HEADER_CHECKSUM,
+            )
+            .unwrap_or(0) as u16,
             computed: body.iter().map(|&b| u32::from(b)).sum::<u32>() as u16,
         }
     }
@@ -95,7 +98,11 @@ impl Info {
             },
             objects: read("objects", story.objects(), &mut errors),
             dictionary: read("dictionary", story.dictionary(), &mut errors),
-            abbreviations: read("abbreviations", story.abbreviations(), &mut errors),
+            abbreviations: story
+                .abbreviations()
+                .into_iter()
+                .map(|text| read("abbreviations", text, &mut errors))
+                .collect(),
             errors,
         })
     }
@@ -135,8 +142,10 @@ impl Info {
             writeln!(out, "{address:05x} word {text:?}{data}")?;
         }
         writeln!(out)?;
-        for (n, text) in self.abbreviations.iter().flatten().enumerate() {
-            writeln!(out, "abbreviation {n} {text:?}")?;
+        for (n, text) in self.abbreviations.iter().enumerate() {
+            if let Some(text) = text {
+                writeln!(out, "abbreviation {n} {text:?}")?;
+            }
         }
         for Unread { part, error } in &self.errors {
             writeln!(out, "error in {part}: {error}")?;

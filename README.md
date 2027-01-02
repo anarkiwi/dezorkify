@@ -1,6 +1,6 @@
 # dezorkify
 
-Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8, as a Rust library, a Python package and a command line.
+Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 1 to 8, as a Rust library, a Python package and a command line.
 
 ## Linux installation
 

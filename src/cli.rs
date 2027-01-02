@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
 };
 
-/// Read and run Z-machine story files of versions 3 to 8.
+/// Read and run Z-machine story files of versions 1 to 8.
 #[derive(Parser)]
 #[command(name = "dezorkify", version)]
 struct Cli {

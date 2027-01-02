@@ -28,7 +28,7 @@ pub enum ErrorKind {
     Target,
     #[error("a routine has at most 15 locals")]
     Locals,
-    #[error("an abbreviation is inside an abbreviation")]
+    #[error("an abbreviation contains itself")]
     Abbreviation,
     #[error("the text is longer than the story can hold")]
     Text,
@@ -120,15 +120,36 @@ pub struct Layout {
 /// The size of the header.
 pub(crate) const HEADER: u32 = zmachine::HEADER_BYTES;
 
+/// The first version whose header has a field at an address (S 11.1).
+const fn since(at: u32) -> u8 {
+    let mut n = 0;
+    while n < zmachine::HEADER_FIELDS.len() {
+        let (_, address, _, first) = zmachine::HEADER_FIELDS[n];
+        if address == at {
+            return first;
+        }
+        n += 1;
+    }
+    panic!("the header has no such field")
+}
+
+/// The word of a field of the header, which is 0 in a version without the field.
+pub(crate) fn field(memory: Memory, version: u8, at: u32) -> Result<u32, Error> {
+    match version >= since(at) {
+        true => memory.word(at).map(u32::from),
+        false => Ok(0),
+    }
+}
+
 impl Layout {
     pub(crate) fn new(bytes: &[u8]) -> Result<Layout, Error> {
         let file = Memory { copy: &[], bytes };
         let version = file.byte(0)?;
-        let Some(form) = zmachine::version(version).filter(|_| version >= 3) else {
+        let Some(form) = zmachine::version(version) else {
             return Err(ErrorKind::Version(version).at(0));
         };
         file.slice(0, HEADER)?;
-        let word = |at| file.word(at).map(u32::from);
+        let word = |at| field(file, version, at);
         let at = zmachine::HEADER_LENGTH;
         let size = u32::try_from(bytes.len()).map_err(|_| ErrorKind::Length.at(at))?;
         let length = match word(at)? * u32::from(form.length_scale) {
@@ -163,8 +184,9 @@ impl Layout {
             layout.alphabet = word(zmachine::HEADER_ALPHABET)?;
             let extension = word(zmachine::HEADER_EXTENSION)?;
             let table = zmachine::EXTENSION_UNICODE;
-            if extension != 0 && word(extension)? >= table {
-                layout.unicode = word(extension + 2 * table)?;
+            let entry = |at| file.word(at).map(u32::from);
+            if extension != 0 && entry(extension)? >= table {
+                layout.unicode = entry(extension + 2 * table)?;
             }
         }
         Ok(layout)

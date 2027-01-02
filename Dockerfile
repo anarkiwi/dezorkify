@@ -55,6 +55,13 @@ RUN cargo clippy --locked --workspace --all-targets && cargo llvm-cov --release 
 FROM sources AS wheel
 RUN maturin build --release --locked --out /wheels
 
+# The wheel alone, with nothing but what it says it depends on.
+FROM python:3.12-slim-trixie AS bare
+WORKDIR /src
+COPY --from=wheel /wheels /wheels
+COPY pyproject.toml tools/bare_imports.py ./
+RUN pip install --no-cache-dir /wheels/*.whl && pip check && python bare_imports.py >/bare.txt
+
 FROM dependencies AS test
 ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
 COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
@@ -63,7 +70,10 @@ COPY . .
 RUN find . -name target -prune -o -name '*.rs' -exec touch {} + && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings
 RUN cargo llvm-cov --release --locked --fail-under-lines 85.01 -- --include-ignored
 COPY --from=wheel /wheels /wheels
+COPY --from=bare /bare.txt /bare.txt
 ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 RAYON_NUM_THREADS=2
 RUN pip install --no-cache-dir --no-deps /wheels/*.whl \
     && black --check python tools && pylint python tools && pysayme check --behaviour \
+    && lint-imports && deptry python \
+    && find . -name target -prune -o -type f -print | python tools/manifests.py \
     && pytest -p no:pysayme -n auto --dist=worksteal --cov --cov-report=term --cov-fail-under=85.01

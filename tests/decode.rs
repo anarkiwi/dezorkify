@@ -1,5 +1,7 @@
 //! Instructions encoded by hand, and the opcodes of the Standard in every version.
-use dezorkify::{Audit, Basis, Branch, Kind, Operand::*, Story, Target, audit, disassemble};
+use dezorkify::{
+    Audit, Basis, Branch, ErrorKind, Info, Kind, Operand::*, Story, Target, audit, disassemble,
+};
 use retrochipmap::{ZKind, ZOpcode, zmachine};
 
 const CODE: usize = 0x200;
@@ -31,7 +33,7 @@ fn decode(version: u8, code: &[u8]) -> Result<dezorkify::Insn, dezorkify::Error>
 #[test]
 fn every_opcode_in_every_version() {
     let has = |row: ZOpcode, flag| row.flags & flag != 0;
-    for version in 3..=8 {
+    for version in 1..=8 {
         for kind in [ZKind::Two, ZKind::One, ZKind::Zero, ZKind::Var, ZKind::Ext] {
             let count = match kind {
                 ZKind::Two | ZKind::Var => 32,
@@ -146,6 +148,8 @@ fn branch_forms() {
 #[test]
 fn packed_addresses() {
     for (version, routine, string) in [
+        (1, 0x2468, 0x2468),
+        (2, 0x2468, 0x2468),
         (3, 0x2468, 0x2468),
         (4, 0x48d0, 0x48d0),
         (5, 0x48d0, 0x48d0),
@@ -167,27 +171,61 @@ fn packed_addresses() {
     }
 }
 
+/// Z-characters as the words of a text, padded.
+fn packed(codes: &[u8]) -> Vec<u8> {
+    let mut codes = codes.to_vec();
+    codes.resize(codes.len().max(1).next_multiple_of(3), 5);
+    let last = codes.len() / 3 - 1;
+    let words = codes.chunks(3).enumerate().flat_map(|(i, c)| {
+        let word = u16::from(c[0]) << 10 | u16::from(c[1]) << 5 | u16::from(c[2]);
+        (word | u16::from(i == last) << 15).to_be_bytes()
+    });
+    words.collect()
+}
+
+/// The addresses of the abbreviations 0 to 6 that `planted` gives a story.
+const SHORT: [usize; 7] = [0x180, 0x184, 0x188, 0x18c, 0x300, 0x340, 0x380];
+
+/// Abbreviation 0 is "abc", 1 has it twice, 2 has 1 and 3 has itself. Abbreviation 4 has 5 forty
+/// times and 5 has 6 as often, which is empty as are all after it. The last is beyond the story.
+fn planted(s: &mut [u8]) {
+    let count = usize::from(zmachine::version(s[0]).unwrap().abbreviations);
+    let many = |to: u8| [1, to].repeat(40);
+    let texts = [
+        vec![6, 7, 8],
+        vec![1, 0, 1, 0],
+        vec![1, 1],
+        vec![1, 3],
+        many(5),
+        many(6),
+        vec![],
+    ];
+    for n in 0..count {
+        let at = SHORT[n.min(SHORT.len() - 1)];
+        s[0xc0 + 2 * n..][..2].copy_from_slice(&((at / 2) as u16).to_be_bytes());
+    }
+    if let Some(last) = count.checked_sub(1) {
+        s[0xc0 + 2 * last..][..2].copy_from_slice(&[0xff, 0xff]);
+    }
+    for (at, text) in SHORT.into_iter().zip(texts) {
+        let words = packed(&text);
+        s[at..at + words.len()].copy_from_slice(&words);
+    }
+}
+
 #[test]
 fn text_constructions() {
     let text = |version, codes: &[u8]| {
-        let mut codes = codes.to_vec();
-        while !codes.len().is_multiple_of(3) {
-            codes.push(5);
-        }
-        let last = codes.len() / 3 - 1;
-        let words = codes.chunks(3).enumerate().flat_map(|(i, c)| {
-            let word = u16::from(c[0]) << 10 | u16::from(c[1]) << 5 | u16::from(c[2]);
-            (word | u16::from(i == last) << 15).to_be_bytes()
-        });
-        let code: Vec<u8> = words.collect();
+        let code = packed(codes);
         let mut s = story(version, &code);
-        // Abbreviation 0 is at 0x180, and abbreviation 1 refers to abbreviation 0.
-        s[0xc0..0xc4].copy_from_slice(&[0, 0xc0, 0, 0xc2]);
-        s[0x180..0x182].copy_from_slice(&[0x98, 0xe8]);
-        s[0x184..0x186].copy_from_slice(&[0x84, 0x05]);
+        planted(&mut s);
         let (text, end) = Story::new(s)?.text(CODE as u32)?;
         assert_eq!(end as usize, CODE + code.len());
         Ok::<_, dezorkify::Error>(text)
+    };
+    let wrong = |version, codes: &[u8]| {
+        let error = text(version, codes).unwrap_err();
+        (error.kind, error.address)
     };
     for version in 3..=8 {
         assert_eq!(text(version, &[6, 4, 6, 6]).unwrap(), "aAa");
@@ -196,8 +234,101 @@ fn text_constructions() {
         assert_eq!(text(version, &[5, 6, 4, 27]).unwrap(), "ä");
         assert_eq!(text(version, &[5, 6, 2]).unwrap(), "");
         assert_eq!(text(version, &[1, 0, 6]).unwrap(), "abca");
-        assert!(text(version, &[1, 1]).is_err());
+        assert_eq!(text(version, &[1, 1, 1, 2]).unwrap(), "abcabcabcabc");
+        assert_eq!(wrong(version, &[3, 31]), (ErrorKind::End, 0x1fffe));
     }
+    for version in 2..=8 {
+        assert_eq!(text(version, &[1, 5]).unwrap(), "");
+        assert_eq!(wrong(version, &[6, 1, 3]), (ErrorKind::Abbreviation, 0x18c));
+        assert_eq!(wrong(version, &[1, 4]).0, ErrorKind::Text);
+    }
+    // A shift is for one character and a lock for all that follow, each from the locked alphabet.
+    for version in 1..=2 {
+        assert_eq!(text(version, &[6, 2, 6, 6, 3, 6, 2, 0]).unwrap(), "aAa@");
+        assert_eq!(text(version, &[4, 6, 7, 3, 6, 2, 31, 7]).unwrap(), "ABa)B");
+        assert_eq!(
+            text(version, &[5, 31, 4, 6, 4, 6, 3, 6, 6]).unwrap(),
+            ")aAaA"
+        );
+        assert_eq!(
+            text(version, &[5, 6, 4, 27, 31, 2, 2, 3, 6]).unwrap(),
+            "ä)A"
+        );
+    }
+    assert_eq!(text(1, &[1, 3, 7, 3, 27, 6]).unwrap(), "\n0<a");
+    assert_eq!(text(1, &[2, 0, 3, 0]).unwrap(), "  ");
+    assert_eq!(text(2, &[1, 0, 3, 7, 3, 27, 2, 0]).unwrap(), "abc\n\\ ");
+    assert_eq!(text(2, &[1, 1]).unwrap(), "abcabc");
+    assert_eq!(wrong(2, &[1, 31]), (ErrorKind::End, 0x1fffe));
+}
+
+#[test]
+fn each_abbreviation_is_listed() {
+    for version in 2..=8 {
+        let mut s = story(version, &[0xba]);
+        planted(&mut s);
+        let story = Story::new(s).unwrap();
+        let info = Info::new(&story).unwrap();
+        let count = usize::from(zmachine::version(version).unwrap().abbreviations);
+        assert_eq!(info.abbreviations.len(), count, "version {version}");
+        let texts: Vec<_> = info.abbreviations.iter().map(|t| t.as_deref()).collect();
+        let known = [Some("abc"), Some("abcabc"), Some("abcabc"), None, None];
+        assert_eq!(texts[..5], known);
+        assert!(texts[5..count - 1].iter().all(|&text| text == Some("")));
+        assert_eq!(texts[count - 1], None);
+        let errors = info.errors.iter().filter(|e| e.part == "abbreviations");
+        let errors: Vec<_> = errors.map(|e| (e.part, e.error.kind)).collect();
+        let wrong = [ErrorKind::Abbreviation, ErrorKind::Text, ErrorKind::End];
+        assert_eq!(errors, wrong.map(|kind| ("abbreviations", kind)));
+        let mut listing = Vec::new();
+        info.listing(&mut listing).unwrap();
+        let listing = String::from_utf8(listing).unwrap();
+        assert!(listing.contains("abbreviation 2 \"abcabc\"\nabbreviation 5 \"\"\n"));
+        assert!(listing.contains("error in abbreviations: address 18c: an abbreviation contains"));
+    }
+    let none = Info::new(&Story::new(story(1, &[0xba])).unwrap()).unwrap();
+    assert!(none.abbreviations.is_empty() && none.errors.is_empty());
+}
+
+#[test]
+fn text_that_cannot_be_read_keeps_its_words() {
+    // print abbreviation 1; print "abc" and abbreviation 3; print_paddr abbreviation 0; quit
+    let code = [
+        0xb2, 0x84, 0x25, 0xb2, 0x18, 0xe8, 0x84, 0x65, 0x8d, 0, 0xc0, 0xba,
+    ];
+    let mut s = story(3, &code);
+    planted(&mut s);
+    let story = Story::new(s).unwrap();
+    assert_eq!(story.words(0x184).unwrap(), [0x0401, 0x80a5]);
+    assert_eq!(story.words(0x7fe).unwrap_err().kind, ErrorKind::End);
+    let found = disassemble(&story, &[], false);
+    let lines = &found.routines[0].code;
+    let read = |n: usize| (lines[n].text.as_deref(), lines[n].words.as_deref());
+    assert_eq!(read(0), (Some("abcabc"), Some(&[0x8425][..])));
+    assert_eq!(read(1), (None, Some(&[0x18e8, 0x8465][..])));
+    assert_eq!(read(2), (Some("abc"), Some(&[0x98e8][..])));
+    assert_eq!(read(3), (None, None));
+    let errors: Vec<_> = found.errors.iter().map(|e| (e.pc, e.error.kind)).collect();
+    assert_eq!(errors, [(CODE as u32 + 3, ErrorKind::Abbreviation)]);
+}
+
+/// A version has the fields of the header that S 11.1 gives it, and what is there before is no
+/// field.
+#[test]
+fn header_fields_that_a_version_lacks() {
+    let sized = |version| {
+        let mut s = story(version, &[0xba]);
+        s[0x1a..0x1e].copy_from_slice(&[0x7f, 0xff, 0x12, 0x34]);
+        Story::new(s)
+    };
+    for version in 1..=2 {
+        let story = sized(version).unwrap();
+        assert_eq!(story.layout().length, 0x800);
+        assert_eq!(Info::new(&story).unwrap().checksum.header, 0);
+        let table = if version == 1 { 0 } else { 0xc0 };
+        assert_eq!(story.layout().abbreviations, table);
+    }
+    assert_eq!(sized(3).err().map(|e| e.kind), Some(ErrorKind::Length));
 }
 
 #[test]
@@ -214,7 +345,7 @@ fn custom_alphabet() {
 fn stories_that_cannot_be_opened() {
     assert!(Story::new(vec![]).is_err());
     assert!(Story::new(vec![3; 10]).is_err());
-    for version in [0, 1, 2, 9, 255] {
+    for version in [0, 9, 255] {
         assert!(Story::new(story(version, &[])).is_err());
     }
     let mut long = story(5, &[]);
