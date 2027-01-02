@@ -21,7 +21,7 @@ cranelift = { version = "0.139.1", default-features = false, features = ["std", 
 hashbrown = { version = "0.17", default-features = false }
 indicatif = "0.18"
 libc = "0.2"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 rayon = "1"
 retrochipmap = { git = "https://github.com/anarkiwi/retrochipmap", tag = "v0.3.0" }
 serde = { version = "1", features = ["derive"] }

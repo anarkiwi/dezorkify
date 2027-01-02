@@ -15,7 +15,7 @@ test = false
 
 [dependencies]
 dezorkify = { path = ".." }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
 rayon = "1"
