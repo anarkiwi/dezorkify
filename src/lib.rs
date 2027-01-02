@@ -19,6 +19,7 @@ mod input;
 mod layout;
 mod machine;
 mod map;
+#[cfg(feature = "mlir")]
 mod mlir;
 #[allow(unsafe_code)]
 mod native;
@@ -37,7 +38,6 @@ mod states;
 mod text;
 mod turns;
 mod zap;
-mod zil;
 
 pub use audit::{Audit, Clash, Conflict, Finding, Names, audit, audit_with};
 pub use batch::{Job, Outcome, run_batch, run_batch_with};
@@ -70,7 +70,6 @@ pub use snapshot::{Mask, Snapshot};
 pub use states::Prompt;
 pub use turns::{Goal, Plan, Row, Turns, poke_all, run_turns};
 pub use zap::{Open, Unshown, Zap, ZapError, ZapOptions, zap};
-pub use zil::{ir as zil_ir, ir::recover as recover_zil, zil};
 
 use layout::Memory;
 use sha2::{Digest, Sha256};

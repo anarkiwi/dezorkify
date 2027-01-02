@@ -71,7 +71,7 @@ dezorkify zap game.z3 --facts=game.json --inputs=commands.txt --inputs=movement.
 
 The observer follows copies through arguments, locals, the stack, return values, globals, properties and word stores. It checks the original word against the address consumed by a call or print. Equal operands of an observed successful equality test can carry the same label. Arithmetic loses the origin and overlapping writes invalidate it. The observer omits words read as separate bytes. The per-input instruction budget defaults to one million and can be changed with `--budget`.
 
-For relocation with facts or replay evidence, the packed code region follows the same layout rule as the ZIL writer. A sweep candidate in an adjacent data table stays in the table even when its PC occurs in the facts. Run the rebuilt story on the same inputs and compare its output. Replay evidence only covers executed paths and does not clear static diagnostics.
+For relocation with facts or replay evidence, the code is the one region in which Infocom and ZILF pack it: the routines from the first to the last that the descent reached, with those that the two tables of action handlers name and those that lie against them or that a call in the region names. A sweep candidate in an adjacent data table stays in the table even when its PC occurs in the facts. Run the rebuilt story on the same inputs and compare its output. Replay evidence only covers executed paths and does not clear static diagnostics.
 
 ## Limits
 

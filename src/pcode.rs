@@ -26,15 +26,6 @@ pub(crate) fn reachable(code: &BTreeMap<u32, Insn>, entry: u32) -> BTreeSet<u32>
 
 /// Write a module with a function for each routine of the listing.
 pub fn lift(story: &Story, found: &Disassembly, out: &mut impl Write) -> io::Result<()> {
-    module(story, found, out, false)
-}
-
-pub(crate) fn module(
-    story: &Story,
-    found: &Disassembly,
-    out: &mut impl Write,
-    source: bool,
-) -> io::Result<()> {
     let layout = story.layout();
     let code = instructions(found);
     let named = found.routines.iter().filter_map(|r| Some((r.address?, r)));
@@ -61,8 +52,8 @@ pub(crate) fn module(
     }
     writeln!(out, "\"> : tensor<{}xi8>}} {{", layout.length)?;
     for routine in &found.routines {
-        let lifter = Lifter::new(layout, &code, &routines, routine.entry, source);
-        out.write_all(lifter.function(routine, source.then_some(&code)).as_bytes())?;
+        let lifter = Lifter::new(layout, &code, &routines, routine.entry);
+        out.write_all(lifter.function(routine).as_bytes())?;
     }
     writeln!(out, "}}")
 }
@@ -85,19 +76,9 @@ type Value = usize;
 #[derive(Clone, Copy, PartialEq)]
 enum Arg {
     Const(u16),
-    Literal(u16, usize),
     Value(Value),
 }
 use Arg::Const;
-
-impl Arg {
-    fn raw(self) -> Self {
-        match self {
-            Self::Literal(n, _) => Const(n),
-            other => other,
-        }
-    }
-}
 
 /// What a block does in order. The stack has no other use than by these.
 enum Item {
@@ -140,7 +121,6 @@ struct Block {
 }
 
 struct Lifter<'a> {
-    source: bool,
     layout: &'a Layout,
     routines: &'a BTreeMap<u32, &'a Routine>,
     blocks: Vec<Block>,
@@ -176,11 +156,9 @@ impl<'a> Lifter<'a> {
         code: &BTreeMap<u32, Insn>,
         routines: &'a BTreeMap<u32, &'a Routine>,
         entry: u32,
-        source: bool,
     ) -> Self {
         let reached = reachable(code, entry);
         let mut lifter = Lifter {
-            source,
             layout,
             routines,
             blocks: Vec::new(),
@@ -245,16 +223,12 @@ impl<'a> Lifter<'a> {
 
     fn value(&mut self, argument: Arg) -> Value {
         let made = match argument {
-            Arg::Literal(n, i) => self.give(format!(
-                "arith.constant {{z.operand = {i} : i32}} {} : i16",
-                n as i16
-            )),
             Const(n) => self.give(format!("arith.constant {} : i16", n as i16)),
             value => value,
         };
         match made {
             Arg::Value(value) => value,
-            Const(_) | Arg::Literal(..) => unreachable!("a constant is a value now"),
+            Const(_) => unreachable!("a constant is a value now"),
         }
     }
 
@@ -292,12 +266,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// The value of an operand, which takes that of the stack.
-    fn operand(&mut self, i: usize, operand: Operand) -> Arg {
-        if self.source
-            && let Some(n) = operand.constant()
-        {
-            return Arg::Literal(n, i);
-        }
+    fn operand(&mut self, operand: Operand) -> Arg {
         match operand {
             Operand::Large(n) => Const(n),
             Operand::Small(n) => Const(n.into()),
@@ -325,7 +294,7 @@ impl<'a> Lifter<'a> {
 
     /// Read a variable that is named by its number (S 6.3.4).
     fn load(&mut self, variable: Arg) -> Arg {
-        match variable.raw() {
+        match variable {
             Const(n) if n as u8 >= 16 => self.give(format!("z.get {}", n as u8)),
             Const(n) => {
                 let value = self.fresh();
@@ -342,7 +311,7 @@ impl<'a> Lifter<'a> {
     /// Write a variable that is named by its number.
     fn assign(&mut self, variable: Arg, value: Arg) {
         let value = self.value(value);
-        match variable.raw() {
+        match variable {
             Const(n) if n as u8 >= 16 => self.act(format!("z.set {}, %{value}", n as u8)),
             Const(n) => self.add(Item::Put(n as u8, value)),
             _ => {
@@ -354,7 +323,7 @@ impl<'a> Lifter<'a> {
 
     /// Call the routine at a packed address.
     fn call(&mut self, address: Arg, arguments: &[Arg]) -> Arg {
-        let known = match address.raw() {
+        let known = match address {
             Const(0) => return Const(0),
             Const(packed) => self.routines.get(&self.layout.routine(packed)).copied(),
             _ => None,
@@ -386,7 +355,7 @@ impl<'a> Lifter<'a> {
         zero: impl FnOnce(&mut Self) -> Option<Arg>,
         other: impl FnOnce(&mut Self) -> Option<Arg>,
     ) -> Option<Arg> {
-        match on.raw() {
+        match on {
             Const(0) => return zero(self),
             Const(_) => return other(self),
             _ => {}
@@ -405,7 +374,7 @@ impl<'a> Lifter<'a> {
 
     /// Take values from the stack.
     fn drop(&mut self, count: Arg) {
-        if let Const(count) = count.raw() {
+        if let Const(count) = count {
             return self.add(Item::Drop(count));
         }
         let [head, body, end] = [(); 3].map(|()| self.part());
@@ -423,7 +392,7 @@ impl<'a> Lifter<'a> {
     /// Wait for a line with its buffers, or for a key. With a timer this is a loop. The routine of
     /// the timer runs each time that the input is late, and its value ends the input unless it is 0.
     fn input(&mut self, line: Option<[Arg; 2]>, time: Arg, routine: Arg) -> Arg {
-        let timed = time.raw() != Const(0) && routine.raw() != Const(0);
+        let timed = time != Const(0) && routine != Const(0);
         let head = match line {
             Some(buffers) => format!("z.line {}, ", self.list(&buffers)),
             None => "z.key ".into(),
@@ -474,10 +443,7 @@ impl<'a> Lifter<'a> {
     fn instruction(&mut self, insn: &Insn) {
         use Op::*;
         let given = insn.operands().iter();
-        let given: Vec<Arg> = given
-            .enumerate()
-            .map(|(i, &o)| self.operand(i, o))
-            .collect();
+        let given: Vec<Arg> = given.map(|&o| self.operand(o)).collect();
         let or = |n: usize, default| given.get(n).copied().unwrap_or(Const(default));
         let [a, b, c, d] = [0, 1, 2, 3].map(|n| or(n, 0));
         let mut result = None;
@@ -638,7 +604,7 @@ impl<'a> Lifter<'a> {
                 return self.leave(value);
             }
             Jump => {
-                let end = match (a.raw(), insn.successors().next()) {
+                let end = match (a, insn.successors().next()) {
                     (Const(_), Some(to)) => End::Go(Edge {
                         to: self.starts[&to],
                         argument: None,

@@ -1,6 +1,6 @@
 //! Stories that go to ZAP and back through ZILF and ZAPF.
 #![allow(dead_code)]
-#[path = "../../src/cli/roundtrip/cache.rs"]
+#[path = "cache.rs"]
 mod cache;
 use dezorkify::{Config, Input, Machine, Op, Operand, Program, Routine, Stop, Story, Target};
 use std::{

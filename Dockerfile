@@ -34,10 +34,10 @@ ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
 ENV PATH=/venv/bin:/opt/zilf/bin:$PATH
 WORKDIR /src
 COPY pyproject.toml ./
-COPY tests/stories.toml tests/dispatch.toml tests/
+COPY tests/stories.toml tests/
 RUN python3 -m venv /venv && python3 -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
 print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" >/requirements.txt \
-    && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml && fixturecache fetch tests/dispatch.toml
+    && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml
 
 FROM tools AS llvm-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -82,26 +82,6 @@ RUN cargo test --release --locked --features mlir --test mlir -- --include-ignor
 FROM sources AS wheel
 RUN maturin build --release --locked --out /wheels
 
-FROM llvm-runtime AS infocom
-RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
-COPY tools/infocom.sh tools/
-COPY tools/scripts tools/scripts
-RUN tools/infocom.sh /corpus
-COPY tools/ifarchive.sh tools/
-COPY tests/ifarchive.tsv tests/
-RUN tools/ifarchive.sh /archive 3q4jekm4creceb58 4qfjt6y5pkan2220
-
-FROM infocom AS measure
-COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
-COPY --from=wheel /wheels /wheels
-RUN pip install --no-cache-dir --no-deps /wheels/*.whl
-RUN --network=none dezorkify roundtrip /archive /timing --stories-only --quality-only
-RUN --network=none dezorkify roundtrip /corpus /quality --quality-only --jobs 2
-
-FROM scratch AS quality
-COPY --from=measure /quality/report.json /
-COPY --from=measure /timing/report.json /archive.json
-
 FROM dependencies AS test
 RUN apt-get update && apt-get install -y --no-install-recommends z3 && rm -rf /var/lib/apt/lists/*
 COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
@@ -114,7 +94,5 @@ RUN cargo llvm-cov --release --locked --fail-under-lines 85.01 -- --include-igno
 COPY --from=wheel /wheels /wheels
 ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 RAYON_NUM_THREADS=2
 RUN pip install --no-cache-dir --no-deps /wheels/*.whl \
-    && inform6 -w -~S -v5 tests/fixtures/addresses.inf /tmp/addresses.z5 \
-    && dezorkify zil /tmp/addresses.z5 >/tmp/addresses.zil && grep -q '<ROUTINE GO ' /tmp/addresses.zil \
     && black --check python tools && pylint python tools && pysayme check --behaviour \
     && pytest -p no:pysayme -n auto --dist=worksteal --cov --cov-report=term --cov-fail-under=85.01

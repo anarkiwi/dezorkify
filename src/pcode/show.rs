@@ -1,6 +1,6 @@
 //! The text of a function, with places of the stack as slots where their number has a bound.
 use super::{Block, Edge, End, Item, Lifter, name, parameters};
-use crate::{Basis, Op, Operand, Routine};
+use crate::{Basis, Routine};
 use std::{
     collections::{BTreeSet, VecDeque},
     fmt::Write,
@@ -42,7 +42,7 @@ impl Lifter<'_> {
     ///
     /// These are the fewest that a path to the block leaves, but not fewer than a path from it takes.
     /// So every edge comes with enough of them.
-    fn depths(&self, entry: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+    fn depths(&self, entry: usize) -> Option<Vec<usize>> {
         let mut before = vec![Vec::new(); self.blocks.len()];
         for (at, block) in self.blocks.iter().enumerate() {
             for edge in block.end.edges() {
@@ -81,16 +81,12 @@ impl Lifter<'_> {
                 }
             }
         }
-        Some((depths, needs))
+        Some(depths)
     }
 
-    pub(super) fn function(
-        &self,
-        routine: &Routine,
-        source: Option<&std::collections::BTreeMap<u32, crate::Insn>>,
-    ) -> String {
+    pub(super) fn function(&self, routine: &Routine) -> String {
         let entry = self.starts[&routine.entry];
-        let (depths, needs) = self.depths(entry).filter(|_| !self.by_value).unzip();
+        let depths = self.depths(entry).filter(|_| !self.by_value);
         let explicit = match (self.by_value, &depths) {
             (true, _) => ", z.explicit = \"name\"",
             (_, None) => ", z.explicit = \"depth\"",
@@ -107,12 +103,6 @@ impl Lifter<'_> {
         for end in ends {
             if let End::Go(Edge { to, argument: None }) = *end {
                 joined[to] = ways[to] == 1;
-            }
-        }
-        // Keep a distinct MLIR block at each source instruction boundary.
-        if source.is_some() {
-            for &at in self.starts.values() {
-                joined[at] = false;
             }
         }
         let mut text = Text {
@@ -160,58 +150,8 @@ impl Lifter<'_> {
             Basis::Decoded => "decoded",
             Basis::Candidate => "candidate",
         };
-        let mut attrs = explicit.to_owned();
-        if let Some(code) = source {
-            let next = self
-                .starts
-                .keys()
-                .map(|pc| code.get(pc).map_or(0, |i| i.next).to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            write!(attrs, ", z.source = array<i32: {next}>").unwrap();
-            // Preserve frame accesses erased by slot promotion. A dropped stack
-            // value can still be required by a later POP without an SSA use.
-            let mut frame = vec![(0u16, 0u16); self.starts.len()];
-            for (index, block) in self.blocks.iter().enumerate() {
-                let (reads, writes) = &mut frame[self.starts[&block.pc]];
-                for item in &block.items {
-                    match item {
-                        Item::Get(_, n @ 1..=15) => *reads |= 1 << n,
-                        Item::Put(n @ 1..=15, _) if self.starts[&block.pc] == index => {
-                            *writes |= 1 << n
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let slots = self
-                .starts
-                .iter()
-                .map(|(pc, &at)| {
-                    let (reads, writes) = frame[at];
-                    let demand = needs.as_ref().map_or(1, |n| usize::from(n[at] != 0));
-                    let Some(ins) = code.get(pc) else {
-                        return format!("{reads}, {writes}, {demand}, 0, 0");
-                    };
-                    let args = ins.operands();
-                    let pops = args.iter().filter(|&&v| v == Operand::Variable(0)).count()
-                        + usize::from(
-                            ins.op == Op::RetPopped
-                                || (ins.op == Op::Pull && (ins.store.is_none() || args.is_empty()))
-                                || (matches!(ins.op, Op::Inc | Op::Dec)
-                                    && args.first().and_then(|v| v.constant()) == Some(0)),
-                        );
-                    let pushes = usize::from(
-                        ins.branch.is_none() && (ins.store == Some(0) || ins.op == Op::Push),
-                    );
-                    format!("{reads}, {writes}, {demand}, {pops}, {pushes}")
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            write!(attrs, ", z.frame = array<i32: {slots}>").unwrap();
-        }
         let mut head = format!(
-            "func.func @{}({arguments}) -> i16 attributes {{{}z.basis = \"{basis}\"{attrs}}} {{\n",
+            "func.func @{}({arguments}) -> i16 attributes {{{}z.basis = \"{basis}\"{explicit}}} {{\n",
             name(routine),
             address.unwrap_or_default(),
         );

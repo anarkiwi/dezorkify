@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compare archived stories with ZILF builds of trusted source and recovered ZIL.
+    /// Replay archived stories and externally built ones, and compare transcripts and objects.
     Roundtrip(roundtrip::Options),
     /// Print the header, memory map, objects, dictionary and abbreviations.
     Info {
@@ -44,33 +44,6 @@ enum Command {
     Idioms(idioms::Name),
     /// Write a story of version 3 as assembly for ZAPF, the assembler of ZILF.
     Zap(zap::Write),
-    /// Measure ZIL text in a file or source directory without executing it.
-    ZilMetrics {
-        path: PathBuf,
-        /// Compare a recovered file with original ZIL.
-        #[arg(long)]
-        original: Option<PathBuf>,
-    },
-    /// Write editable ZIL for ZILF.
-    Zil {
-        #[command(flatten)]
-        code: Code,
-        /// Try Inform dispatch inference and text packing.
-        #[arg(long)]
-        experimental_inform: bool,
-        /// Write per-routine quality measures and distributions as JSON.
-        #[arg(long, value_name = "FILE")]
-        metrics: Option<PathBuf>,
-        /// Write the versioned recovery IR with original IDs and ZIL byte spans.
-        #[arg(long, value_name = "FILE")]
-        ir: Option<PathBuf>,
-        /// Include V3 byte-addressable story memory in the private IR.
-        #[arg(long, requires = "ir")]
-        initial_memory: bool,
-        /// Compare normalized routines with the rebuilt story.
-        #[arg(long, value_name = "FILE", requires = "metrics")]
-        built: Option<PathBuf>,
-    },
     /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
     /// code that is reached from the start.
     Audit {
@@ -172,78 +145,6 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
         Command::Facts(options) => facts::show(options, &open(&options.story)?, &mut out)?,
         Command::Idioms(options) => idioms::name(options, &open(&options.story)?, &mut out)?,
         Command::Zap(options) => zap::write(options, &open(&options.story)?, &mut out)?,
-        Command::ZilMetrics { path, original } => {
-            let zil = roundtrip::quality::scan(path, original.as_deref())?;
-            serde_json::to_writer_pretty(&mut out, &serde_json::json!({"quality":{"zil":zil}}))?;
-        }
-        Command::Zil {
-            experimental_inform,
-            code,
-            metrics,
-            ir,
-            initial_memory,
-            built,
-        } => {
-            let start = std::time::Instant::now();
-            let (story, found) = code.find()?;
-            let (text, mut report, sidecar) = if ir.is_some() {
-                let result = crate::zil_ir::from_disassembly(
-                    &story,
-                    &found,
-                    crate::zil_ir::Options {
-                        sweep: !code.no_sweep,
-                        routines: code.routine.clone(),
-                        experimental_inform: *experimental_inform,
-                        initial_memory: *initial_memory,
-                    },
-                )?;
-                (result.text, result.metrics, Some(result.ir))
-            } else {
-                let (text, report) = crate::zil::write(&story, &found, *experimental_inform)?;
-                (text, report, None)
-            };
-            let elapsed = start.elapsed();
-            if let (Some(path), Some(sidecar)) = (ir, sidecar) {
-                let destination = |p: &PathBuf| -> io::Result<PathBuf> {
-                    if p.exists() {
-                        return p.canonicalize();
-                    }
-                    let mut file = std::env::current_dir()?.join(p);
-                    let name = file.file_name().ok_or(ErrorKind::InvalidInput)?.to_owned();
-                    file.pop();
-                    Ok(file.canonicalize()?.join(name))
-                };
-                let output = destination(path)?;
-                for other in [Some(&code.story), built.as_ref(), metrics.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    if output == destination(other)? {
-                        return Err("choose a distinct IR output file".into());
-                    }
-                }
-                let mut temp = tempfile::NamedTempFile::new_in(
-                    output.parent().ok_or("invalid IR output path")?,
-                )?;
-                let mut file = BufWriter::new(&mut temp);
-                serde_json::to_writer(&mut file, &sidecar)?;
-                file.flush()?;
-                drop(file);
-                temp.persist(output)?;
-            }
-            if let Some(path) = built {
-                report["comparison"] = crate::zil::metrics::compare(&story, &found, &open(path)?)?;
-            }
-            if let Some(path) = metrics {
-                report["quality"] = roundtrip::quality::families(
-                    &report,
-                    elapsed,
-                    roundtrip::source::standalone(&text),
-                );
-                std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
-            }
-            out.write_all(text.as_bytes())?;
-        }
         Command::Audit { story, json } => {
             let story = open(story)?;
             let found = show_progress(|step| audit_with(&story, step))?;

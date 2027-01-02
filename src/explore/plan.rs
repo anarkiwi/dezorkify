@@ -1,11 +1,7 @@
 //! Derive VM input and state probes from reaching definitions of unresolved calls.
 mod solve;
 use super::{Side, Targets};
-use crate::{
-    Insn, Op, Operand, Pcs, Story,
-    idioms::flow::predicate,
-    zil_ir::{Guard, Producer},
-};
+use crate::{Insn, Op, Operand, Pcs, Story, idioms::flow::predicate};
 use serde::Deserialize;
 pub(super) use solve::Model;
 use std::{
@@ -13,6 +9,25 @@ use std::{
     error::Error,
     io::Read,
 };
+
+/// An outcome of a branch that every path from the entry of its routine to an instruction has.
+/// `when` is of the predicate, also where the branch jumps on false.
+#[derive(Clone, Copy, Deserialize)]
+struct Guard {
+    pc: u32,
+    when: bool,
+}
+
+/// Where an operand can come from within its routine. A call or an indirect write between the two
+/// can change a variable. No origins at all is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Producer {
+    Constant(u16),
+    Variable(u8),
+    Result(u32),
+    Cell(u32),
+}
 
 #[derive(Deserialize)]
 struct Ir {

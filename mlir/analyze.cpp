@@ -4165,8 +4165,6 @@ void Analyzer::startup(Solution &solution) {
 }
 
 void Analyzer::collect(const z::Ends &tables, Solution &solution) {
-  for (auto entry : packed)
-    solution.packedRoutines.insert(uint16_t(entry.first));
   record = &solution.memory;
   Builder builder(module.getContext());
   if (!program.lost)
@@ -4236,18 +4234,17 @@ template <class Base> struct Settings : Base {
     trace = options.trace.getValue();
   }
   LogicalResult emit(ModuleOp module, const Solution &solution,
-                     const z::Roles *roles = nullptr,
-                     DominanceInfo *dominance = nullptr,
-                     const z::Equals *equals = nullptr) {
+                     const z::Roles *roles = nullptr) {
     unsigned changed = solution.annotate(module);
     if (trace)
       llvm::errs() << "z-analyze changed=" << changed << "\n";
     if (facts.empty())
       return success();
-    z::Told told{{},      {open.begin(), open.end()},
-                 globals, basis && leaveOut.empty(),
-                 roles,   dominance,
-                 equals};
+    z::Told told{{},
+                 {open.begin(), open.end()},
+                 globals,
+                 basis && leaveOut.empty(),
+                 roles};
     for (const std::string &name : assumed)
       if (name != leaveOut && (leaveOut != "ALL" || name == Found))
         told.assumed.push_back(name);
@@ -4530,19 +4527,13 @@ struct Export : Settings<PassWrapper<Export, OperationPass<ModuleOp>>> {
                      << " conflicts=" << roles->conflicts
                      << " visits=" << (cached ? 0 : roles->visits) << "\n";
     }
-    if (failed(emit(getOperation(), getAnalysis<Solution>(), roles,
-                    &getAnalysis<DominanceInfo>(),
-                    &getAnalysis<Structure>().equals)))
+    if (failed(emit(getOperation(), getAnalysis<Solution>(), roles)))
       signalPassFailure();
     markAllAnalysesPreserved();
   }
 };
 
 } // namespace
-
-const z::Equals &z::Roles::equalValues(AnalysisManager &manager) {
-  return manager.getAnalysis<Structure, ModuleOp>().equals;
-}
 
 void z::registerAnalysis() {
   PassRegistration<Analyze>();

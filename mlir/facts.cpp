@@ -2,8 +2,6 @@
 
 #include "facts.h"
 #include "basis.h"
-#include "emission.h"
-#include "idioms.h"
 #include "roles.h"
 #include "solution.h"
 #include "z.h"
@@ -53,92 +51,6 @@ struct Place {
   DenseI8ArrayAttr needs;
 };
 
-/// Project the promoted CFG onto instruction entries. Stack shuffles and
-/// branches inside an opcode can introduce several blocks at the same PC.
-using Flow = std::vector<SmallVector<unsigned, 4>>;
-static LogicalResult project(func::FuncOp fn, DominanceInfo &dom, Flow &flow,
-                             bool &irreducible) {
-  auto next = fn->getAttrOfType<DenseI32ArrayAttr>("z.source");
-  if (!next)
-    return success();
-  auto &prologue = fn.front();
-  if (prologue.getNumSuccessors() != 1)
-    return fn.emitError("missing entry branch");
-  llvm::MapVector<unsigned, Block *> starts;
-  llvm::DenseMap<Block *, unsigned> pc;
-  for (Block &block : llvm::drop_begin(fn.getBody())) {
-    auto loc = dyn_cast<FileLineColLoc>(block.getTerminator()->getLoc());
-    if (!loc || loc.getFilename() != "story")
-      return fn.emitError("missing source location");
-    if (starts.insert({loc.getLine(), &block}).second)
-      pc[&block] = loc.getLine();
-  }
-  if (starts.size() != size_t(next.size()))
-    return fn.emitError("incomplete instruction map");
-  Block *entry = prologue.getSuccessor(0);
-  llvm::DenseMap<Block *, SmallVector<Block *, 2>> edges;
-  for (auto [index, item] : llvm::enumerate(starts)) {
-    Block *start = item.second;
-    auto &out = edges[start];
-    SmallVector<Block *> work{start};
-    llvm::SmallPtrSet<Block *, 4> seen;
-    while (!work.empty()) {
-      for (auto *to : work.pop_back_val()->getSuccessors()) {
-        if (!seen.insert(to).second)
-          continue;
-        if (pc.contains(to))
-          out.push_back(to);
-        else
-          work.push_back(to);
-      }
-    }
-    if (out.size() > 2)
-      return fn.emitError("too many instruction successors");
-    if (out.size() == 2 && pc.lookup(out.back()) == unsigned(next[index]))
-      std::swap(out.front(), out.back());
-  }
-  // Visit the taken edge first so fallthrough stays adjacent in reverse
-  // postorder.
-  SmallVector<std::pair<Block *, bool>> stack{{entry, false}};
-  llvm::DenseSet<Block *> visited;
-  while (!stack.empty()) {
-    auto [block, done] = stack.pop_back_val();
-    if (!done) {
-      if (visited.insert(block).second) {
-        stack.emplace_back(block, true);
-        for (Block *to : edges[block])
-          stack.emplace_back(to, false);
-      }
-      continue;
-    }
-    auto *parent = dom.getNode(block);
-    if (block != entry) {
-      do {
-        parent = parent->getIDom();
-      } while (parent && !pc.contains(parent->getBlock()));
-    }
-    if (!parent || !pc.contains(block))
-      return fn.emitError("invalid instruction dominance");
-    auto &row = flow.emplace_back();
-    row.push_back(pc.lookup(block));
-    row.push_back(pc.lookup(parent->getBlock()));
-    for (Block *to : edges[block])
-      row.push_back(pc.lookup(to));
-  }
-  if (flow.size() != starts.size())
-    return fn.emitError("unreachable source instruction");
-  std::reverse(flow.begin(), flow.end());
-  llvm::DenseSet<unsigned> earlier;
-  for (auto &row : flow) {
-    earlier.insert(row.front());
-    for (auto target : ArrayRef<unsigned>(row).drop_front(2))
-      if (earlier.contains(target) &&
-          !dom.dominates(starts.lookup(target), starts.lookup(row.front())))
-        irreducible = true;
-  }
-  return success();
-}
-
 class Writer {
 public:
   Writer(ModuleOp module, const z::Told &told, const z::Solution &solution)
@@ -167,11 +79,6 @@ private:
   struct Code {
     std::optional<int> address;
     std::vector<Place> places;
-    Flow flow;
-    bool irreducible = false;
-    z::SourceFrame frame;
-    SmallVector<std::array<unsigned, 3>> bounds, loads;
-    std::optional<unsigned> arity;
   };
   std::vector<Code> routines;
   /// The operations that have globals, and where each global changes.
@@ -373,28 +280,8 @@ LogicalResult Writer::collect() {
   if (!module->getAttrOfType<StringAttr>("z.sha256") ||
       !module->getAttrOfType<DenseIntElementsAttr>("z.bytes"))
     return module.emitError("the file of facts needs the story of the module");
-  llvm::DenseMap<Operation *, unsigned> arities;
-  if (told.dominance)
-    module.walk([&](func::CallOp call) {
-      if (auto *target = symbols.lookup(call.getCallee())) {
-        auto given = call->getAttrOfType<IntegerAttr>("z.given");
-        auto &count = arities[target];
-        count = std::max(count, given ? unsigned(given.getInt())
-                                      : call.getNumOperands());
-      }
-    });
   for (auto function : module.getOps<func::FuncOp>()) {
     Code code;
-    if (told.dominance &&
-        failed(project(function, *told.dominance, code.flow, code.irreducible)))
-      return failure();
-    if (!code.flow.empty()) {
-      if (failed(code.frame.analyze(function, *told.equals, code.flow)))
-        return failure();
-      code.bounds = z::stringBounds(function, code.loads);
-    }
-    if (!code.flow.empty() && arities.contains(function))
-      code.arity = arities.lookup(function);
     if (auto address = function->getAttrOfType<IntegerAttr>("z.address"))
       code.address = address.getInt();
     for (Block &block : function.getBody())
@@ -453,12 +340,7 @@ void Writer::write(json::OStream &to) {
   to.object([&] {
     to.attributeArray("version", [&] {
       to.value(Major);
-      to.value(startup ? 5
-               : llvm::any_of(routines,
-                              [](const Code &c) { return !c.flow.empty(); })
-                   ? 4
-               : told.roles ? Minor
-                            : 1);
+      to.value(startup ? 5 : told.roles ? Minor : 1);
     });
     if (auto version = module->getAttrOfType<StringAttr>("z.dezorkify"))
       to.attribute("dezorkify", version.getValue());
@@ -493,58 +375,6 @@ void Writer::write(json::OStream &to) {
         to.object([&] {
           if (code.address)
             to.attribute("address", *code.address);
-          if (code.arity)
-            to.attribute("arity", *code.arity);
-          if (!code.flow.empty())
-            to.attributeArray("flow", [&] {
-              for (const auto &row : code.flow)
-                to.array([&] {
-                  for (unsigned word : row)
-                    to.value(word);
-                });
-            });
-          if (!code.flow.empty()) {
-            to.attribute("checked", code.frame.checked);
-            to.attribute("irreducible", code.irreducible);
-            to.attributeArray("frame", [&] {
-              for (auto &[pc, site] : code.frame.sites)
-                to.array([&] {
-                  to.value(pc);
-                  to.value(site.live);
-                  to.value(site.ordered);
-                  to.value(site.unusedResult);
-                  to.value(site.pops);
-                  to.value(site.alternatives);
-                  to.array([&] {
-                    for (auto input : site.inputs)
-                      to.value(input);
-                  });
-                  to.value(site.required);
-                  to.value(site.explicitStack);
-                  to.array([&] {
-                    for (auto user : site.users)
-                      to.value(user);
-                  });
-                });
-            });
-            to.attributeArray("load_bases", [&] {
-              for (auto base : code.frame.bases)
-                to.value(base);
-            });
-            auto records = [&](StringRef name, const auto &rows) {
-              if (!rows.empty())
-                to.attributeArray(name, [&] {
-                  for (auto &row : rows)
-                    to.array([&] {
-                      for (auto n : row)
-                        to.value(n);
-                    });
-                });
-            };
-            records("selects", code.frame.selects);
-            records("string_bounds", code.bounds);
-            records("checked_loads", code.loads);
-          }
           to.attributeArray("code", [&] {
             ArrayRef<Place> rest = code.places;
             while (!rest.empty()) {
@@ -559,36 +389,6 @@ void Writer::write(json::OStream &to) {
           });
         });
     });
-    if (told.roles && !told.roles->callbacks.empty())
-      to.attributeArray("callbacks", [&] {
-        for (auto &group : told.roles->callbacks)
-          to.object([&] {
-            to.attributeArray("sites", [&] {
-              for (auto [pc, index, word] : group.sites)
-                to.array([&] {
-                  to.value(pc);
-                  to.value(index);
-                  to.value(word);
-                });
-            });
-            to.attributeArray("witnesses", [&] {
-              for (auto word : group.witnesses)
-                to.value(word);
-            });
-          });
-      });
-    if (told.roles && !told.roles->types.empty())
-      to.attributeArray("types", [&] {
-        for (auto &[key, mask] : told.roles->types) {
-          auto [kind, id, field] = key;
-          to.array([&] {
-            to.value(kind);
-            to.value(id);
-            to.value(field);
-            to.value(mask);
-          });
-        }
-      });
     if (told.roles)
       to.attributeArray("roles", [&] {
         for (auto &entry : told.roles->words)

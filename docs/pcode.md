@@ -282,7 +282,7 @@ The runs in step end where a routine in dynamic memory is called or a jump goes 
 
 ## Adaptive recovery
 
-The LLVM 22 plugin registers `z-recover` as a module pipeline. On the output of `dezorkify pcode`, it writes [format 1.2 facts](facts.md#initializer-roles). Set `Z_PLUGIN` to the [built plugin](../README.md#linux-installation) for these commands.
+The LLVM 22 plugin registers `z-recover` as a module pipeline. On the output of `dezorkify pcode`, it writes [format 1.2 facts](facts.md#initializer-roles). Set `Z_PLUGIN` to the [built plugin](#the-plugin) for these commands.
 
 ```sh
 dezorkify pcode story.z5 > story.mlir
@@ -300,26 +300,17 @@ cmp a.json b.json
 
 The pipeline defaults to `globals=true basis=true`. Standalone `z-analyze` retains its existing defaults. Structural transformations beyond slot promotion remain outside this pipeline. Role demands do not feed speculative types or bounds back into the forward solve.
 
-## ZIL recovery
+## The plugin
 
-`zil` and `roundtrip` use a private lift with one entry block per instruction. An instruction can span several blocks. The function attribute `z.source` records the address after each instruction in entry order. The writer runs `builtin.module(z-recover{facts=facts.json globals=false basis=true})` to retain the assumptions behind [initializer roles](facts.md#initializer-roles) while omitting per-block global snapshots.
+`mlir/build.sh DIRECTORY` builds `z.so` with the tools of LLVM 22 under `LLVM`, by default `/usr/lib/llvm-22`. It uses irbridge to check LLVM 22 and the plugin and writes the manifest `z.json` beside `z.so`. Keep both files in place. Only the build needs Python.
 
-The plugin projects the MLIR control-flow graph into reverse postorder and uses `DominanceInfo` to identify immediate dominators. An edge to an earlier or equal node makes the graph irreducible if its destination does not dominate the source. The writer uses this result to select its loop representation. It still checks the projected edges against instruction encodings, since return branches and shared tails need source locations.
+To install the plugin system-wide, regenerate its manifest for the installed path.
 
-The private lift records local reads, definite writes, stack demand, consumed operands and stack results in `z.frame` before slot promotion. Each instruction occupies five entries in the order of `z.source`. The plugin propagates live local masks backwards over the projected edges and connects adjacent stack producers to consumers. A join ends an expression. Calls with no SSA users can still supply a physical stack slot to a later discard. Omitting the result requires zero demand at every successor and a promoted frame. The call itself always executes. A child or sibling lookup that feeds only a branch test can omit its stack store under the same demand check. A two-arm conditional with a single promoted stack result can become a value-producing COND when its guard and both arms preserve evaluation order.
+```sh
+sudo install -D -m 755 out/dialect/z.so /usr/local/lib/dezorkify/z.so
+irbridge resolve --major 22 --directory "$LLVM/bin" --tool mlir-opt \
+    --plugin /usr/local/lib/dezorkify/z.so > out/installed.json
+sudo install -m 644 out/installed.json /usr/local/lib/dezorkify/z.json
+```
 
-The equality analysis retains operand alternatives for neutral integer operations and idempotent bitwise operations. It propagates representatives in dominance order and treats block arguments as leaves. The rules only contract expressions, so one traversal closes this set of equalities. They do not rewrite the solver's memory versions or change the control-flow graph. A read with intervening writes cannot use a previous memory version. The writer checks stack consumption and literal spelling before extracting a cheaper form.
-
-## Initial memory accesses
-
-For an entry point with no arguments, the solver follows the deterministic
-prefix from the story image. Direct calls get separate SSA environments and
-share one byte image with their caller. Loads, stores and globals use that
-same image, including overlaps. Branches pass their selected operands to the
-next block. The solver records the first effective address of each memory
-instruction in `z.start_address`. It retains the ordinary `z.in` facts for
-all visits, including calls back into the entry routine.
-
-An unsupported operation, interpreter-owned header access or unknown value
-ends the prefix. The work allowance is one operation per byte of input to
-bound nonterminating code. Missing addresses convey no information.
+The tests of the plugin use `Z_PLUGIN` when set. Otherwise they check `/usr/local/lib/dezorkify/z.so` then `/usr/lib/dezorkify/z.so`. They read the manifest on first use and launch the recorded optimizer directly.
