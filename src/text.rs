@@ -3,13 +3,16 @@ use crate::{
     Story,
     layout::{Error, ErrorKind, Layout, Memory},
 };
+use retrochipmap::zmachine;
 
 /// The number of abbreviations (S 3.3).
-pub(crate) const ABBREVIATIONS: u32 = 96;
+pub(crate) const ABBREVIATIONS: u32 = zmachine::VERSIONS[2].abbreviations as u32;
 
 /// The alphabets (S 3.5.3). The first two characters of the last have their own rules.
-const ALPHABETS: &[u8; 78] =
-    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ  0123456789.,!?_#'\"/\\-:()";
+const ALPHABETS: &[u8; 78] = &zmachine::ALPHABET_V2;
+
+/// The Z-characters of a dictionary word from version 4 (S 3.7).
+const WORD: usize = zmachine::VERSIONS[3].word_zchars as usize;
 
 const NOWHERE: u8 = u8::MAX;
 
@@ -27,8 +30,7 @@ const PLACES: [u8; 256] = {
 };
 
 /// The characters of ZSCII from 155 when the story has no table of its own (S 3.8.5.3).
-pub(crate) const EXTRA: &str =
-    "äöüÄÖÜß»«ëïÿËÏáéíóúýÁÉÍÓÚÝàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛåÅøØãñõÃÑÕæÆçÇþðÞÐ£œŒ¡¿";
+pub(crate) const EXTRA: &str = zmachine::UNICODE;
 
 /// What the next Z-character continues.
 enum Pending {
@@ -100,7 +102,14 @@ impl Text<'_> {
         };
         let fixed = [
             (layout.abbreviations, 2 * ABBREVIATIONS),
-            (layout.alphabet, if layout.alphabet == 0 { 0 } else { 78 }),
+            (
+                layout.alphabet,
+                if layout.alphabet == 0 {
+                    0
+                } else {
+                    ALPHABETS.len() as u32
+                },
+            ),
             (layout.unicode, size(layout.unicode)),
         ];
         let entry = move |n| {
@@ -184,7 +193,7 @@ impl Text<'_> {
                 };
             }
             at += 2;
-            if word & 0x8000 != 0 || at >= end {
+            if word & zmachine::TEXT_END != 0 || at >= end {
                 return Ok(at);
             }
         }
@@ -247,9 +256,9 @@ impl Text<'_> {
     }
 
     /// Text as dictionaries hold it (S 3.7), in the first 4 bytes in version 3 and in 6 later.
-    pub fn encode(&self, text: &[u8]) -> [u8; 6] {
-        let mut codes = [5; 9];
-        let size = if self.layout.version == 3 { 6 } else { 9 };
+    pub fn encode(&self, text: &[u8]) -> [u8; WORD / 3 * 2] {
+        let mut codes = [zmachine::ZCHAR_PAD; WORD];
+        let size = usize::from(self.layout.format().word_zchars);
         let mut at = 0;
         for &zscii in text {
             let (code, count) = match (zscii, self.place(zscii)) {
@@ -265,7 +274,7 @@ impl Text<'_> {
                 }
             }
         }
-        let mut out = [0; 6];
+        let mut out = [0; WORD / 3 * 2];
         for (word, codes) in out.chunks_mut(2).zip(codes[..size].chunks(3)) {
             let packed = codes.iter().fold(0, |w, &c| w << 5 | u16::from(c));
             word.copy_from_slice(&packed.to_be_bytes());

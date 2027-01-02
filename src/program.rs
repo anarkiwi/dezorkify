@@ -419,7 +419,7 @@ impl<'a> Entries<'a> {
             first: at + 3,
             size: memory.byte(at)?.into(),
             count: u32::from((memory.word(at + 1)? as i16).unsigned_abs()),
-            encoded: if layout.version == 3 { 4 } else { 6 },
+            encoded: layout.format().word_bytes().into(),
         })
     }
 

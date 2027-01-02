@@ -585,9 +585,9 @@ impl Shared {
         let wanted = |pc: u32| {
             self.ran().code(pc).is_some() && !self.has_entry(pc) && self.claim(pc, locals)
         };
-        let values = match self.story.layout().version {
-            ..5 => 2 * u32::from(locals),
-            _ => 0,
+        let values = match self.story.layout().format().local_values {
+            true => 2 * u32::from(locals),
+            false => 0,
         };
         let starts = [self.owners[pc as usize].load(Relaxed) + 1 + values, pc];
         let region = Region::new(

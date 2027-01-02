@@ -68,7 +68,7 @@ pub struct Error { pub address: u32, pub kind: ErrorKind }   // std::error::Erro
 
 ## Rules
 
-1. One table holds the opcodes: the versions that have each, its name, and whether it stores, branches or has inline text. Nothing else in the crate tests for an opcode's version. The version tests for addresses, object entries and text live in `Layout` or beside the table that they read.
+1. One table holds the opcodes: the versions that have each, its name, and whether it stores, branches or has inline text. It is `zmachine::OPCODES` of [retrochipmap](https://github.com/anarkiwi/retrochipmap), which also has the header's addresses, the sizes of object entries and dictionary words, the alphabets and the default Unicode table. Nothing else in the crate tests for an opcode's version. The version tests for addresses, object entries and text live in `Layout` or beside the table that they read.
 2. Names are those of the Inform column in S 14, for the version of the story: `call` in version 3 and `call_vs` from 4, `sread` to version 4 and `aread` from 5, `not` for both encodings, `pop` to version 4 and `catch` from 5.
 3. An opcode that the version does not have is an error. S 14.2.1 lets an interpreter ignore extended opcodes from 29. The decoder accepts 29 in version 6 only and rejects the other undefined ones. In version 4 it recognizes the operandless EXT 21 emitted by Infocom’s `CLEAN-STACK?` as `pop`.
 4. Operand types follow S 4.4. An omitted type ends the list. A given operand after an omitted one is an error. `call_vs2` and `call_vn2` have two bytes of types.
@@ -190,7 +190,7 @@ A part that cannot be read is null and its error is in `errors`, and the other p
 
 | Check | Source of truth |
 | --- | --- |
-| `tests/decode.rs` | Instructions encoded by hand, and `tests/opcodes.tsv`, transcribed from S 14 |
+| `tests/decode.rs` | Instructions encoded by hand, and every opcode of retrochipmap's table of S 14 |
 | `tests/fixtures.rs` | A program that Inform 6 compiles for every version, against `txd`, and version 7 against version 8 because `txd` cannot open version 7 |
 | `tests/stories.rs` | Stories that `tests/stories.toml` pins and pyfixturecache keeps, against `txd`, and the routines that a run calls against the listing. Run `fixturecache fetch tests/stories.toml` first. No story file is committed |
 | `tests/audit.rs` | Programs that Inform 6 compiles, clean and with one planted conflict of each type |

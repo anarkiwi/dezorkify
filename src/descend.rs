@@ -279,7 +279,7 @@ impl<'a> Decoder<'a> {
         let mut ends = vec![0; layout.length as usize + 2];
         for at in (0..layout.length).rev() {
             ends[at as usize] = match memory.word(at) {
-                Ok(word) if word & 0x8000 != 0 => at + 2,
+                Ok(word) if word & retrochipmap::zmachine::TEXT_END != 0 => at + 2,
                 _ => ends[at as usize + 2],
             };
         }

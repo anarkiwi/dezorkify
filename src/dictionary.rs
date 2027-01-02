@@ -20,7 +20,7 @@ impl Story {
         let at = start + 1 + u32::from(memory.byte(start)?);
         let size = u32::from(memory.byte(at)?);
         let count = u32::from((memory.word(at + 1)? as i16).unsigned_abs());
-        let encoded = if self.layout.version == 3 { 4 } else { 6 };
+        let encoded = u32::from(self.layout.format().word_bytes());
         if count > 0 && size < encoded {
             return Err(ErrorKind::Entry.at(at));
         }
