@@ -1,4 +1,5 @@
 //! The header, packed addresses and checked reads.
+use retrochipmap::{ZVersion, zmachine};
 use thiserror::Error as ThisError;
 
 /// What is wrong, and where.
@@ -117,59 +118,61 @@ pub struct Layout {
 }
 
 /// The size of the header.
-pub(crate) const HEADER: u32 = 64;
+pub(crate) const HEADER: u32 = zmachine::HEADER_BYTES;
 
 impl Layout {
     pub(crate) fn new(bytes: &[u8]) -> Result<Layout, Error> {
         let file = Memory { copy: &[], bytes };
         let version = file.byte(0)?;
-        // The units of packed addresses (S 1.2.3) and of the length (S 11.1.6).
-        let (scale, unit) = match version {
-            3 => (2, 2),
-            4 | 5 => (4, 4),
-            6 | 7 => (4, 8),
-            8 => (8, 8),
-            _ => return Err(ErrorKind::Version(version).at(0)),
+        let Some(form) = zmachine::version(version).filter(|_| version >= 3) else {
+            return Err(ErrorKind::Version(version).at(0));
         };
         file.slice(0, HEADER)?;
         let word = |at| file.word(at).map(u32::from);
-        let size = u32::try_from(bytes.len()).map_err(|_| ErrorKind::Length.at(0x1a))?;
-        let length = match word(0x1a)? * unit {
+        let at = zmachine::HEADER_LENGTH;
+        let size = u32::try_from(bytes.len()).map_err(|_| ErrorKind::Length.at(at))?;
+        let length = match word(at)? * u32::from(form.length_scale) {
             0 => size,
             n if (HEADER..=size).contains(&n) => n,
-            _ => return Err(ErrorKind::Length.at(0x1a)),
+            _ => return Err(ErrorKind::Length.at(at)),
         };
-        let offset = |at| match version {
-            6 | 7 => Ok(8 * word(at)?),
-            _ => Ok(0),
+        let offset = |at| match form.packed_offsets {
+            true => Ok(8 * word(at)?),
+            false => Ok(0),
         };
         let mut layout = Layout {
             version,
             length,
-            initial_pc: word(0x06)?,
-            high: word(0x04)?,
-            static_base: word(0x0e)?,
-            dictionary: word(0x08)?,
-            objects: word(0x0a)?,
-            globals: word(0x0c)?,
-            abbreviations: word(0x18)?,
+            initial_pc: word(zmachine::HEADER_INITIAL_PC)?,
+            high: word(zmachine::HEADER_HIGH_MEMORY)?,
+            static_base: word(zmachine::HEADER_STATIC_MEMORY)?,
+            dictionary: word(zmachine::HEADER_DICTIONARY)?,
+            objects: word(zmachine::HEADER_OBJECTS)?,
+            globals: word(zmachine::HEADER_GLOBALS)?,
+            abbreviations: word(zmachine::HEADER_ABBREVIATIONS)?,
             alphabet: 0,
             unicode: 0,
-            scale,
-            routines: offset(0x28)?,
-            strings: offset(0x2a)?,
+            scale: form.packed_scale.into(),
+            routines: offset(zmachine::HEADER_ROUTINES_OFFSET)?,
+            strings: offset(zmachine::HEADER_STRINGS_OFFSET)?,
         };
-        if version == 6 {
+        if form.packed_main {
             layout.initial_pc = layout.routine(layout.initial_pc as u16) + 1;
         }
-        if version >= 5 {
-            layout.alphabet = word(0x34)?;
-            let extension = word(0x36)?;
-            if extension != 0 && word(extension)? >= 3 {
-                layout.unicode = word(extension + 6)?;
+        if form.own_tables {
+            layout.alphabet = word(zmachine::HEADER_ALPHABET)?;
+            let extension = word(zmachine::HEADER_EXTENSION)?;
+            let table = zmachine::EXTENSION_UNICODE;
+            if extension != 0 && word(extension)? >= table {
+                layout.unicode = word(extension + 2 * table)?;
             }
         }
         Ok(layout)
+    }
+
+    /// What the version fixes of the format.
+    pub(crate) fn format(&self) -> ZVersion {
+        zmachine::VERSIONS[usize::from(self.version) - 1]
     }
 
     /// The address of a routine (S 1.2.3).
@@ -224,10 +227,14 @@ impl Layout {
     /// The first instruction and the number of locals of the routine at an address (S 5.2).
     pub(crate) fn header(&self, memory: Memory, address: u32) -> Result<(u32, u32), Error> {
         let locals = u32::from(memory.byte(address)?);
-        if locals > 15 {
+        if locals > zmachine::ROUTINE_LOCALS.into() {
             return Err(ErrorKind::Locals.at(address));
         }
-        let values = if self.version < 5 { 2 * locals } else { 0 };
+        let values = if self.format().local_values {
+            2 * locals
+        } else {
+            0
+        };
         memory.byte(address + values)?;
         Ok((address + 1 + values, locals))
     }

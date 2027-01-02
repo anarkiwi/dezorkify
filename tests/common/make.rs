@@ -1,6 +1,7 @@
 //! Random stories that mix all operations with values at the edges.
 #![allow(dead_code)]
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
+use retrochipmap::{ZKind, ZOpcode, zmachine};
 
 /// Dynamic memory: the header, globals, an object table, and tables that anything can write to.
 pub const GLOBALS: usize = 0x40;
@@ -40,22 +41,21 @@ impl Form {
     }
 }
 
+/// The encodings of a version in the order of the Standard's table (S 14), with no extended
+/// opcode before version 5.
 pub fn forms(version: u8) -> Vec<Form> {
-    let table = include_str!("../opcodes.tsv").lines().skip(1);
-    let form = |line: &'static str| {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let number = |n: usize| fields[n].parse::<u8>().unwrap();
-        let flag = |c| fields.get(5).is_some_and(|f| f.contains(c));
-        (number(2)..=number(3)).contains(&version).then(|| Form {
-            kind: fields[0],
-            number: number(1),
-            name: fields[4],
-            store: flag('S'),
-            branch: flag('B'),
-            text: flag('T'),
-        })
+    let mut rows = zmachine::OPCODES.to_vec();
+    rows.retain(|row| row.covers(version) && (row.kind != ZKind::Ext || version >= 5));
+    rows.sort_by_key(|row| (row.kind as u8, row.number));
+    let form = |row: &ZOpcode| Form {
+        kind: ["2OP", "1OP", "0OP", "VAR", "EXT"][row.kind as usize],
+        number: row.number,
+        name: row.op.name(),
+        store: row.flags & zmachine::OP_STORE != 0,
+        branch: row.flags & zmachine::OP_BRANCH != 0,
+        text: row.flags & zmachine::OP_TEXT != 0,
     };
-    table.filter_map(form).collect()
+    rows.iter().map(form).collect()
 }
 
 #[derive(Clone, Copy)]

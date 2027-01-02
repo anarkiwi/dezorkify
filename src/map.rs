@@ -99,7 +99,7 @@ impl Map {
         }
         if let Ok(words) = story.dictionary() {
             let last = words.last().map(|w| (w.address, w.data.len() as u32));
-            let encoded = if layout.version == 3 { 4 } else { 6 };
+            let encoded = u32::from(layout.format().word_bytes());
             let head = memory.byte(layout.dictionary).map_or(0, u32::from) + 4;
             let end = last.map_or(layout.dictionary + head, |(at, data)| at + encoded + data);
             map.fill(layout.dictionary, end, Kind::Table);
@@ -107,7 +107,7 @@ impl Map {
             map.values.extend(words.iter().map(|w| values(w.address)));
         }
         if layout.version >= 5
-            && let Ok(at @ 1..) = memory.word(0x36)
+            && let Ok(at @ 1..) = memory.word(retrochipmap::zmachine::HEADER_EXTENSION)
             && let Ok(count) = memory.word(at.into())
         {
             let at = u32::from(at);

@@ -16,6 +16,7 @@
 use super::{Call, Core, FULL, Find, Finder, Reply};
 use crate::{
     Layout, Op, Story,
+    object::Shape,
     program::{Code, Header, Known, Lazy, RETURN, WINDOW, kind},
     snapshot::PAGE,
 };
@@ -1203,10 +1204,8 @@ impl Build<'_, '_> {
     /// The address of a byte or a word in the entry of an object, after a check that all of it is in
     /// the window. That of object 0 is before the first entry.
     fn object(&mut self, state: &mut State, object: Value, place: i64) -> Value {
-        let (defaults, size) = match self.region.layout.version {
-            3 => (62, 9),
-            _ => (126, 14),
-        };
+        let shape = Shape::of(self.region.layout.version);
+        let (defaults, size) = (i64::from(shape.defaults), i64::from(shape.entry));
         let first = i64::from(self.region.layout.objects) + defaults - size;
         let last = ((self.region.limit - first) / size - 1).max(-1);
         if self.most(state, object) > last {

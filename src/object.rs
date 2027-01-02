@@ -6,8 +6,42 @@ use crate::{
     program::WINDOW,
     text::Text,
 };
+use retrochipmap::{ZVersion, zmachine};
 use serde::Serialize;
 use std::borrow::Cow;
+
+/// The sizes of the object table of a version (S 12): the defaults, an entry, its attributes and
+/// one of its links.
+#[derive(Clone, Copy)]
+pub(crate) struct Shape {
+    pub defaults: u32,
+    pub entry: u32,
+    pub flags: u32,
+    pub link: u32,
+}
+
+impl Shape {
+    const SMALL: Shape = Shape::new(zmachine::VERSIONS[2]);
+    const LARGE: Shape = Shape::new(zmachine::VERSIONS[3]);
+
+    const fn new(form: ZVersion) -> Shape {
+        Shape {
+            defaults: form.defaults_bytes() as u32,
+            entry: form.entry_bytes() as u32,
+            flags: form.attribute_bytes as u32,
+            link: form.link_bytes as u32,
+        }
+    }
+
+    /// That of a supported version.
+    #[inline(always)]
+    pub const fn of(version: u8) -> Shape {
+        match version {
+            3 => Shape::SMALL,
+            _ => Shape::LARGE,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Object {
@@ -64,6 +98,7 @@ impl Story {
 #[derive(Clone, Copy)]
 struct Table<'a> {
     text: Text<'a>,
+    shape: Shape,
     /// The bytes of attributes and of an object number.
     flags: u32,
     link: u32,
@@ -72,20 +107,24 @@ struct Table<'a> {
 impl<'a> Table<'a> {
     fn new(story: &'a Story, memory: Memory<'a>) -> Self {
         let layout = &story.layout;
-        let (flags, link) = if layout.version == 3 { (4, 1) } else { (6, 2) };
+        let shape = Shape::of(layout.version);
         let text = Text { memory, layout };
-        Table { text, flags, link }
+        Table {
+            text,
+            shape,
+            flags: shape.flags,
+            link: shape.link,
+        }
     }
 
     /// The bytes of an entry.
     fn size(self) -> u32 {
-        self.flags + 3 * self.link + 2
+        self.shape.entry
     }
 
     /// The address of the entry of an object from 1.
     fn entry(self, id: u16) -> u32 {
-        let defaults = if self.link == 1 { 62 } else { 126 };
-        self.text.layout.objects + defaults + (u32::from(id) - 1) * self.size()
+        self.text.layout.objects + self.shape.defaults + (u32::from(id) - 1) * self.size()
     }
 
     fn count(self) -> Result<u16, Error> {
@@ -302,20 +341,19 @@ impl Machine {
     /// story asks for a property of what is no object (docs/vm.md, rule 12).
     #[inline(always)]
     fn entry(&self, object: u16, place: u32) -> u16 {
-        let (defaults, size) = match self.layout.version {
-            3 => (62, 9),
-            _ => (126, 14),
-        };
+        let Shape {
+            defaults,
+            entry: size,
+            ..
+        } = Shape::of(self.layout.version);
         (self.layout.objects + defaults + u32::from(object) * size - size + place) as u16
     }
 
     /// The address of a relative of an object.
     #[inline(always)]
     fn relative_place(&self, object: u16, which: Relative) -> u16 {
-        match self.layout.version {
-            3 => self.entry(object, 4 + which as u32),
-            _ => self.entry(object, 6 + 2 * which as u32),
-        }
+        let Shape { flags, link, .. } = Shape::of(self.layout.version);
+        self.entry(object, flags + link * which as u32)
     }
 
     #[inline(always)]
@@ -382,7 +420,7 @@ impl Machine {
     /// Whether there is such an object and such an attribute.
     #[inline(always)]
     fn has_attributes(&self, object: u16, attribute: u16) -> bool {
-        object != 0 && attribute < if self.layout.version == 3 { 32 } else { 48 }
+        object != 0 && attribute < 8 * Shape::of(self.layout.version).flags as u16
     }
 
     /// The address and the bit of an attribute.
@@ -424,7 +462,7 @@ impl Machine {
     /// The address of the property table of an object.
     #[inline(always)]
     pub(crate) fn properties_of<O: Observer>(&mut self, o: &mut O, object: u16) -> Step<u16> {
-        let place = if self.layout.version == 3 { 7 } else { 12 };
+        let place = Shape::of(self.layout.version).entry - 2;
         self.word(o, self.entry(object, place))
     }
 

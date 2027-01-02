@@ -12,7 +12,8 @@ use std::mem::take;
 impl Machine {
     /// Whether a key ends a line (S 10.5.2.1).
     pub(crate) fn ends_line(&self, key: u8) -> bool {
-        let table = u16::from_be_bytes([self.core.memory[0x2e], self.core.memory[0x2f]]);
+        let at = retrochipmap::zmachine::HEADER_TERMINATORS as usize;
+        let table = u16::from_be_bytes([self.core.memory[at], self.core.memory[at + 1]]);
         let mut keys = self.core.memory[usize::from(table)..].iter();
         key == 13
             || self.layout.version >= 5
@@ -243,7 +244,7 @@ impl Machine {
 
     /// The address of the entry for a word in the window, or 0.
     fn find_word(&mut self, o: &mut Events, dictionary: u32, at: u16, size: u16) -> Step<u16> {
-        let encoded_size = if self.layout.version == 3 { 4 } else { 6 };
+        let encoded_size = u32::from(self.layout.format().word_bytes());
         let encode = |texts: Text, word: &[u8]| {
             let encoded = texts.encode(word);
             let encoded = encoded[..encoded_size as usize].iter();

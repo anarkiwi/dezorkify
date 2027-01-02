@@ -60,7 +60,10 @@ impl Story {
     pub(crate) fn checksum(&self) -> Checksum {
         let body = &self.bytes()[HEADER as usize..self.layout().length as usize];
         Checksum {
-            header: u16::from_be_bytes([self.bytes()[0x1c], self.bytes()[0x1d]]),
+            header: self
+                .memory()
+                .word(retrochipmap::zmachine::HEADER_CHECKSUM)
+                .unwrap_or(0),
             computed: body.iter().map(|&b| u32::from(b)).sum::<u32>() as u16,
         }
     }
@@ -73,9 +76,9 @@ impl Info {
         Ok(Info {
             schema: SCHEMA,
             version: layout.version,
-            release: memory.word(2)?,
+            release: memory.word(retrochipmap::zmachine::HEADER_RELEASE)?,
             serial: memory
-                .slice(0x12, 6)?
+                .slice(retrochipmap::zmachine::HEADER_SERIAL, 6)?
                 .iter()
                 .map(|&b| char::from(b))
                 .collect(),

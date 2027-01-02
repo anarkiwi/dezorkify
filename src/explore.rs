@@ -5,7 +5,7 @@
 //! before the instruction that reads it, until the branch goes the other way. Play goes on from there.
 use crate::{
     Config, Fault, Input, Insn, Machine, Observer, Op, Operand, Pcs, Program, Snapshot, Stop,
-    batch::each, descend::disassemble, machine::Random, program::global,
+    batch::each, descend::disassemble, layout::HEADER, machine::Random, program::global,
 };
 use serde::{Serialize, Serializer};
 use std::{
@@ -25,8 +25,6 @@ const WITNESSES: usize = 3;
 const AFTER: usize = 6;
 /// The words of a random line, at most.
 const WORDS: u16 = 4;
-/// The bytes of the header.
-const HEADER: u32 = 64;
 
 /// One way that a branch can go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]

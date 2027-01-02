@@ -172,7 +172,7 @@ fn relative(next: u32, offset: i16) -> i64 {
 
 /// The address after the text at an address.
 pub(crate) fn text_end(memory: Memory, mut at: u32) -> Result<u32, Error> {
-    while memory.word(at)? & 0x8000 == 0 {
+    while memory.word(at)? & retrochipmap::zmachine::TEXT_END == 0 {
         at += 2;
     }
     Ok(at + 2)
@@ -210,7 +210,7 @@ pub(crate) fn decode_with(
             let types = 0x5fff + (u16::from(first & 0x40) << 8) + (u16::from(first & 0x20) << 7);
             (opcode::TWO + (number & 31), Some(types))
         }
-        0xbe => (opcode::EXT + usize::from(byte()?), None),
+        retrochipmap::zmachine::OPCODE_EXTENDED => (opcode::EXT + usize::from(byte()?), None),
         0xb0..=0xbf => (opcode::ZERO + (number & 15), Some(0xffff)),
         0x80..=0xaf => {
             let types = u16::from(first & 0x30) << 10 | 0x3fff;
@@ -229,7 +229,7 @@ pub(crate) fn decode_with(
     let form = opcode::form(layout.version, slot).ok_or(ErrorKind::Opcode.at(pc))?;
     let has = |f| form.flags & f != 0;
     let given = types.map_or(1 + u8::from(has(flag::D)), |_| 0);
-    let head = 1 + u8::from(first == 0xbe) + given;
+    let head = 1 + u8::from(first == retrochipmap::zmachine::OPCODE_EXTENDED) + given;
     let types = match types {
         Some(types) => types,
         None => u16::from_be_bytes([byte()?, if has(flag::D) { byte()? } else { 0xff }]),

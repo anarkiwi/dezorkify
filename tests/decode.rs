@@ -1,5 +1,6 @@
 //! Instructions encoded by hand, and the opcodes of the Standard in every version.
 use dezorkify::{Audit, Basis, Branch, Kind, Operand::*, Story, Target, audit, disassemble};
+use retrochipmap::{ZKind, ZOpcode, zmachine};
 
 const CODE: usize = 0x200;
 
@@ -29,52 +30,42 @@ fn decode(version: u8, code: &[u8]) -> Result<dezorkify::Insn, dezorkify::Error>
 
 #[test]
 fn every_opcode_in_every_version() {
-    let table = include_str!("opcodes.tsv");
-    let rows: Vec<Vec<&str>> = table
-        .lines()
-        .skip(1)
-        .map(|l| l.split('\t').collect())
-        .collect();
-    let number = |s: &str| s.parse::<u8>().unwrap();
+    let has = |row: ZOpcode, flag| row.flags & flag != 0;
     for version in 3..=8 {
-        for kind in ["2OP", "1OP", "0OP", "VAR", "EXT"] {
+        for kind in [ZKind::Two, ZKind::One, ZKind::Zero, ZKind::Var, ZKind::Ext] {
             let count = match kind {
-                "2OP" | "VAR" => 32,
-                "EXT" => 255,
+                ZKind::Two | ZKind::Var => 32,
+                ZKind::Ext => 255,
                 _ => 16,
             };
             for n in 0..count {
-                if (kind, n) == ("0OP", 14) || kind == "EXT" && version < 5 {
+                if (kind, n) == (ZKind::Zero, 14) || kind == ZKind::Ext && version < 5 {
                     continue;
                 }
                 let mut code = match kind {
-                    "2OP" => vec![n, 1, 2],
-                    "1OP" => vec![0x90 | n, 1],
-                    "0OP" => vec![0xb0 | n],
-                    "VAR" if matches!(n, 12 | 26) => vec![0xe0 | n, 0x5f, 0xff, 1, 2],
-                    "VAR" => vec![0xe0 | n, 0x5f, 1, 2],
-                    _ => vec![0xbe, n, 0x5f, 1, 2],
+                    ZKind::Two => vec![n, 1, 2],
+                    ZKind::One => vec![0x90 | n, 1],
+                    ZKind::Zero => vec![0xb0 | n],
+                    ZKind::Var if matches!(n, 12 | 26) => vec![0xe0 | n, 0x5f, 0xff, 1, 2],
+                    ZKind::Var => vec![0xe0 | n, 0x5f, 1, 2],
+                    ZKind::Ext => vec![0xbe, n, 0x5f, 1, 2],
                 };
-                let row = rows.iter().find(|r| {
-                    r[0] == kind
-                        && number(r[1]) == n
-                        && (number(r[2])..=number(r[3])).contains(&version)
-                });
-                let what = format!("version {version} {kind}:{n}");
-                let Some(row) = row else {
+                let what = format!("version {version} {kind:?}:{n}");
+                let Some(row) = zmachine::opcode(version, kind, n) else {
                     code.extend([0xff; 4]);
                     assert!(decode(version, &code).is_err(), "{what} does not exist");
                     continue;
                 };
-                let (stores, branches) = (row[5].contains('S'), row[5].contains('B'));
+                let stores = has(row, zmachine::OP_STORE);
+                let branches = has(row, zmachine::OP_BRANCH);
                 code.extend(stores.then_some(0x11));
                 code.extend(branches.then_some(0xc1));
-                let text = row[5].contains('T').then_some((CODE + code.len()) as u32);
+                let text = has(row, zmachine::OP_TEXT).then_some((CODE + code.len()) as u32);
                 if text.is_some() {
                     code.extend([0x94, 0xa5]);
                 }
                 let i = decode(version, &code).unwrap_or_else(|e| panic!("{what}: {e}"));
-                assert_eq!(i.op.name(), row[4], "{what}");
+                assert_eq!(i.op, row.op, "{what}");
                 assert_eq!(i.store, stores.then_some(0x11), "{what}");
                 let taken = Branch {
                     when: true,
@@ -84,8 +75,8 @@ fn every_opcode_in_every_version() {
                 assert_eq!(i.text, text, "{what}");
                 assert_eq!(i.next as usize, CODE + code.len(), "{what}");
                 let operands: &[_] = match kind {
-                    "0OP" => &[],
-                    "1OP" => &[Small(1)],
+                    ZKind::Zero => &[],
+                    ZKind::One => &[Small(1)],
                     _ => &[Small(1), Small(2)],
                 };
                 assert_eq!(i.operands(), operands, "{what}");

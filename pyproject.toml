@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Software Development :: Disassemblers",
     "Topic :: System :: Emulators",
 ]
-dependencies = ["numpy>=2"]
+dependencies = ["numpy>=2", "retrochipmap>=0.3,<0.4"]
 
 [project.optional-dependencies]
 dev = ["black", "maturin>=1.5,<2", "mypy", "pylint", "pyfixturecache==0.1.0", "pysayme>=0.17", "pytest", "pytest-cov", "pytest-xdist"]
