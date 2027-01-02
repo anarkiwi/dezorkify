@@ -209,7 +209,7 @@ impl Machine {
         set(0x32, 1);
         set(0x33, 1);
         let flags = self.program.story().bytes()[1];
-        if version == 3 {
+        if version <= 3 {
             // A status line and an upper window, and a font of fixed pitch.
             return set(1, flags & !0x50 | 0x20);
         }
@@ -368,7 +368,7 @@ impl Machine {
             (windows[0][Y], windows[0][HEIGHT]) = (height + 1, rows - height);
             keep_cursor(&mut windows[0]);
         } else {
-            let kept = if version == 3 { 0 } else { height };
+            let kept = if version <= 3 { 0 } else { height };
             self.upper.blank(kept.into(), 0, true);
         }
         keep_cursor(&mut self.state.screen.windows[1]);

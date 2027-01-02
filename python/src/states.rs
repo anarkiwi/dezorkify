@@ -284,7 +284,7 @@ impl States {
     }
 
     fn score<'py>(&self, py: Python<'py>) -> Option<Column<'py, i16>> {
-        if self.program.story().layout().version != 3 {
+        if self.program.story().layout().version > 3 {
             return None;
         }
         let scores = self.all.iter().map(|s| s.score(&self.program));

@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "dezorkify"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "clap",
  "cranelift",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "dezorkify-python"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dezorkify",
  "mimalloc",

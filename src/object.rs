@@ -37,7 +37,7 @@ impl Shape {
     #[inline(always)]
     pub const fn of(version: u8) -> Shape {
         match version {
-            3 => Shape::SMALL,
+            ..=3 => Shape::SMALL,
             _ => Shape::LARGE,
         }
     }
@@ -166,7 +166,7 @@ impl<'a> Table<'a> {
         let mut name = String::new();
         if from != end {
             let bound = self.text.memory.until(end);
-            self.text.expand(bound, from, u32::MAX, true, &mut name)?;
+            self.text.expand(bound, from, u32::MAX, &mut name)?;
         }
         Ok(name)
     }
@@ -368,7 +368,7 @@ impl Machine {
         }
         let at = self.relative_place(object, which);
         match self.layout.version {
-            3 => Ok(self.byte(o, at)?.into()),
+            ..=3 => Ok(self.byte(o, at)?.into()),
             _ => self.word(o, at),
         }
     }
@@ -382,7 +382,7 @@ impl Machine {
     ) -> Step<()> {
         let at = self.relative_place(object, which);
         match self.layout.version {
-            3 => self.set_byte(o, at, other as u8),
+            ..=3 => self.set_byte(o, at, other as u8),
             _ => self.set_word(o, at, other),
         }
     }
@@ -472,7 +472,7 @@ impl Machine {
         let first = u16::from(self.byte(o, at)?);
         let data = at.wrapping_add(1);
         Ok(match self.layout.version {
-            3 => (first & 31, data, (first >> 5) + 1),
+            ..=3 => (first & 31, data, (first >> 5) + 1),
             _ if first & 0x80 == 0 => (first & 63, data, (first >> 6) + 1),
             _ => {
                 let size = long_size(self.byte(o, data)?);
@@ -564,7 +564,7 @@ impl Machine {
         }
         let before = self.byte(o, data - 1)?;
         Ok(match self.layout.version {
-            3 => u16::from(before >> 5) + 1,
+            ..=3 => u16::from(before >> 5) + 1,
             _ if before & 0x80 == 0 => u16::from(before >> 6) + 1,
             _ => long_size(before),
         })

@@ -1,6 +1,6 @@
 # Virtual machine
 
-Specification of the Z-machine that solvers and analyzers run in parallel. It covers versions 3 to 8 and builds on the [decoder](decoder.md). S cites the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html). The [provenance rules](decoder.md#provenance) of the decoder hold here too: no other interpreter is read.
+Specification of the Z-machine that solvers and analyzers run in parallel. It covers versions 1 to 8 and builds on the [decoder](decoder.md). S cites the [Z-Machine Standards Document 1.1](https://inform-fiction.org/zmachine/standards/z1point1/index.html). The [provenance rules](decoder.md#provenance) of the decoder hold here too: no other interpreter is read.
 
 ## Shape
 
@@ -69,7 +69,7 @@ impl Objects<'_> {          // reads memory and never faults: 0, false, None or 
     pub fn count(&self) -> u16;              // of the story file. The first is 1
     pub fn parent(&self, id: u16) -> u16;    // and `sibling` and `child`
     pub fn attribute(&self, id: u16, number: u16) -> bool;
-    pub fn attributes(&self, id: u16) -> &[u8];      // 4 bytes in version 3 and 6 later, attribute 0 in the highest bit
+    pub fn attributes(&self, id: u16) -> &[u8];      // 4 bytes to version 3 and 6 later, attribute 0 in the highest bit
     pub fn property(&self, id: u16, number: u8) -> Option<&[u8]>;   // of the object itself, without the default
     pub fn name(&self, id: u16) -> String;
     pub fn get(&self, id: u16) -> Option<Object>;
@@ -140,7 +140,7 @@ pub struct Repeated { pub turns: Vec<Turn>, pub end: End, pub last: Snapshot }
 pub struct Turn { pub changes: Vec<Range<u32>>, pub text: String, pub draws: u32, pub restarts: u32,
                   pub frames: u32, pub steps: u64, pub stop: Stop }   // changes: against the state before the turn
 pub enum End { Repeats { tail: usize, period: usize }, Quit, Fault(Fault), Budget, Turns, Refused(InputError), Cancelled }   // Cancelled: only `repeat_until`, which takes a flag to end it
-impl Machine { pub fn score(&self) -> Option<i16>; }   // version 3 score games, S 8.2.3.1
+impl Machine { pub fn score(&self) -> Option<i16>; }   // score games to version 3, S 8.2.3.1
 ```
 
 `repeat` gives a line prompt the next of `lines`, from the start again after the last, and a key prompt `key`. A turn is one input. A state is a snapshot together with the place in `lines`. The machine is deterministic, so the first state that comes again proves all later turns: `tail` turns come before it and `period` turns go round. Hashes only find candidates, and equality decides. Undo levels count too, unless no turn between the two states ran `restore_undo`. What the upper window shows is left out, as no later run depends on it. Timers do not fire. The result holds for this start, these inputs and these draws only. `Quit` and `restarts` are exact, and `last` has the frames at the end, which tell endings apart. What an ending means to a player is not known. `repeat` runs as the job of a batch would, so many can run in parallel.
@@ -183,7 +183,7 @@ These rules let an observer keep the last writer of each address and the stack o
 4. Random numbers follow Frotz, so that runs can be compared. The state is a `u32`, at first the seed. A draw sets it to `state * 22695477 + 1` and takes bits 16 to 30 as `r`. `random n` for positive `n` stores `r mod n + 1`. `random 0` sets the state to the seed. `random -n` with `n` from 1000 sets the state to `n`. Below 1000 it starts the sequence 1, 2, ... n, 1, ..., taken mod the range and plus 1 as in `(counter mod range) + 1` with the counter from 0. A seed of 0 is taken as 1. A draw that `choose` gave replaces the next result of `random` with a positive range `n`: `d` from 1 to `n` is the result, and any other `d` becomes `(d - 1) mod n + 1`, with 0 as 65536. It does not advance the generator. `choose` replaces draws that are left, `reseed` and `random` with 0 or less leave them, and snapshots have them.
 5. `save` and `restore` to files report failure. `save_undo` and `restore_undo` work, with at least 8 levels. `restart` works and does not reset the random numbers. `verify` tells the truth. `piracy` branches.
 6. Output stream 3 nests to 16 levels. Stream 2 goes to `transcript`. Stream 4 is dropped.
-7. `text` is what goes to the lower window, unwrapped, with `\n` for ZSCII 13. `upper` is the upper window as rows without trailing spaces, as it is when the output is taken. In version 3 the status line is not in `upper`. In version 6 text of window 0 is `text`, `windows` has the text of all windows, where text that follows other text of the same window joins it, and picture, mouse and menu operations have no effect: `picture_data` does not branch, `make_menu` does not branch.
+7. `text` is what goes to the lower window, unwrapped, with `\n` for ZSCII 13. `upper` is the upper window as rows without trailing spaces, as it is when the output is taken. To version 3 the status line is not in `upper`. In version 6 text of window 0 is `text`, `windows` has the text of all windows, where text that follows other text of the same window joins it, and picture, mouse and menu operations have no effect: `picture_data` does not branch, `make_menu` does not branch.
 8. The header is set as S 11 asks: columns, rows, interpreter number and version, standard revision 1.1, and flags of what is there: styles, fixed font, timed input, undo, split windows and status line. Colours, pictures, sound, mouse and menus are not. Requests that are not granted are cleared in Flags 2. The transcript and fixed-pitch bits of Flags 2 survive `restart` and `restore_undo`.
 9. Division by zero, a stack that is empty, a call to no routine, a write outside dynamic memory, a read outside the story, or an illegal opcode is a fault at the address of the instruction. A fault leaves dynamic memory as it was before the instruction. Object 0 is no fault: tests on it are false, its relatives are 0, and changes to it do nothing. The same holds for an attribute out of range, which a published story sets (S 12).
 10. Equality and hash of snapshots cover all that a later run depends on, apart from undo states and what is shown in the upper window. Two equal snapshots can thus differ in what `restore_undo` does. A mask leaves out more. Addresses that a mask names beyond dynamic memory have no effect. The cost of a masked hash depends on the number of pages that the mask touches, as other pages have their hash already. The step count does not count.

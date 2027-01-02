@@ -1,4 +1,4 @@
-//! Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 3 to 8.
+//! Parser, decoder, disassembler and virtual machine for Z-machine story files of versions 1 to 8.
 //!
 //! `S` in comments cites the Z-Machine Standards Document 1.1.
 #![deny(unsafe_code)]

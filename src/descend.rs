@@ -12,7 +12,7 @@ use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the JSON reports.
-pub(crate) const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +60,8 @@ pub struct Line {
     #[serde(flatten)]
     pub insn: Insn,
     pub text: Option<String>,
+    /// The words of the text as the file has them, whether or not they can be read as text.
+    pub words: Option<Vec<u16>>,
     pub call: Option<u32>,
     pub successors: Vec<u32>,
 }
@@ -179,8 +181,9 @@ impl Routine {
         let locals = |a| layout.locals(story.memory(), a).ok();
         let reached = group.ground == Ground::Reached;
         let line = |insn: Insn| {
-            let text = insn.text.or(insn.string_address(layout));
-            let text = text.and_then(|at| match story.text(at) {
+            let at = insn.text.or(insn.string_address(layout));
+            let words = at.and_then(|at| story.words(at).ok());
+            let text = at.and_then(|at| match story.text(at) {
                 Ok((text, _)) => Some(text),
                 Err(error) => {
                     if reached {
@@ -192,6 +195,7 @@ impl Routine {
             let call = insn.routine_address(layout);
             Line {
                 text,
+                words,
                 call: call.filter(|_| insn.has(flag::R0)),
                 successors: insn.successors().collect(),
                 insn,

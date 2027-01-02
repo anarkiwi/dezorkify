@@ -300,7 +300,7 @@ impl Maker {
 
 /// The bytes of routines with some locals and their first values, and their packed addresses.
 fn code(version: u8, bodies: &[Vec<Insn>], locals: &[u8], values: &[u16]) -> (Vec<u8>, Vec<u16>) {
-    let scale = [2, 4, 4, 4, 4, 8][usize::from(version) - 3];
+    let scale = usize::from(zmachine::version(version).unwrap().packed_scale);
     // The sizes do not depend on the places.
     let mut packed = Vec::new();
     let mut code = Vec::new();
@@ -379,7 +379,7 @@ pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
         set(GLOBALS + 2 * n, value);
     }
     // Objects, in a tree by number, with properties of all sizes that the version has.
-    let (defaults, size, relations) = if version == 3 {
+    let (defaults, size, relations) = if version <= 3 {
         (31, 9, 4)
     } else {
         (63, 14, 6)
@@ -399,7 +399,7 @@ pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
         for (n, relative) in relatives.into_iter().enumerate() {
             let relative = if relative > COUNT { 0 } else { relative };
             match version {
-                3 => story[entry + relations + n] = relative as u8,
+                ..=3 => story[entry + relations + n] = relative as u8,
                 _ => {
                     story[entry + relations + 2 * n..][..2].copy_from_slice(&relative.to_be_bytes())
                 }
@@ -415,7 +415,7 @@ pub fn random_story(version: u8, seed: u64) -> Vec<u8> {
             while number > 0 {
                 let size = maker.rng.random_range(1..=4);
                 match version {
-                    3 => table.push((size - 1) << 5 | number),
+                    ..=3 => table.push((size - 1) << 5 | number),
                     _ if size < 3 => table.push((size - 1) << 6 | number),
                     _ => table.extend([0x80 | number, 0x80 | size]),
                 }

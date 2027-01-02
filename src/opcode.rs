@@ -53,12 +53,12 @@ pub(crate) struct Form {
 /// The meaning of an opcode in a supported version.
 #[inline]
 pub(crate) fn form(version: u8, slot: usize) -> Option<Form> {
-    *FORMS.get(usize::from(version).wrapping_sub(3))?.get(slot)?
+    *FORMS.get(usize::from(version).wrapping_sub(1))?.get(slot)?
 }
 
-/// The encodings of versions 3 to 8, with those of Infocom that the Standard's table lacks.
-static FORMS: [[Option<Form>; SLOTS]; 6] = {
-    let mut forms = [[None; SLOTS]; 6];
+/// The encodings of each version, with those of Infocom that the Standard's table lacks.
+static FORMS: [[Option<Form>; SLOTS]; zmachine::VERSIONS.len()] = {
+    let mut forms = [[None; SLOTS]; zmachine::VERSIONS.len()];
     let mut n = 0;
     while n < zmachine::OPCODES.len() {
         let row = zmachine::OPCODES[n];
@@ -69,9 +69,9 @@ static FORMS: [[Option<Form>; SLOTS]; 6] = {
             ZKind::Var => VAR,
             ZKind::Ext => EXT,
         };
-        let mut version = if row.first < 3 { 3 } else { row.first as usize };
+        let mut version = row.first as usize;
         while version <= row.last as usize {
-            let form = &mut forms[version - 3][first + row.number as usize];
+            let form = &mut forms[version - 1][first + row.number as usize];
             assert!(form.is_none(), "one opcode has two meanings");
             *form = Some(Form {
                 op: row.op,

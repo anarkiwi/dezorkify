@@ -76,6 +76,6 @@ impl Snapshot {
     pub fn score(&self, program: &Program) -> Option<i16> {
         let layout: &Layout = program.story().layout();
         let time = self.byte(program, 1)? & 2 != 0;
-        (layout.version == 3 && !time).then(|| self.global(program, 17) as i16)
+        (layout.version <= 3 && !time).then(|| self.global(program, 17) as i16)
     }
 }

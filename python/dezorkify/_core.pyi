@@ -42,6 +42,9 @@ class Program:
     def text(self, address: int) -> tuple[str, int]:
         """The string at an address of the file, and the address after it."""
 
+    def words(self, address: int) -> list[int]:
+        """The words of the string at an address of the file, as the file has them."""
+
     def info(self) -> dict[str, Any]: ...
     def disasm(self, routines: ArrayLike | None = None, sweep: bool = True) -> dict[str, Any]: ...
     def audit(self) -> dict[str, Any]: ...

@@ -24,7 +24,21 @@ classifiers = [
 dependencies = ["numpy>=2", "retrochipmap>=0.3,<0.4"]
 
 [project.optional-dependencies]
-dev = ["black", "maturin>=1.5,<2", "mypy", "pylint", "pyfixturecache==0.1.0", "pysayme>=0.17", "pytest", "pytest-cov", "pytest-xdist"]
+dev = [
+    "black",
+    "deptry",
+    "import-linter",
+    "maturin>=1.5,<2",
+    "mypy",
+    "pylint",
+    "pyfixturecache>=0.1,<0.2",
+    "pysayme>=0.17",
+    "pytest",
+    "pytest-cov",
+    "pytest-xdist",
+    "pyyaml",
+    "tqdm",
+]
 
 [project.scripts]
 dezorkify = "dezorkify.cli:main"
@@ -78,3 +92,38 @@ disable = [
     "missing-module-docstring",
     "too-many-locals",
 ]
+
+[tool.importlinter]
+root_package = "dezorkify"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "The story format and its machine know nothing of Deity Informant"
+type = "forbidden"
+source_modules = ["dezorkify"]
+forbidden_modules = [
+    "deity_informant",
+    "deity_informant_6502",
+    "deity_informant_6809",
+    "deity_informant_68000",
+    "deity_informant_analysis",
+    "deity_informant_emitc",
+    "deity_informant_evidence",
+    "deity_informant_ir",
+    "deity_informant_memory",
+    "deity_informant_z80",
+    "deity_informant_zcode",
+    "deity_informant_zil",
+]
+
+[tool.deptry]
+known_first_party = ["dezorkify"]
+extend_exclude = ["python/tests"]
+optional_dependencies_dev_groups = ["dev"]
+
+# The extension module takes arrays through NumPy's C API, and readers of the reports take the
+# constants of the format from retrochipmap.
+[tool.deptry.per_rule_ignores]
+DEP002 = ["numpy", "retrochipmap"]
+
+[tool.boundaries.extras]

@@ -139,7 +139,7 @@ static FIXTURES: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
 
 proptest! {
     #[test]
-    fn random_stories(version in 3u8..=8, seed: u64, after in prop_oneof![0u16..4, 4u16..200]) {
+    fn random_stories(version in 1u8..=8, seed: u64, after in prop_oneof![0u16..4, 4u16..200]) {
         agree(&random_story(version, seed), after, seed, 30_000);
     }
 
