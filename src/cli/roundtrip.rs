@@ -64,6 +64,12 @@ pub struct Options {
     /// Recover from binaries without compiling or comparing original sources.
     #[arg(long)]
     stories_only: bool,
+    /// Replay external <prefix><game>.z<version> files instead of building.
+    #[arg(long, conflicts_with_all = ["record_mlir", "quality_only", "experimental_inform", "no_zilf_cache"])]
+    compiled: Option<PathBuf>,
+    /// Literal filename prefix in the external build directory.
+    #[arg(long, requires = "compiled")]
+    compiled_prefix: Option<String>,
     /// Compile every build without reading or writing the ZILF cache.
     #[arg(long)]
     no_zilf_cache: bool,
@@ -481,6 +487,17 @@ impl Game<'_> {
         {
             eprintln!("ZILF cache write failed: {e}");
         }
+        self.validate(arm, &built, found, report, control)
+    }
+
+    fn validate(
+        &self,
+        arm: &str,
+        built: &Story,
+        found: &Disassembly,
+        mut report: Value,
+        control: &mut Traces,
+    ) -> Result<Value> {
         report["built"] = json!(true);
         report["bytes"] = json!(built.bytes().len());
         match self
@@ -491,11 +508,17 @@ impl Game<'_> {
             Ok(metrics) => report["objects"] = metrics,
             Err(e) => report["object_error"] = json!(e.to_string()),
         }
-        match zil::metrics::compare(&self.story, found, &built) {
+        match zil::metrics::compare(&self.story, found, built) {
             Ok(metrics) => report["comparison"] = metrics,
             Err(e) => report["comparison_error"] = json!(e),
         }
-        let built_replay = replay(&built, &dir, self.scripts, self.options, &mut ())?;
+        let built_replay = replay(
+            built,
+            &self.out.join(arm),
+            self.scripts,
+            self.options,
+            &mut (),
+        )?;
         for (name, trace) in built_replay.traces {
             let Some(expected) = self.original.traces.get(&name) else {
                 continue;
@@ -503,7 +526,7 @@ impl Game<'_> {
             report["runs"][&name] = compare(expected, &trace);
             report["runs"][&name]["objects"] =
                 coverage::differences(&self.original.states[&name], &built_replay.states[&name]);
-            if source.is_some() {
+            if matches!(arm, "control" | "assisted_control") {
                 control.insert(name, trace);
             } else if let Some(reference) = control.get(&name) {
                 report["versus_control"][&name] = compare(reference, &trace);
@@ -526,6 +549,29 @@ impl Game<'_> {
             return Ok(game);
         }
         game["execution"] = self.paths.report(&found);
+        if let Some(dir) = &self.options.compiled {
+            let name = self
+                .path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .ok_or("invalid game name")?;
+            let prefix = self.options.compiled_prefix.as_deref().unwrap_or_default();
+            let file = format!("{prefix}{name}.z{}", header[0]);
+            let mut report = json!({"built":false,"file":file,"runs":{}});
+            fs::create_dir(self.out.join("recovered"))?;
+            match open(&dir.join(file)) {
+                Ok(built) if built.bytes()[0] == header[0] => {
+                    report["sha256"] = json!(built.sha256());
+                    report["byte_identical"] = json!(built.bytes() == header);
+                    report = self.validate("recovered", &built, &found, report, &mut control)?;
+                }
+                Ok(_) => report["error"] = json!("compiled story version mismatch"),
+                Err(e) => report["error"] = json!(e.to_string()),
+            }
+            game["recovered"] = report;
+            return Ok(game);
+        }
         if !self.options.stories_only {
             game["control"] = self.build("control", &found, disassembly, false, &mut control)?;
         }
@@ -869,14 +915,26 @@ pub fn run(options: &Options) -> Result<bool> {
         return Ok(good);
     }
     let scripts = scripts_in(&options.corpus)?;
-    let compiler = Command::new("timeout")
-        .args(["30", "zilf", "--version"])
-        .output()?;
-    if !compiler.status.success() {
-        return Err("cannot get ZILF version".into());
-    }
     let mut config = json!({"schema":1,"corpus":fingerprint(&options.corpus)?,"budget":options.budget,
-        "seeds":options.seeds,"zilf":std::str::from_utf8(&compiler.stdout)?.trim()});
+        "seeds":options.seeds});
+    if let Some(dir) = &options.compiled {
+        if !dir.is_dir() {
+            return Err(format!("not a compiled story directory: {}", dir.display()).into());
+        }
+        let prefix = options.compiled_prefix.as_deref().unwrap_or_default();
+        if prefix.contains(std::path::MAIN_SEPARATOR) {
+            return Err("expected a filename prefix".into());
+        }
+        config["compiled_prefix"] = json!(prefix);
+    } else {
+        let compiler = Command::new("timeout")
+            .args(["30", "zilf", "--version"])
+            .output()?;
+        if !compiler.status.success() {
+            return Err("cannot get ZILF version".into());
+        }
+        config["zilf"] = json!(std::str::from_utf8(&compiler.stdout)?.trim());
+    }
     if options.stories_only {
         config["stories_only"] = json!(true);
     }
@@ -946,7 +1004,15 @@ pub fn run(options: &Options) -> Result<bool> {
             json!({"games":cases.len(),"loaded":loaded,"valid":total-invalid,"total":total});
     }
     let mut report = json!({"experimental_inform":options.experimental_inform,"config":config,"benchmark":benchmark});
-    report["pipeline"] = json!({"prefix":options.prefix(),"recovery":crate::mlir::RECOVERY});
+    if options.compiled.is_some() {
+        scores
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| matches!(key.as_str(), "archive" | "recovered"));
+        report["pipeline"] = json!({"recovery":"external"});
+    } else {
+        report["pipeline"] = json!({"prefix":options.prefix(),"recovery":crate::mlir::RECOVERY});
+    }
     if options.retain_expressions {
         report["retain_expressions"] = json!(true);
     }
