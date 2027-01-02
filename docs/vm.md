@@ -282,73 +282,13 @@ Use `--diff --trace` to include the baseline and an `execution` object on every 
 | `branch` | [PC, taken] |
 | `random` | [PC, signed range, result] |
 
-Completing pending input can generate events before the next `step`. A write followed by its reversal appears twice in the trace even when the change list is empty. Join a read's PC with the IR instruction and its byte address with a global, property or table in the same story. The hooks cover VM data accesses, excluding instruction fetches, stack and local reads, text decoding and cached dictionary probes. Events are buffered until each stop. Use a finite `--budget` for programs that might loop.
+Completing pending input can generate events before the next `step`. A write followed by its reversal appears twice in the trace even when the change list is empty. Join a read's PC with the instruction of the disassembly and its byte address with a global, property or table in the same story. The hooks cover VM data accesses, excluding instruction fetches, stack and local reads, text decoding and cached dictionary probes. Events are buffered until each stop. Use a finite `--budget` for programs that might loop.
 
 ### Benchmarks and exploration
 
 `dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--json]` measures the turns of a search. It plays the inputs once, then goes on breadth first from the states of the session with each of its lines, until there are enough states. `run_batch` runs every line from every state, the lines of a state next to each other, and the time includes the drop of the outcomes. It reports turns and instructions for each second, first without an observer, then with `Coverage`, and then for `restore` alone.
 
 `dezorkify explore STORY [--inputs=FILE] [--seed=N] [--players=N] [--turns=N] [--rounds=N] [--budget=N] [--json]` explores. It prints how many sides play took, how many needed changes, those that are left, and the faults. JSON output is `Explored` without the states.
-
-### Unresolved calls
-
-```sh
-dezorkify explore STORY --references ir.json --json
-```
-
-Supply a JSON file of instruction origins, guards and call edges for the same story. dezorkify reads this file and has no command that writes one. The command checks its SHA-256 and counts distinct PCs with null `call.targets`. Empty target lists are excluded. No solution inputs are needed.
-
-```json
-{"story":{"sha256":"<story digest>"},
- "routines":[{"id":2112,"instructions":[
-  {"pc":2120,"call":{"targets":null},"origins":[[{"result":2116}],[{"constant":0}]],
-   "guards":[{"pc":2113,"when":true}]},
-  {"pc":2116,"origins":[[{"variable":16}],[{"cell":2117}]]}]}]}
-```
-
-* `routines[].id` is the address of a routine, and `instructions[].pc` that of an instruction in it. Other attributes are ignored.
-* `call.targets` is null for a call whose targets are not known, and otherwise lists the addresses of the routines that it can call.
-* `origins` has one list for each encoded operand, in order: the candidates that reach it within the routine. Each is a `constant`, a `variable` number, the `result` of the instruction at a PC or the `cell` at a byte address. A list that is empty or has several candidates is unknown.
-* `guards` lists branch outcomes that every path from the routine entry to the instruction has. `when` is the outcome of the predicate, also where the branch jumps on false.
-
-Use `--rounds 0` for ordinary play alone. For directed exploration, install the Z3 command-line solver on `PATH` (Debian package `z3`). The search uses the following constraints.
-
-* Starting at an indirect call, follow unique operand definitions back through property and word reads. Check known property lengths against branch predicates and unpack candidate routine addresses using the story version. For a variable property number, dictionary data bytes suggest one-word inputs. An equality test against a dictionary address can also supply an input. Check the selector in the running VM before changing the global that supplies the object number. This targeted probe can supply an object even when no instruction stores to the global. The VM reads the actual target. A probe with a constant property number and no input predicate contributes observed calls only. This keeps branches in unrelated callbacks from suppressing probes of earlier states.
-* At an initial character prompt, trace equality operands to the active `read_char` instruction. Try nonzero byte constants from those comparisons as key inputs.
-* Walk backwards from outstanding calls through their callers, incorporating observed edges after each batch. For supported branches, Z3 solves individual 16-bit comparisons over global reads, bit operations and wrapping arithmetic. The interpreter traces each proposed global to a live read. It tries the changes together and checks the branch outcome. Ambiguous origins, loops in the expression and unsupported instructions leave the ordinary branch explorer available.
-
-Branch exploration stops between batches when every site has a witness, when the branch worklist is exhausted, or at the round limit. Unknown or unsatisfiable individual constraints do not establish that the site is unreachable.
-
-With at least one directed round, a receiver pass revisits startup and retained turns for unwitnessed constant-property calls. It follows direct global operands, copies to locals or the stack, and parent lookups from globals. For a parent lookup the VM supplies the live child-to-parent relation. At the first matching source after any prior edits in a turn, the pass substitutes an object number, then runs the turn again. It prefers fewer edits and shorter input histories. A source search stops on observing a call at the requested site. The object properties and packed routine operands are left intact.
-
-For outstanding sites the explorer recursively follows static callers until it finds an entered routine or an executed indexed dispatch. It uses a worklist to handle cycles. A missing branch outcome can be tried from a retained turn that observed the opposite outcome. At an indexed call the VM supplies the table base and contents. The search finds the target in the contiguous prefix of known routine entries and traces the index back through local values and caller arguments to a global read. If this change causes a prior call to block the dispatch, the search follows zero tests into the observed callee and works back from the required return value. Object attribute and parent conditions use the live object table. A selector change must produce the requested call edge. The explorer replays successful turns, tries newly exposed receivers and revisits the prerequisites until no new turn satisfies a pending goal.
-
-A property call can require a specific combination of receiver, selector and word index. The search visits each execution of its reader separately. It joins live property data with field lengths permitted by the IR and the set of known routine addresses. It follows copies through locals, the stack, call arguments, returns and parent lookups. Edits to a single global at one instruction must agree. A candidate counts only when replay observes the corresponding target at the requested call PC.
-
-If a different invocation took a required branch, the search also checks individual occurrences of supported guards on the outstanding call. It keeps their turn and instruction position, checks the branch on replay and avoids repeating a guard along one path. Earlier turns can supply an operand through a word read. For a direct IR dependency on a word or property read, the explorer replays the prefix and tracks global values copied by word stores or property writes. Overlapping writes invalidate the recorded source. An edit in an earlier turn requires rebuilding the prompt snapshot.
-
-The caller search can still miss paths through unretained contexts, computed addresses, table gaps and inputs that were never tried. The memory trace covers observed writes only. It cannot establish absence of other writers.
-
-The JSON report separates five kinds of evidence.
-
-* `covered`, `total` and `sites`. Each call PC maps observed routine addresses to witnesses with the seed, inputs and timed byte changes. Both address keys are decimal. An empty map means no call was observed there.
-* `candidates` and `candidate_edges`. These describe initial property and constant table candidates and the number observed at the corresponding PCs. A candidate may be infeasible or change during play.
-* `property_scans`. Per call PC, count initial fields compatible with the selector and supported length guards. A field can be too short for the word, null, outside the story after unpacking, absent from the IR routine list, or accepted. A variable word index counts each complete candidate word separately. Several fields or words can name one routine. A variable selector admits all field numbers. An empty candidate set leaves possible later writes open.
-* `guard_sides`. The counts refer to distinct required branch outcomes on the paths to each site, including alternative callers. Coverage counts outcomes retained for further branch exploration.
-* `resolution` remains open. A forced state may be impossible during ordinary play. Full site coverage cannot exclude additional targets. The results are evidence for analysis and leave the input file intact.
-
-### Compare exploration with a transcript
-
-```sh
-dezorkify explore STORY --references ir.json --saturate --budget 5000 > coverage.json
-cargo run --example coverage-subset -- STORY coverage.json transcript.inputs
-```
-
-The first command needs only the story and the file of origins and guards. It rejects `--inputs`. The worklist starts at VM startup, uses individual dictionary words or keys at the first prompt and reuses inputs observed to reach dispatch readers after new handler writes. It tries alternative predicate operands, object attributes and parent relations, property receivers and selectors, and table indices. The VM executes the branches and calls. The search memoizes instruction addresses with extra context for live record targets, table comparisons, updated properties and calls whose return point has yet to execute. Exhausting this worklist can still leave reachable paths uncovered.
-
-Each witness starts with the report seed. An `Input` action runs to a prompt and supplies input. A `Set` or `Object` action runs to an absolute instruction count and checks the PC. `Set` checks the old value and replaces a global, local or stack top. `Object` updates an attribute or moves an object in the tree. The budget limits each prompt run and the suffix after the last action. The report includes the union of instruction PCs excluding a first visit that faults, branch outcomes and call edges. It counts witnesses ending in faults or budget stops separately, retaining events up to the stop. The explorer replays all retained paths from startup and requires the same union before writing JSON.
-
-The second command checks the story hash and runs a separate transcript with one JSON input per line. It reports the final score and stop, then fails if any observed PC, branch outcome, call edge, callee or edge at an initially open site is missing. Verify the expected ending separately. The comparison checks sets across synthetic paths, without requiring a single witness to reproduce the order of events.
 
 ## Checks
 

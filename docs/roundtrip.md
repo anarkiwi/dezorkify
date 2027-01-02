@@ -11,7 +11,7 @@ dezorkify roundtrip games out/check --compiled builds --compiled-prefix build-
 dezorkify roundtrip games out/next --compiled next-builds --compiled-prefix build- --baseline out/check/report.json
 ```
 
-The command needs no ZILF or MLIR installation. Each run needs a new output directory outside the corpus. Workers process independent games, and `--jobs` sets how many. The default is one worker. Missing, unreadable and wrong-version builds count as failed builds. The score denominator still covers the whole corpus.
+The command needs no ZILF installation. Each run needs a new output directory outside the corpus. Workers process independent games, and `--jobs` sets how many. The default is one worker. Missing, unreadable and wrong-version builds count as failed builds. The score denominator still covers the whole corpus.
 
 Compare reports with the same prefix, archive corpus and replay settings. A successful command without a baseline means the measurement completed, even if some builds failed or diverged.
 

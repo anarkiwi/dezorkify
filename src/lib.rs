@@ -12,22 +12,17 @@ mod descend;
 mod dictionary;
 mod events;
 mod explore;
-mod facts;
 mod handlers;
-pub mod idioms;
 mod input;
 mod layout;
 mod machine;
 mod map;
-#[cfg(feature = "mlir")]
-mod mlir;
 #[allow(unsafe_code)]
 mod native;
 mod object;
 mod observer;
 mod opcode;
 mod operations;
-mod pcode;
 mod program;
 mod repeat;
 mod report;
@@ -46,22 +41,14 @@ pub use decode::{Branch, Insn, Operand, Operands, Target, decode};
 pub use descend::{Basis, Disassembly, Line, Routine, Xrefs, disassemble, disassemble_with};
 pub use dictionary::Word;
 pub use explore::{Broken, Change, Exploration, Explored, Reached, Side, Way, explore};
-pub use facts::{
-    About, Facts, FactsError, Identity, Initializer, Known, Needs, Operation, Origin, Others,
-    ReadSpan, Role, TableEnd, Told, Value,
-};
-pub use idioms::{Idioms, interpret};
 pub use layout::{Error, ErrorKind, Layout};
 pub use machine::{
     Config, Fault, FaultKind, Frame, Input, InputError, Machine, Output, Stop, Timer,
 };
 pub use map::{Kind, Span};
-#[cfg(feature = "mlir")]
-pub use mlir::mlir_opt;
 pub use object::{Object, Objects, Property};
 pub use observer::{Coverage, Observer, Pcs};
 pub use opcode::Op;
-pub use pcode::lift;
 pub use program::Program;
 pub use repeat::{End, Repeated, Turn, repeat, repeat_until};
 pub use report::Info;

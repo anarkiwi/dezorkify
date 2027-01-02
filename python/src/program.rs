@@ -2,7 +2,6 @@
 use crate::{
     arrays::{ranges, row, wrong},
     explored::Explored,
-    facts::Facts,
     states::States,
     turns::Turns,
     work::cancellable,
@@ -69,21 +68,6 @@ impl Program {
     /// The text at an address of the file, and the address after it.
     fn text(&self, address: u32) -> PyResult<(String, u32)> {
         self.0.story().text(address).map_err(invalid)
-    }
-
-    /// The facts of the story in a file.
-    fn facts(&self, py: Python<'_>, path: PathBuf) -> PyResult<Facts> {
-        let data = std::fs::read(&path)?;
-        let found = py.detach(|| dezorkify::Facts::read(&data, self.0.story()));
-        found
-            .map(Facts)
-            .map_err(|e| wrong(&path.display().to_string(), e))
-    }
-
-    /// An interpretation of the code by its facts.
-    fn idioms<'py>(&self, py: Python<'py>, facts: &Facts) -> PyResult<Bound<'py, PyAny>> {
-        let found = py.detach(|| dezorkify::interpret(self.0.story(), &facts.0));
-        objects(py, &found.map_err(invalid)?)
     }
 
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

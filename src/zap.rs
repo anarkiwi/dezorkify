@@ -1,11 +1,10 @@
 //! A story of version 3 as assembly for ZAPF, the assembler of ZILF (docs/zap.md).
 pub(crate) mod names;
 mod region;
-mod shown;
 pub(crate) mod trace;
 
 use crate::{
-    Basis, Disassembly, Facts, Insn, Operand, Routine, Story, Target,
+    Basis, Disassembly, Insn, Operand, Routine, Story, Target,
     decode::text_end,
     descend::Line,
     layout::{Error, HEADER},
@@ -37,9 +36,7 @@ pub enum ZapError {
 
 #[derive(Clone, Copy, Default)]
 pub struct ZapOptions<'a> {
-    /// What the analysis found, to make labels of words that are packed addresses.
-    pub facts: Option<&'a Facts>,
-    /// What ZAPF made of the assembly with the same facts. What came back in another encoding is
+    /// What ZAPF made of the assembly with the same options. What came back in another encoding is
     /// written as bytes, at fixed addresses.
     pub built: Option<&'a Story>,
     /// The bytes to put before the first routine.
@@ -51,10 +48,6 @@ pub struct ZapOptions<'a> {
 pub struct Open {
     pub pc: u32,
     pub op: &'static str,
-    /// The instructions that give it what is not known, if the facts are there.
-    pub from: Vec<u32>,
-    /// The limitation at each source PC.
-    pub reasons: BTreeMap<u32, String>,
 }
 
 /// A number that a routine or a text has as its packed address, although nothing shows that it is
@@ -135,6 +128,19 @@ struct Writer<'a> {
     at: u32,
 }
 
+/// The calls and prints of a packed address in a variable, in order of address.
+fn indirect(found: &Disassembly) -> Vec<Open> {
+    let code = found.routines.iter().flat_map(|r| &r.code);
+    let open = code.filter(|line| {
+        let first = line.insn.operands().first();
+        line.insn.has(flag::R0 | flag::Z) && matches!(first, Some(Operand::Variable(_)))
+    });
+    let open: BTreeMap<u32, &str> = open
+        .map(|line| (line.insn.pc, line.insn.op.name()))
+        .collect();
+    open.into_iter().map(|(pc, op)| Open { pc, op }).collect()
+}
+
 /// Write a story as ZAP.
 pub fn zap(story: &Story, found: &Disassembly, options: &ZapOptions) -> Result<Zap, ZapError> {
     witnessed(story, found, options, trace::Evidence::default())
@@ -146,17 +152,9 @@ pub(crate) fn witnessed(
     options: &ZapOptions,
     mut evidence: trace::Evidence,
 ) -> Result<Zap, ZapError> {
-    let packed = options.shift != 0 && (options.facts.is_some() || !evidence.sites.is_empty());
+    let packed = options.shift != 0 && !evidence.sites.is_empty();
     let mut writer = Writer::new(story, found, packed)?;
-    let mut open: Vec<Open> = shown::indirect(found)
-        .into_iter()
-        .map(|(pc, op)| Open {
-            pc,
-            op,
-            from: Vec::new(),
-            reasons: BTreeMap::new(),
-        })
-        .collect();
+    let open = indirect(found);
     let starts = writer.starts()?;
     let routines: BTreeSet<u32> = writer.routines.iter().filter_map(|r| r.address).collect();
     writer.direct(&routines);
@@ -167,11 +165,6 @@ pub(crate) fn witnessed(
         };
         all.contains(&address).then_some(address)
     };
-    if let Some(facts) = options.facts {
-        let shown = shown::find(story, found, facts, writer.first, aim);
-        writer.sites.extend(shown.sites);
-        open = shown.open;
-    }
     evidence
         .sites
         .retain(|_, to| *to >= writer.first && (routines.contains(to) || story.text(*to).is_ok()));
@@ -722,19 +715,8 @@ impl<'a> Writer<'a> {
             let count = open.len();
             text +=
                 &format!("; {count} instructions get packed addresses that are not all known:\n");
-            for Open {
-                pc,
-                op,
-                from,
-                reasons,
-            } in open
-            {
-                let from: Vec<String> = from.iter().map(|pc| format!(" {pc:05x}")).collect();
-                let by = if from.is_empty() { "" } else { " from" };
-                let _ = writeln!(text, ";   {pc:05x} {op}{by}{}", from.concat());
-                for (source, reason) in reasons {
-                    let _ = writeln!(text, ";     {source:05x} {reason}");
-                }
+            for Open { pc, op } in open {
+                let _ = writeln!(text, ";   {pc:05x} {op}");
             }
         }
         self.lines.extend(text.lines().map(str::to_string));

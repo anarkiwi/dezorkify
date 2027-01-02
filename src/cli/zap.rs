@@ -1,5 +1,5 @@
 //! The command `zap`.
-use super::{facts, open, show_progress};
+use super::{open, show_progress};
 use crate::{
     Config, Machine, Program, Story, ZapOptions, disassemble_with,
     explore::answer,
@@ -9,15 +9,11 @@ use crate::{
     },
 };
 use clap::Args;
-use std::{collections::BTreeSet, error::Error, io, path::PathBuf};
+use std::{error::Error, io, path::PathBuf};
 
 #[derive(Args)]
 pub struct Write {
     pub story: PathBuf,
-    /// What `z-analyze` wrote with its option `facts`: words of data and constants that it shows to
-    /// be addresses of routines or texts become labels, so that these can move.
-    #[arg(long, value_name = "FILE")]
-    facts: Option<PathBuf>,
     /// What ZAPF made of the output of this command with the same other options: write what came
     /// back in another encoding as bytes, so that ZAPF makes the same story.
     #[arg(long, value_name = "FILE")]
@@ -39,28 +35,8 @@ pub fn write(
     story: &Story,
     out: &mut impl io::Write,
 ) -> Result<(), Box<dyn Error>> {
-    let facts = options.facts.as_ref();
-    let facts = facts.map(|path| facts::read(path, story)).transpose()?;
     let built = options.built.as_ref().map(open).transpose()?;
-    let roots = facts.as_ref().map(crate::Facts::roots).unwrap_or_default();
-    let found = show_progress(|step| {
-        if options.move_code != 0 && !roots.is_empty() {
-            let original = disassemble_with(story, &[], true, step);
-            let known: BTreeSet<_> = original.routines.iter().filter_map(|r| r.address).collect();
-            let extra: Vec<_> = roots
-                .iter()
-                .copied()
-                .filter(|at| !known.contains(at))
-                .collect();
-            if extra.is_empty() {
-                original
-            } else {
-                crate::disassemble(story, &extra, true)
-            }
-        } else {
-            disassemble_with(story, &roots, true, step)
-        }
-    })?;
+    let found = show_progress(|step| disassemble_with(story, &[], true, step))?;
     let mut evidence = Evidence::default();
     if !options.inputs.is_empty() && story.layout().version == 3 {
         let program = Program::interpreted(Story::new(story.bytes().to_vec())?);
@@ -96,7 +72,6 @@ pub fn write(
         }
     }
     let options = ZapOptions {
-        facts: facts.as_ref(),
         built: built.as_ref(),
         shift: options.move_code,
     };

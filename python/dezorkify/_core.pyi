@@ -12,7 +12,6 @@ __all__ = [
     "Goal",
     "Coverage",
     "Explored",
-    "Facts",
     "States",
     "Frame",
     "Turns",
@@ -42,12 +41,6 @@ class Program:
     def dictionary(self) -> list[str]: ...
     def text(self, address: int) -> tuple[str, int]:
         """The string at an address of the file, and the address after it."""
-
-    def facts(self, path: str | PathLike[str]) -> Facts:
-        """What `z-analyze` found of the story, from the file that its option `facts` names."""
-
-    def idioms(self, facts: Facts) -> dict[str, Any]:
-        """What the code means in terms of its source: an interpretation, no facts."""
 
     def info(self) -> dict[str, Any]: ...
     def disasm(self, routines: ArrayLike | None = None, sweep: bool = True) -> dict[str, Any]: ...
@@ -91,20 +84,6 @@ class Explored:
     def left(self) -> list[dict[str, Any]]: ...
     @property
     def faults(self) -> list[dict[str, Any]]: ...
-
-@final
-class Facts:
-    """What the analysis of p-code found of a story."""
-
-    @property
-    def about(self) -> dict[str, Any]:
-        """What all facts rest on."""
-
-    def pcs(self) -> NDArray[np.uint32]:
-        """The addresses of all instructions, in order."""
-
-    def at(self, pc: int) -> list[dict[str, Any]]:
-        """The operations of the instruction at an address, with their facts."""
 
 @final
 class Mask:

@@ -650,22 +650,6 @@ impl Machine {
         self.word_at(global(&self.layout, variable)).unwrap_or(0)
     }
 
-    pub(crate) fn return_pc(&self) -> Option<u32> {
-        self.core.calls.last().map(|c| c.resume)
-    }
-
-    pub(crate) fn set_data_variable(&mut self, v: u8, value: u16) -> Option<()> {
-        self.peek_variable(v)?;
-        match v {
-            0 => self.core.stack[usize::from(self.top - 1)] = value,
-            1..16 => self.core.stack[usize::from(self.locals + u16::from(v) - 1)] = value,
-            _ => self
-                .poke(global(&self.layout, v).into(), &value.to_be_bytes())
-                .ok()?,
-        }
-        Some(())
-    }
-
     /// Read an operand without popping the stack or invoking memory hooks.
     pub(crate) fn peek_variable(&self, variable: u8) -> Option<u16> {
         match variable {

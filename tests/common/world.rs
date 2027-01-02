@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 const GLOBALS: usize = 0x40;
 const OBJECTS: usize = 0x220;
 /// Where a line and its words go.
-pub const LINE: usize = 0xa00;
-pub const PARSE: usize = 0xa80;
+const LINE: usize = 0xa00;
+const PARSE: usize = 0xa80;
 const STATIC: usize = 0xb00;
 const CODE: usize = 0x1000;
 
@@ -165,11 +165,6 @@ impl World<'_> {
         (out, names)
     }
 
-    /// The address of a routine, a label as `routine.label`, or a text.
-    pub fn address(&self, name: &str) -> u32 {
-        self.assemble(&Names::new()).1[name] as u32
-    }
-
     pub fn story(&self) -> Vec<u8> {
         // The sizes do not depend on the addresses.
         let (_, names) = self.assemble(&Names::new());
@@ -249,35 +244,4 @@ impl World<'_> {
         }
         assert!(table <= LINE - 0x40);
     }
-}
-
-/// A file that says of every instruction only that a run can come to it.
-pub fn no_facts(story: &dezorkify::Story) -> serde_json::Value {
-    use serde_json::json;
-    let found = dezorkify::disassemble(story, &[], true);
-    let mut names: Vec<serde_json::Value> = vec![json!({"name": "z.any"})];
-    names.push(json!({"name": "z.any", "never": true}));
-    let routines = found.routines.iter().map(|routine| {
-        let code: Vec<_> = routine
-            .code
-            .iter()
-            .map(|line| json!([line.insn.pc, 0]))
-            .collect();
-        match routine.address {
-            Some(address) => json!({"address": address, "code": code}),
-            None => json!({"code": code}),
-        }
-    });
-    json!({
-        "version": [1, 0],
-        "dezorkify": "0",
-        "story": {"sha256": story.sha256(), "release": 0, "serial": "", "checksum": 0},
-        "options": {"assume": [], "open": [], "globals": false, "basis": false},
-        "assumes": [],
-        "needs": [],
-        "globals": {"blocks": [], "columns": []},
-        "values": [{}],
-        "facts": names,
-        "routines": routines.collect::<Vec<_>>(),
-    })
 }
