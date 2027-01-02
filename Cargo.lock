@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "retrochipmap"
 version = "0.3.0"
-source = "git+https://github.com/anarkiwi/retrochipmap?tag=v0.3.0#26fe22704409459e96a3f9cc9829e1dd9c5b7a31"
+source = "git+https://github.com/anarkiwi/retrochipmap?tag=v0.3.0#8228a9387cb8bb9eb565117edf49cebb6e1addc5"
 
 [[package]]
 name = "rustc-hash"
