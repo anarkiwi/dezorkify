@@ -5,7 +5,6 @@ from enum import IntEnum
 from dezorkify._core import (
     Coverage,
     Explored,
-    Facts,
     Frame,
     Goal,
     Mask,
@@ -34,7 +33,6 @@ class Stop(IntEnum):
 __all__ = [
     "Coverage",
     "Explored",
-    "Facts",
     "Frame",
     "Goal",
     "Mask",

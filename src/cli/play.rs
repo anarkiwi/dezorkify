@@ -119,12 +119,6 @@ pub struct Bench {
 
 #[derive(Args)]
 pub struct Explore {
-    /// Explore data-dependent control flow and replay the witnesses as JSON.
-    #[arg(long, requires = "references", conflicts_with = "inputs")]
-    saturate: bool,
-    /// Seek a VM call at every unresolved call PC in a file of instruction origins and guards.
-    #[arg(long, value_name = "IR")]
-    references: Option<PathBuf>,
     pub story: PathBuf,
     /// What each player gives first.
     #[arg(long, value_name = "FILE")]
@@ -646,71 +640,16 @@ pub fn explore(
     };
     let style = ProgressStyle::with_template("{msg} {bar:40} {pos}/{len} {per_sec} {eta}")?;
     let bar = ProgressBar::new(0).with_style(style);
-    let sites = options
-        .references
-        .as_deref()
-        .map(|p| {
-            crate::explore::References::read(
-                &story,
-                open(p)?,
-                !options.saturate && options.rounds != 0,
-            )
-        })
-        .transpose()?;
-    if options.saturate {
-        let report = crate::explore::saturate::search(
-            &Program::new(story),
-            &plan,
-            sites.as_ref().unwrap(),
-            |done, total| {
-                bar.set_length(total);
-                bar.set_position(done);
-            },
-        )?;
-        bar.finish_and_clear();
-        serde_json::to_writer(out, &report)?;
-        return Ok(());
-    }
-    let found = crate::explore::search(
-        &Program::new(story),
-        &plan,
-        |round, done, count| {
-            if done == 1 {
-                bar.reset();
-                bar.set_message(format!("round {round}"));
-                bar.set_length(count as u64);
-            }
-            bar.inc(1);
-        },
-        sites.as_ref(),
-    );
+    let found = crate::explore(&Program::new(story), &plan, |round, done, count| {
+        if done == 1 {
+            bar.reset();
+            bar.set_message(format!("round {round}"));
+            bar.set_length(count as u64);
+        }
+        bar.inc(1);
+    });
     bar.finish_and_clear();
-    let (found, targets) = found.ok_or("the exploration was cancelled")?;
-    if let Some(refs) = sites {
-        let covered = targets.values().filter(|v| !v.is_empty()).count();
-        if options.json {
-            serde_json::to_writer(&mut *out, &refs.report(&found, &targets))?;
-            return Ok(writeln!(out)?);
-        }
-        writeln!(
-            out,
-            "{covered}/{} unresolved call sites reached",
-            targets.len()
-        )?;
-        for (pc, edges) in targets {
-            if edges.is_empty() {
-                writeln!(out, "{pc:#x} unseen")?;
-            }
-            for (target, way) in edges {
-                writeln!(
-                    out,
-                    "{pc:#x} -> {target:#x} ({} changes)",
-                    way.changes.len()
-                )?;
-            }
-        }
-        return Ok(());
-    }
+    let found = found.ok_or("the exploration was cancelled")?;
     if options.json {
         serde_json::to_writer(&mut *out, &found)?;
         return Ok(writeln!(out)?);

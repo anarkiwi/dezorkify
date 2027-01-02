@@ -77,7 +77,7 @@ fn published_stories_come_back() {
 
 /// Nothing shows where the texts of a table are, so that only the bytes before the code are safe.
 #[test]
-fn without_facts_words_stay_numbers_and_are_listed() {
+fn unshown_words_stay_numbers_and_are_listed() {
     let story = zap::compile("lamp");
     let run = command(&story, &[], &["--move-code=100"]);
     let text = String::from_utf8(run.stdout).unwrap();

@@ -1,11 +1,9 @@
 //! The command line.
-mod facts;
-mod idioms;
 mod play;
 mod roundtrip;
 mod zap;
 
-use crate::{Conflict, Disassembly, Info, Story, audit_with, disassemble_with, lift};
+use crate::{Conflict, Disassembly, Info, Story, audit_with, disassemble_with};
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{
@@ -36,12 +34,6 @@ enum Command {
     },
     /// Print the instructions.
     Disasm(Disasm),
-    /// Print the meaning of each routine as a module of MLIR.
-    Pcode(Code),
-    /// Print what the analysis of p-code found at some instructions.
-    Facts(facts::Show),
-    /// Interpret the code: print the exits and the grammar that it has in terms of its source.
-    Idioms(idioms::Name),
     /// Write a story of version 3 as assembly for ZAPF, the assembler of ZILF.
     Zap(zap::Write),
     /// Say what every byte is, and list what does not fit together. Exit with 1 at a conflict of
@@ -138,12 +130,6 @@ fn run(command: &Command) -> Result<bool, Box<dyn Error>> {
                 _ => found.listing(&mut out)?,
             }
         }
-        Command::Pcode(options) => {
-            let (story, found) = options.find()?;
-            lift(&story, &found, &mut out)?;
-        }
-        Command::Facts(options) => facts::show(options, &open(&options.story)?, &mut out)?,
-        Command::Idioms(options) => idioms::name(options, &open(&options.story)?, &mut out)?,
         Command::Zap(options) => zap::write(options, &open(&options.story)?, &mut out)?,
         Command::Audit { story, json } => {
             let story = open(story)?;

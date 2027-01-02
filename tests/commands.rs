@@ -385,28 +385,6 @@ fn explore_prints_sides_and_faults() {
 }
 
 #[test]
-fn pcode_prints_a_module() {
-    let files = Files::new("");
-    let pcode = |options: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dezorkify"));
-        let run = command.arg("pcode").arg(files.path("play")).args(options);
-        let run = run.output().unwrap();
-        assert!(run.status.success() && run.stderr.is_empty());
-        String::from_utf8(run.stdout).unwrap()
-    };
-    let reached = pcode(&["--no-sweep"]);
-    assert!(reached.starts_with("module attributes {z.version = 5 : i32, "));
-    // The library of Inform names the routine that the story starts with.
-    let (_, entry) = reached.split_once("z.entry = @r").unwrap();
-    let entry = entry.split(',').next().unwrap();
-    assert!(reached.contains(&format!("\nfunc.func @r{entry}() -> i16 ")));
-    assert!(reached.ends_with("\n}\n"));
-    let functions = |text: &str| text.matches("\nfunc.func @").count();
-    assert!(functions(&reached) > 5);
-    assert!(functions(&pcode(&[])) >= functions(&reached));
-}
-
-#[test]
 fn run_replays_typed_inputs_without_losing_timeouts_or_terminators() {
     let files = Files::new(
         "{\"key\":84}\n\"timeout\"\n\"timeout\"\n{\"key\":76}\n{\"ended\":[\"ab\",129]}\n",

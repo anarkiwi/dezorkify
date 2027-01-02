@@ -16,10 +16,6 @@ print(turns.text(0))
 
 `Program(data: bytes)` and `Program.open(path)` check the story, and raise `ValueError` with the address if it is none. `info()`, `disasm(routines=(), sweep=True)` and `audit()` return what the commands print as JSON, as Python objects. `text(address)` returns the string at an address of the file and the address after it, or raises `ValueError`. `version`, `dictionary` (a list of words) and `sha256` are attributes. With `compiled=False`, `Program` and `Program.open` never translate the story to machine code. Results are the same, and it can be better for short runs. `start(seeds=(1,), columns=80, rows=24, interpreter=6, budget=..., *, coverage=None)` runs to the first prompt, and `coverage` collects what runs as in `run`. `routines` are addresses. It returns `Turns`, whose text is the opening of the story, with `parent` and `line` at -1. Its `changes()` are those since the machine was made.
 
-## Facts
-
-`program.facts(path)` reads a [file of facts](facts.md) of the story, and raises `ValueError` if it is of another one, damaged, or of a version that is not read. `about` has what all facts rest on, `pcs()` the addresses of all instructions as `uint32[n]`, and `at(pc)` a list with a `dict` for each operation of an instruction: what `dezorkify facts --json` prints. `program.idioms(facts)` returns what `dezorkify idioms --json` prints: an [interpretation](idioms.md) of the code.
-
 ## States
 
 `States` is an immutable sequence of snapshots in Rust memory. They share the pages that are equal.

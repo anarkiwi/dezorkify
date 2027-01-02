@@ -6,27 +6,12 @@ Parser, decoder, disassembler and virtual machine for Z-machine story files of v
 
 From the checkout, run `cargo install --locked --path .` or `python3 -m pip install .` in a Python 3.12+ virtual environment. Both source builds need Rust.
 
-For the analysis of p-code, which gives `facts`, `idioms` and `zap --facts` their file, also build the plugin from the matching checkout. On Debian with the LLVM 22 repository enabled, run
-
-```sh
-sudo apt-get install g++ llvm-22-dev libmlir-22-dev mlir-22-tools
-python3 -m pip install llvm-irbridge==0.3.0
-export LLVM=/usr/lib/llvm-22
-mlir/build.sh out/dialect
-export Z_PLUGIN="$PWD/out/dialect/z.so"
-```
-
-See [the plugin](docs/pcode.md#the-plugin) for system installation.
-
 ## Usage
 
 ```
 dezorkify info STORY [--json]
 dezorkify disasm STORY [--json | --dot] [--routine=HEX ...] [--no-sweep]
-dezorkify pcode STORY [--routine=HEX ...] [--no-sweep]
-dezorkify facts STORY FILE [HEX ...] [--json]
-dezorkify idioms STORY FILE [--json]
-dezorkify zap STORY [--facts=FILE] [--built=FILE] [--move-code=N]
+dezorkify zap STORY [--built=FILE] [--move-code=N] [--inputs=FILE ...] [--seeds=1,2,3] [--budget=N]
 dezorkify roundtrip CORPUS OUTPUT --compiled=DIRECTORY [--compiled-prefix=PREFIX] [--stories-only] [--baseline=REPORT] [--jobs=N] [--seeds=1,2,3] [--budget=N]
 dezorkify audit STORY [--json]
 dezorkify run STORY [--inputs=FILE] [--inputs-json] [--coverage=FILE] [--seed=N] [--budget=N] [--json] [--diff [--baseline | --trace]]
@@ -35,7 +20,7 @@ dezorkify bench STORY [--inputs=FILE] [--turns=N] [--threads=N] [--no-text] [--i
 dezorkify explore STORY [--inputs=FILE] [--seed=N] [--players=N] [--turns=N] [--rounds=N] [--budget=N] [--json]
 ```
 
-`info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks. `pcode` prints the meaning of each routine as a module of [MLIR](https://mlir.llvm.org), which `mlir-opt` reads with the plugin that `mlir/build.sh` makes. `facts` prints what the plugin found at some instructions, from the [file](https://github.com/anarkiwi/dezorkify/blob/main/docs/facts.md) that it writes. `idioms` interprets the code with that file: it [names](https://github.com/anarkiwi/dezorkify/blob/main/docs/idioms.md) the exits of each place and the grammar. `zap` writes a story of version 3 as [assembly](https://github.com/anarkiwi/dezorkify/blob/main/docs/zap.md) that ZAPF, the assembler of [ZILF](https://github.com/taradinoc/zilf), builds. `roundtrip` [replays](docs/roundtrip.md) archived stories and builds of them that another program made, and compares transcripts and object state. `audit` says what every byte of the file is and lists what does not fit together. `run` plays a story with a line of the file or of standard input for each prompt. `run --diff` streams [VM changes per input](docs/vm.md#move-diffs) as JSON Lines. `repeat` gives the same lines again and again until the state comes again or the story ends. `bench` repeats the turns of a file of inputs on all threads and prints how many run in a second. `explore` changes memory to take the sides of branches that random play does not, and lists what is left and the faults that it met. What needed a change is a lead and no proof, as no player may come to that state.
+`info` prints the header, memory map, objects, dictionary and abbreviations. `disasm` follows all code from the start of the story and the routines that `--routine` names, then sweeps for routines that nothing known calls. `--dot` prints a graph of basic blocks. `zap` writes a story of version 3 as [assembly](https://github.com/anarkiwi/dezorkify/blob/main/docs/zap.md) that ZAPF, the assembler of [ZILF](https://github.com/taradinoc/zilf), builds. `roundtrip` [replays](docs/roundtrip.md) archived stories and builds of them that another program made, and compares transcripts and object state. `audit` says what every byte of the file is and lists what does not fit together. `run` plays a story with a line of the file or of standard input for each prompt. `run --diff` streams [VM changes per input](docs/vm.md#move-diffs) as JSON Lines. `repeat` gives the same lines again and again until the state comes again or the story ends. `bench` repeats the turns of a file of inputs on all threads and prints how many run in a second. `explore` changes memory to take the sides of branches that random play does not, and lists what is left and the faults that it met. What needed a change is a lead and no proof, as no player may come to that state.
 
 ```rust
 let story = dezorkify::Story::new(std::fs::read("story.z5")?)?;
@@ -81,11 +66,11 @@ print(deeper.stop == dz.Stop.GOAL)
 
 ## Documents
 
-[docs/decoder.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/decoder.md) specifies the decoder, the rules and the JSON, [docs/vm.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/vm.md) the machine, [docs/pcode.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/pcode.md) the p-code, and [docs/idioms.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/idioms.md) the interpretation of the code.
+[docs/decoder.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/decoder.md) specifies the decoder, the rules and the JSON, [docs/vm.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/vm.md) the machine, [docs/zap.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/zap.md) the assembly and [docs/roundtrip.md](https://github.com/anarkiwi/dezorkify/blob/main/docs/roundtrip.md) the comparison of builds.
 
 ## Tests
 
-The tests need the MLIR setup above, `inform6`, `txd`, `dfrotz`, `zilf`, `zapf` and the stories that `tests/stories.toml` pins.
+The tests need `inform6`, `txd`, `dfrotz`, `zilf`, `zapf` and the stories that `tests/stories.toml` pins.
 
 ```
 pip install '.[dev]'
@@ -96,7 +81,7 @@ pytest -n auto --dist=worksteal
 
 Local tests keep ZILF builds of fixtures under `.cache/zilf`. Set `DEZORKIFY_ZILF_CACHE` to another directory, or to an empty string to compile every time.
 
-`docker build --target test .` builds the plugin and runs the regular tests. `docker build --target mlir .` runs the checks of the plugin.
+`docker build --target test .` runs the checks and the tests.
 
 ## License
 

@@ -39,29 +39,10 @@ RUN python3 -m venv /venv && python3 -c "import tomllib; p = tomllib.load(open('
 print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" >/requirements.txt \
     && pip install --no-cache-dir -r /requirements.txt && fixturecache fetch tests/stories.toml
 
-FROM tools AS llvm-runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && curl -fsSL --retry 3 -o /etc/apt/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key \
-    && echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/trixie/ llvm-toolchain-trixie-22 main" \
-        >/etc/apt/sources.list.d/llvm.list \
-    && apt-get update && apt-get install -y --no-install-recommends llvm-22-tools mlir-22-tools libmlir-22 \
-    && rm -rf /var/lib/apt/lists/*
-ENV PATH=/usr/lib/llvm-22/bin:$PATH
-ENV Z_DIR=/usr/local/lib/dezorkify
-ENV Z_PLUGIN=$Z_DIR/z.so
-
-FROM llvm-runtime AS llvm
-RUN apt-get update && apt-get install -y --no-install-recommends g++ clang-format-22 libmlir-22-dev llvm-22-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-FROM llvm AS dialect
-COPY mlir mlir
-RUN clang-format --style=LLVM --dry-run -Werror mlir/*.cpp mlir/*.h && mlir/build.sh "$Z_DIR"
-
-FROM llvm-runtime AS manifests
+FROM tools AS manifests
 COPY Cargo.toml Cargo.lock ./
 COPY python/Cargo.toml python/
-RUN mkdir -p src python/src tests && touch src/lib.rs python/src/lib.rs tests/mlir.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
+RUN mkdir -p src python/src tests && touch src/lib.rs python/src/lib.rs && echo 'fn main() {}' >src/main.rs && cargo fetch --locked
 
 FROM manifests AS sources
 COPY . .
@@ -71,20 +52,10 @@ FROM manifests AS dependencies
 ENV CARGO_PROFILE_RELEASE_LTO=off
 RUN cargo clippy --locked --workspace --all-targets && cargo llvm-cov --release --locked --no-report
 
-FROM manifests AS mlir
-COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
-ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
-COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
-COPY . .
-RUN cargo clippy --locked --features mlir --test mlir -- -D warnings
-RUN cargo test --release --locked --features mlir --test mlir -- --include-ignored
-
 FROM sources AS wheel
 RUN maturin build --release --locked --out /wheels
 
 FROM dependencies AS test
-RUN apt-get update && apt-get install -y --no-install-recommends z3 && rm -rf /var/lib/apt/lists/*
-COPY --from=dialect ${Z_PLUGIN} ${Z_DIR}/z.json ${Z_DIR}/
 ENV DEZORKIFY_ZIL_FIXTURES=/opt/zil-fixtures
 COPY --from=zil-fixtures /opt/zil-fixtures ${DEZORKIFY_ZIL_FIXTURES}
 COPY . .
