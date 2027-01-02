@@ -21,6 +21,19 @@ Source controls are provisional. A repository can contain source and a story fro
 
 Each run needs a new output directory outside the corpus. Workers process independent games. The default is one worker. Each ZILF invocation has a five-minute timeout. Use the same version of ZILF, input files, seeds and per-prompt budget for both runs.
 
+## Validating external builds
+
+Supply a directory containing one compiled file per game. The filename is the optional literal prefix followed by the corpus game directory name and the archive's version extension. A game directory named `demo` with a V5 archive uses `build-demo.z5` in this example.
+
+```sh
+dezorkify roundtrip games out/check --compiled builds --compiled-prefix build-
+dezorkify roundtrip games out/next --compiled next-builds --compiled-prefix build- --baseline out/check/report.json
+```
+
+External mode needs no ZILF or MLIR installation. It skips source builds, recovery and assisted retries. The `recovered` arm records the supplied filename, SHA-256, byte identity, object and bytecode comparisons, and the usual seeded replay checks. Emission counts stay zero because this run observes no source emission. Missing, unreadable and wrong-version builds count as failed builds. The score denominator still covers the whole corpus. Use `--stories-only` for the same archive fault and input handling as a story-only recovery run.
+
+Compare reports with the same prefix, archive corpus and replay settings. As with native builds, inspect `benchmark.total.exact` for the number of games matching every transcript and object snapshot. A successful command without a baseline means the measurement completed, even if some builds failed or diverged.
+
 ## Reusing ZILF builds
 
 Roundtrips cache successful builds under `.cache/zilf` in the working directory. Set `DEZORKIFY_ZILF_CACHE` to a private directory outside the corpus to share builds across worktrees or mounted containers. Set it to an empty string or use `--no-zilf-cache` to skip both lookup and storage. Remove the cache when idle to reclaim space. It can contain original story material.
